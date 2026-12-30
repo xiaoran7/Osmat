@@ -21,6 +21,16 @@ export function isUnknownOutcomeError(errorCode?: string): boolean {
   return errorCode === 'command_outcome_unknown' || errorCode === 'indeterminate';
 }
 
+export function isTerminalFailureReceiptStatus(status?: string): boolean {
+  const normalized = typeof status === 'string' ? status.trim().toLowerCase() : '';
+  return (
+    normalized === 'failed' ||
+    normalized === 'rejected' ||
+    normalized === 'cancelled' ||
+    normalized === 'canceled'
+  );
+}
+
 export function isTerminalTurnMismatchResult(result: {
   ok: boolean;
   status: number;
@@ -81,15 +91,23 @@ export function buildOptimisticSendPromptEntry(params: {
   };
 }
 
-export type ExtractedRemoteCommandReceipt = NonNullable<RemoteCommandRecord['receipt']> & {
+export type ExtractedRemoteCommandReceipt = Omit<NonNullable<RemoteCommandRecord['receipt']>, 'result'> & {
   client_cmd_id?: string;
   hub_session_id?: string;
+  result?: NonNullable<NonNullable<RemoteCommandRecord['receipt']>['result']> & {
+    response_sent?: boolean;
+    [key: string]: unknown;
+  };
 };
 
-export function extractRemoteCommandReceipt(result: {
-  data?: { receipt?: Partial<ExtractedRemoteCommandReceipt> } | null;
+export interface RemoteCommandReceiptCarrier {
+  data?: { receipt?: Partial<ExtractedRemoteCommandReceipt> | null } | null;
   errorPayload?: Record<string, unknown> | null;
-} | null | undefined): ExtractedRemoteCommandReceipt | undefined {
+}
+
+export function extractRemoteCommandReceipt(
+  result: RemoteCommandReceiptCarrier | null | undefined,
+): ExtractedRemoteCommandReceipt | undefined {
   if (!result) return undefined;
   if (result.data?.receipt && typeof result.data.receipt === 'object') {
     return result.data.receipt as ExtractedRemoteCommandReceipt;
@@ -99,6 +117,21 @@ export function extractRemoteCommandReceipt(result: {
   const candidate = raw as Record<string, unknown>;
   if (typeof candidate.status !== 'string') return undefined;
   return candidate as unknown as ExtractedRemoteCommandReceipt;
+}
+
+export function hasTerminalCommandReceipt(
+  res: RemoteCommandReceiptCarrier | null | undefined,
+  activeCmdId?: string,
+): boolean {
+  const receipt = extractRemoteCommandReceipt(res);
+  if (!receipt) return false;
+  if (receipt.client_cmd_id && activeCmdId && receipt.client_cmd_id !== activeCmdId) {
+    return false;
+  }
+  return (
+    isTerminalFailureReceiptStatus(receipt.status) ||
+    (receipt.status?.trim().toLowerCase() === 'accepted' && receipt.result?.response_sent === false)
+  );
 }
 
 export function retainUnreconciled(prompts: OptimisticRemotePrompt[], excludeId?: string): OptimisticRemotePrompt[] {
@@ -112,9 +145,13 @@ export function getSendPromptBlockReason(
   executionState: string | undefined,
   hostGen: string,
   sessionLocked: boolean,
+  desktopOccupied = false,
 ): string | null {
   if (executionState === 'releasing_control') {
     return '会话正在释放控制权，请稍候重试';
+  }
+  if (desktopOccupied) {
+    return 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送';
   }
   if (!hostGen) {
     return '该 Runner 尚未就绪（缺少 host_generation），请稍候自动同步';
@@ -155,8 +192,8 @@ function isIndeterminateStartResult(started: {
   if (started.ok) return false;
   if (started.outcome === 'indeterminate' || isUnknownOutcomeError(started.errorCode)) return true;
   if (started.outcome === 'failed' || started.outcome === 'not_delivered') return false;
-  const receiptStatus = extractRemoteCommandReceipt(started)?.status?.trim().toLowerCase();
-  if (receiptStatus === 'failed' || receiptStatus === 'rejected') return false;
+  const receiptStatus = extractRemoteCommandReceipt(started)?.status;
+  if (isTerminalFailureReceiptStatus(receiptStatus)) return false;
   return (
     started.status === 0 ||
     started.status === 408 ||
@@ -397,7 +434,6 @@ export function applyAcceptedTurnStartToSessions(
       controlConnected: true,
       ...(nextTurn ? { executionState: 'running', currentTurnId: turnId, failedTurnId: undefined } : {}),
       ...(nextBindingStateAtMs !== undefined ? { bindingStateAtMs: nextBindingStateAtMs } : {}),
-      ...(shouldStamp ? { bindingCursor: undefined } : {}),
     };
   });
 }
@@ -510,11 +546,17 @@ export function promptWithReceipt(
       ...item, status: 'sent', turnId, errorCode: undefined, errorMessage: undefined, retryCommand: nextRetry, rejectedByRunner: undefined,
     };
   }
-  if (!['failed', 'rejected', 'indeterminate'].includes(status)) return item;
+  const isTerminalFailure = isTerminalFailureReceiptStatus(status);
+  const isIndeterminate = status === 'indeterminate';
+  if (!isTerminalFailure && !isIndeterminate) return item;
   // Stale receipts from an earlier interrupted attempt must never overwrite a prompt already bound to a turn.
   if (item.status === 'sent' && Boolean(item.turnId)) return item;
-  const isIndeterminate = status === 'indeterminate';
-  const errorCode = isIndeterminate ? 'indeterminate' : receipt.code ?? undefined;
+  const isCancelled = status === 'cancelled' || status === 'canceled';
+  const errorCode = isIndeterminate
+    ? 'indeterminate'
+    : isCancelled
+      ? (receipt.code || 'command_cancelled')
+      : (receipt.code ?? undefined);
   const nextRetry = isIndeterminate ? item.retryCommand : undefined;
   if (item.status === 'failed' && item.errorCode === errorCode && item.retryCommand === nextRetry) return item;
   return {
@@ -552,12 +594,15 @@ export function resolveRemoteCommandRetryStatus(
   if (status === 'accepted' || status === 'running' || status === 'succeeded' || Boolean(turnId)) {
     return { action: 'reconcile', reason: 'committed', status, ...(turnId ? { turnId } : {}) };
   }
-  if (status === 'failed' || status === 'rejected') {
+  if (isTerminalFailureReceiptStatus(status)) {
+    const isCancelled = status === 'cancelled' || status === 'canceled';
+    const normalizedStatus = isCancelled ? 'cancelled' : status;
+    const errorCode = match.receipt.code || (isCancelled ? 'command_cancelled' : undefined);
     return {
       action: 'resend',
       reason: 'terminal_failure',
-      status,
-      ...(match.receipt.code ? { errorCode: match.receipt.code } : {}),
+      status: normalizedStatus,
+      ...(errorCode ? { errorCode } : {}),
     };
   }
   return {

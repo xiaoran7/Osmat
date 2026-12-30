@@ -249,3 +249,73 @@ describe('readSessionDirect fallback state inference', () => {
     expect(res.body.state).toBe('waiting_approval');
   });
 });
+
+describe('collectRepliesAndLatestState interleaved cursor monotonicity', () => {
+  it('keeps emitted cursors non-decreasing when interleaved item deltas and completions update an earlier itemId', () => {
+    const interleavedDeltas = collectRepliesAndLatestState([
+      {
+        cursor: 10,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/agentMessage/delta', params: { itemId: 'item-A', delta: 'Hello ' } },
+        },
+      },
+      {
+        cursor: 11,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/agentMessage/delta', params: { itemId: 'item-B', delta: 'World' } },
+        },
+      },
+      {
+        cursor: 12,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/agentMessage/delta', params: { itemId: 'item-A', delta: 'again' } },
+        },
+      },
+    ]);
+    expect(interleavedDeltas.replies).toEqual([
+      { cursor: 11, text: 'World', itemId: 'item-B' },
+      { cursor: 12, text: 'Hello again', itemId: 'item-A' },
+    ]);
+
+    const withCompletion = collectRepliesAndLatestState([
+      {
+        cursor: 10,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/agentMessage/delta', params: { itemId: 'item-A', delta: 'Hello ' } },
+        },
+      },
+      {
+        cursor: 11,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/agentMessage/delta', params: { itemId: 'item-B', delta: 'World' } },
+        },
+      },
+      {
+        cursor: 12,
+        payload: {
+          type: 'event',
+          event: { kind: 'item/agentMessage/delta', params: { itemId: 'item-A', delta: 'again' } },
+        },
+      },
+      {
+        cursor: 13,
+        payload: {
+          type: 'event',
+          event: {
+            kind: 'item/completed',
+            params: { item: { id: 'item-B', type: 'agentMessage', text: 'World!' } },
+          },
+        },
+      },
+    ]);
+    expect(withCompletion.replies).toEqual([
+      { cursor: 12, text: 'Hello again', itemId: 'item-A' },
+      { cursor: 13, text: 'World!', itemId: 'item-B' },
+    ]);
+  });
+});

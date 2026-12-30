@@ -156,6 +156,10 @@ export function nestSubagentSidebarItems(
   isEn: boolean,
 ): AgentHubSidebarItem[] {
   if (items.length === 0) return [];
+  if (
+    !items.some(item => item.subagents.length || item.parentProviderSessionId || inferClaudeSubagentParentId(item.providerSessionId)) &&
+    !runners.some(runner => runner.candidates?.some(candidate => candidate.subagents?.length))
+  ) return items.slice();
   const itemByKey = new Map<string, AgentHubSidebarItem>();
   const itemByCanonical = new Map<string, AgentHubSidebarItem>();
 

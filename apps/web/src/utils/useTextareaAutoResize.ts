@@ -29,7 +29,8 @@ export function useTextareaAutoResize(
       el.style.overflowY = prevOverflowY;
       return;
     }
-    el.style.height = `${Math.min(TEXTAREA_AUTO_RESIZE_MAX_PX, Math.max(TEXTAREA_AUTO_RESIZE_MIN_PX, rawH))}px`;
-    el.style.overflowY = rawH > TEXTAREA_AUTO_RESIZE_MAX_PX ? 'auto' : 'hidden';
+    const borders = el.offsetHeight - el.clientHeight || 0;
+    el.style.height = `${Math.min(TEXTAREA_AUTO_RESIZE_MAX_PX, Math.max(TEXTAREA_AUTO_RESIZE_MIN_PX, rawH + borders))}px`;
+    el.style.overflowY = rawH > (el.clientHeight || TEXTAREA_AUTO_RESIZE_MAX_PX) ? 'auto' : 'hidden';
   }, [textareaRef, value, visible]);
 }

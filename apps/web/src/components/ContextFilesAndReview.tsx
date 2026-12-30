@@ -28,7 +28,7 @@ import {
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import { buildSessionDraftScopeKey } from '../state/useSharedDraft';
 import type { OsmatProductStore } from '../types/product';
-import { addRemoteSessionQuote } from './AgentHubComposerDock';
+import { addRemoteSessionQuote } from '../state/remoteComposerDockState';
 import {
   IconLayers,
   IconRefresh,

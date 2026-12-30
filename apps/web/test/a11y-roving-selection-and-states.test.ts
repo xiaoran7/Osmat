@@ -6,7 +6,6 @@
  * - `ComposerRemoteTargetPicker` (Workstations & Remote agent radiogroups)
  * - `ComposerRemoteAgentPopover` (grouped listbox single-step navigation & Escape focus restoration)
  * - `ModelProviderProfileBar` (saved provider profiles listbox, `busy`, and `isNewDraft`)
- * - `SidebarAgentHubPanel` (`.ah-sb-batch-toggle` `aria-pressed`)
  * - `PlatformAccountPanel` (Account Password `aria-expanded` & `aria-controls` -> `<form id>`)
  * Author: Tanner
  */
@@ -113,6 +112,7 @@ import { ComposerRemoteAgentPopover, ComposerRemoteTargetPicker } from '../src/c
 import { ModelProviderProfileBar } from '../src/components/ModelProviderProfileBar';
 import { PlatformAccountPanel } from '../src/components/PlatformAccountPanel';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
+import { SidebarVirtualList } from '../src/components/SidebarVirtualList';
 import { I18nContext, getMessages } from '../src/i18n/messages';
 import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteClient';
 import type { ModelProviderProfile } from '../src/state/modelProviderProfiles';
@@ -648,8 +648,8 @@ describe('ModelProviderProfileBar roving focus, busy & isNewDraft', () => {
   });
 });
 
-describe('SidebarAgentHubPanel aria-pressed & PlatformAccountPanel aria-expanded', () => {
-  it('exposes aria-pressed={batchMode} on .ah-sb-batch-toggle in SidebarAgentHubPanel', () => {
+describe('SidebarAgentHubPanel selection status & PlatformAccountPanel aria-expanded', () => {
+  it('starts selection from a session and announces the count until Done', () => {
     const h = createHarness('en');
     const localSession = makeLocalSession({ sessionId: 's1', title: 'Test chat' });
     const localActions = makeLocalActions();
@@ -688,13 +688,15 @@ describe('SidebarAgentHubPanel aria-pressed & PlatformAccountPanel aria-expanded
       );
 
     let tree = renderSidebar();
-    let batchBtn = findElement(tree, (el) => el.type === 'button' && String(el.props.className ?? '').includes('ah-sb-batch-toggle'));
-    expect(batchBtn?.props['aria-pressed']).toBe(false);
-
-    (batchBtn!.props.onClick as () => void)();
+    expect(findElement(tree, el => /ah-sb-(batch-toggle|new-group-btn)/.test(String(el.props.className)))).toBeNull();
+    const list = findElement(tree, el => el.type === SidebarVirtualList)!;
+    const row = (list.props.renderItem as (item: unknown) => AnyEl)((list.props.items as unknown[])[0]);
+    (row.props.onStartBatch as (key: string) => void)('local:s1');
     tree = renderSidebar();
-    batchBtn = findElement(tree, (el) => el.type === 'button' && String(el.props.className ?? '').includes('ah-sb-batch-toggle'));
-    expect(batchBtn?.props['aria-pressed']).toBe(true);
+    expect(findElement(tree, el => el.props.role === 'status' && el.props.children === '1 selected')).not.toBeNull();
+    const done = findElement(tree, el => el.props.className === 'ah-sb-batch-done')!;
+    (done.props.onClick as () => void)();
+    expect(findElement(renderSidebar(), el => el.props.className === 'ah-sb-batch-done')).toBeNull();
   });
 
   it('exposes aria-expanded and conditional aria-controls linked to password form in PlatformAccountPanel', () => {

@@ -69,6 +69,7 @@ vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
     ...actual,
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
     useState<T>(initial: T | (() => T)) {
       const h = harnessRef.current;
       if (!h) return actual.useState(initial);

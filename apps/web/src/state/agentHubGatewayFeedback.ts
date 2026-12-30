@@ -4,7 +4,7 @@
  * and actionable auth-expired / rate-limit feedback across `401`, `403`, `429`, and `5xx`.
  * Author: Tanner
  */
-import { DEFAULT_RETRY_AFTER_CAP_MS } from '@osmat/plugins';
+import { DEFAULT_RETRY_AFTER_CAP_MS } from '@osmat/plugins/http-resilience';
 import type { RemoteSessionInfo, RemoteSessionsSnapshot } from '../lib/agenthubRemoteFold';
 import { isAnyLiveExecutionState } from '../lib/agenthubSessionTree';
 
@@ -40,6 +40,11 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
   const sessions = current.sessions.map(item => ({ ...item }));
   const byHub = new Map(sessions.map(item => [hubKey(item), item]));
   const byNative = new Map(sessions.filter(item => item.providerSessionId).map(item => [nativeKey(item), item]));
+  const localDirectRunners = new Set(current.runners.filter(runner => runner.localDirect === true).map(runner => runner.id));
+  const localDirectSessionKeys = new Set<string>();
+  for (const item of current.sessions) {
+    if (localDirectRunners.has(item.runnerId)) localDirectSessionKeys.add(hubKey(item));
+  }
   const retainedSessionKeys = new Set<string>();
   for (const old of previous.sessions) {
     const key = hubKey(old);
@@ -66,6 +71,7 @@ export function retainMissingSessions(current: SessionList, previous: SessionLis
     runners,
     sessions,
     retainedSessionKeys,
+    localDirectSessionKeys,
     cursor: previous.cursor,
     snapshotCursor: state === 'partial' ? current.cursor : 0,
   };

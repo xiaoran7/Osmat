@@ -80,6 +80,37 @@ export function isDovetModeBlocked(connectionMode: string): boolean {
   return connectionMode === 'browser-local' || connectionMode === 'platform-gateway';
 }
 
+export function canRunDovetAction(enabled: boolean, connectionMode: string): boolean {
+  return enabled && !isDovetModeBlocked(connectionMode);
+}
+
+export function canProbeDovet(
+  enabled: boolean,
+  connectionMode: string,
+  draft?: DovetProbeDraft,
+): boolean {
+  if (isDovetModeBlocked(connectionMode)) return false;
+  return enabled || Boolean(draft?.serverUrl?.trim());
+}
+
+export function createBlockedDovetProbeResult(
+  connectionMode: string,
+  draft?: DovetProbeDraft,
+): DovetProbeResult {
+  const modeBlocked = isDovetModeBlocked(connectionMode);
+  return {
+    ok: false,
+    serverUrl: draft?.serverUrl?.trim() ?? '',
+    latencyMs: 0,
+    error: modeBlocked ? 'DOVET_MODE_BLOCKED' : 'DOVET_DISABLED',
+    message: modeBlocked ? '当前连接模式不支持 Dovet 插件' : 'Dovet 插件未启用',
+  };
+}
+
+export function createEmptyFailedUploadBatchResult(): DovetUploadBatchResult {
+  return { ok: false, deliveredCount: 0, failedCount: 0, totalCount: 0, succeeded: [], failed: [] };
+}
+
 export function shouldResetDovetStateOnConfigChange(
   prev: PublicDovetPluginConfig,
   next: PublicDovetPluginConfig,

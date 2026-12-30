@@ -136,7 +136,7 @@ export function SettingsAppearanceSection({
   };
 
   return (
-    <div id="sec-appearance" ref={containerRef} className="settings-pane-stack">
+    <div id="sec-appearance" ref={containerRef} tabIndex={-1} className="settings-pane-stack">
       <SettingsSection title={t.secAppearance}>
         <SettingsFieldRow title={t.rowLanguage} detail={t.rowLanguageDetail}>
           <SegmentedControl<OsmatLocale>

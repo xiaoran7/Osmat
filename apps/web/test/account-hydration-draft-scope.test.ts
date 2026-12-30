@@ -293,7 +293,7 @@ describe('account hydration endpoint revision and draft scope guards', () => {
     vi.unstubAllGlobals();
   });
 
-  it('increments endpointKey on undefined <-> accountHash transitions, stays stable on identical re-emits, and recomputes draftScope on workspaceOwnerId change', () => {
+  it('keeps endpointKey stable across initial undefined -> accountHash hydration, stays stable on identical re-emits, and bumps endpointKey on workspaceOwnerId change and logout', () => {
     const h = createHookHarness();
     harnesses.push(h);
     const onEndpointChange = vi.fn();
@@ -311,22 +311,22 @@ describe('account hydration endpoint revision and draft scope guards', () => {
     expect(r0.draftScope.account).toBeUndefined();
     expect(onEndpointChange).toHaveBeenCalledTimes(0);
 
-    // Account settings hydrate: undefined -> concrete account hash
+    // Initial account hydration (unhydrated undefined -> concrete account hash) preserves endpointKey
     mockGatewayState.account = {
       user: { user_id: 'user-1' },
       workspace: { workspace_owner_id: 'owner-A' },
     };
     const r1 = renderEndpointHook(h, hydrated, onEndpointChange);
-    expect(r1.endpointKey).toBe('1');
+    expect(r1.endpointKey).toBe('0');
     expect(r1.draftScope.account).toBeTruthy();
     expect(r1.draftScope.explicitAccount).toBe(true);
-    expect(onEndpointChange).toHaveBeenCalledTimes(1);
+    expect(onEndpointChange).toHaveBeenCalledTimes(0);
 
     // Re-emitting identical account identity must NOT increment endpointKey or loop
     const r1Repeat = renderEndpointHook(h, { ...hydrated }, onEndpointChange);
-    expect(r1Repeat.endpointKey).toBe('1');
+    expect(r1Repeat.endpointKey).toBe('0');
     expect(r1Repeat.draftScope).toBe(r1.draftScope);
-    expect(onEndpointChange).toHaveBeenCalledTimes(1);
+    expect(onEndpointChange).toHaveBeenCalledTimes(0);
 
     // Switching workspaceOwnerId recomputes draftScope and bumps endpointKey
     mockGatewayState.account = {
@@ -334,17 +334,17 @@ describe('account hydration endpoint revision and draft scope guards', () => {
       workspace: { workspace_owner_id: 'owner-B' },
     };
     const r2 = renderEndpointHook(h, hydrated, onEndpointChange);
-    expect(r2.endpointKey).toBe('2');
+    expect(r2.endpointKey).toBe('1');
     expect(r2.draftScope.account).toBeTruthy();
     expect(r2.draftScope.account).not.toBe(r1.draftScope.account);
-    expect(onEndpointChange).toHaveBeenCalledTimes(2);
+    expect(onEndpointChange).toHaveBeenCalledTimes(1);
 
     // Clearing back to unhydrated (accountHash -> undefined) bumps endpointKey again
     mockGatewayState.account = null;
     const r3 = renderEndpointHook(h, unhydrated, onEndpointChange);
-    expect(r3.endpointKey).toBe('3');
+    expect(r3.endpointKey).toBe('2');
     expect(r3.draftScope.account).toBeUndefined();
-    expect(onEndpointChange).toHaveBeenCalledTimes(3);
+    expect(onEndpointChange).toHaveBeenCalledTimes(2);
   });
 
   it('preserves authenticated account saved draft when platform account settings hydrate after mounting a remote composer', () => {
@@ -368,7 +368,7 @@ describe('account hydration endpoint revision and draft scope guards', () => {
     const anonScopeKey = buildSessionDraftScopeKey(session, ep0.draftScope);
     expect(anonScopeKey).not.toBe(authScopeKey);
 
-    let mountedDockKey = `${ep0.endpointKey}:${session.runnerId}:${session.hubSessionId}`;
+    let mountedDockKey = `${ep0.endpointKey}:${anonScopeKey}`;
     let dockHarness = createHookHarness();
     let promptDraft = readScopedSessionDraft(session, ep0.draftScope);
     let draftRef = { current: promptDraft };
@@ -380,13 +380,15 @@ describe('account hydration endpoint revision and draft scope guards', () => {
     draftRef.current = promptDraft;
     renderDraftHook(dockHarness, anonScopeKey, promptDraft, draftRef);
 
-    // Step 2: Platform account settings hydrate -> endpointKey bumps -> composer dock remounts cleanly
+    // Step 2: Platform account settings hydrate -> endpointKey stays stable while draftScopeKey remounts composer dock cleanly
     mockGatewayState.account = {
       user: { user_id: 'user-1' },
       workspace: { workspace_owner_id: 'ws-1' },
     };
     const ep1 = renderEndpointHook(endpointHarness, hydratedSettings);
-    const nextDockKey = `${ep1.endpointKey}:${session.runnerId}:${session.hubSessionId}`;
+    const nextScopeKey = buildSessionDraftScopeKey(session, ep1.draftScope);
+    const nextDockKey = `${ep1.endpointKey}:${nextScopeKey}`;
+    expect(ep1.endpointKey).toBe('0');
     expect(nextDockKey).not.toBe(mountedDockKey);
 
     // Unmount old composer dock (key changed) and mount new composer dock in authenticated scope
@@ -395,7 +397,6 @@ describe('account hydration endpoint revision and draft scope guards', () => {
     dockHarness = createHookHarness();
     harnesses.push(dockHarness);
 
-    const nextScopeKey = buildSessionDraftScopeKey(session, ep1.draftScope);
     expect(nextScopeKey).toBe(authScopeKey);
     promptDraft = readScopedSessionDraft(session, ep1.draftScope);
     draftRef = { current: promptDraft };

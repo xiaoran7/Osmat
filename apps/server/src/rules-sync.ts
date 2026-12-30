@@ -13,6 +13,7 @@ import type { ProjectRuleItem, ProjectRuleScope, ProjectRulesSummary } from '@os
 import { AGENTS_MD_MAX_CHARS, truncateAgentsMdSmart } from '@osmat/harness';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
+import { invalidateProjectRulesCache } from './rules-sync-async.js';
 import { sameRealPath } from './skill-sync.js';
 import { isPathInsideRoot } from './workspace-path-guard.js';
 
@@ -20,7 +21,7 @@ export const WORKSPACE_ROOT_RULE_FILES = ['AGENTS.md', 'AGENT.md', 'CLAUDE.md'] 
 const RESERVED_RULE_FILENAMES = new Set(['memory.md', 'user.md', 'readme.md']);
 const MODULAR_RULE_FILE_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\.md$/;
 
-interface RulesStateFile {
+export interface RulesStateFile {
   version: 1;
   disabledGlobal: string[];
   disabledWorkspaces: Record<string, string[]>;
@@ -35,16 +36,22 @@ export type RuleMutationOutcome =
   | { ok: true; rule?: ProjectRuleItem; summary: ProjectRulesSummary }
   | { ok: false; status: number; error: string; message: string };
 
-function normalizeHomeDir(osmatHomeDir?: string | null): string {
+export function normalizeHomeDir(osmatHomeDir?: string | null): string {
   return osmatHomeDir?.trim() ? resolve(osmatHomeDir.trim()) : resolveDefaultOsmatHomeDir();
 }
 
-function normalizeWorkspaceKey(workspaceRoot: string): string {
-  const abs = resolve(workspaceRoot);
-  return process.platform === 'win32' ? abs.toLowerCase() : abs;
+export function normalizeWorkspaceKey(workspaceRoot: string): string {
+  const abs = resolve(workspaceRoot.trim());
+  let canonical = abs;
+  try {
+    canonical = realpathSync.native(abs);
+  } catch {
+    /* fall back to lexical resolve when workspace path does not exist */
+  }
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
-function normalizeText(raw: string): string {
+export function normalizeText(raw: string): string {
   return (raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n')).trim();
 }
 
@@ -77,25 +84,31 @@ function resolveSafeRulesDir(root: string, scope: ProjectRuleScope, create = fal
   }
 }
 
-function resolveRulesStatePath(osmatHomeDir?: string | null): string {
+export function resolveRulesStatePath(osmatHomeDir?: string | null): string {
   return join(normalizeHomeDir(osmatHomeDir), 'rules-state.json');
 }
 
-function loadRulesState(osmatHomeDir?: string | null): RulesStateFile {
-  const raw = readJsonFileSafe<Partial<RulesStateFile>>(resolveRulesStatePath(osmatHomeDir));
+export function parseRulesState(raw: Partial<RulesStateFile> | null | undefined): RulesStateFile {
   const disabledGlobal = Array.isArray(raw?.disabledGlobal)
     ? raw.disabledGlobal.filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
     : [];
   const disabledWorkspaces: Record<string, string[]> = {};
   if (raw?.disabledWorkspaces && typeof raw.disabledWorkspaces === 'object' && !Array.isArray(raw.disabledWorkspaces)) {
     for (const [key, list] of Object.entries(raw.disabledWorkspaces)) {
-      if (Array.isArray(list)) {
-        const clean = list.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-        if (clean.length > 0) disabledWorkspaces[key] = clean;
-      }
+      if (!key.trim() || !Array.isArray(list)) continue;
+      const clean = list.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+      if (clean.length === 0) continue;
+      const canonicalKey = normalizeWorkspaceKey(key);
+      const merged = new Set(disabledWorkspaces[canonicalKey] ?? []);
+      for (const id of clean) merged.add(id);
+      disabledWorkspaces[canonicalKey] = [...merged].sort();
     }
   }
   return { version: 1, disabledGlobal, disabledWorkspaces };
+}
+
+function loadRulesState(osmatHomeDir?: string | null): RulesStateFile {
+  return parseRulesState(readJsonFileSafe<Partial<RulesStateFile>>(resolveRulesStatePath(osmatHomeDir)));
 }
 
 function saveRulesState(osmatHomeDir: string | null | undefined, state: RulesStateFile): void {
@@ -104,7 +117,7 @@ function saveRulesState(osmatHomeDir: string | null | undefined, state: RulesSta
   writeAtomicUtf8Sync(resolveRulesStatePath(homeDir), `${JSON.stringify(state, null, 2)}\n`);
 }
 
-function getDisabledSet(state: RulesStateFile, workspaceRoot?: string | null): Set<string> {
+export function getDisabledSet(state: RulesStateFile, workspaceRoot?: string | null): Set<string> {
   const disabled = new Set<string>(state.disabledGlobal);
   if (workspaceRoot?.trim()) {
     const wsList = state.disabledWorkspaces[normalizeWorkspaceKey(workspaceRoot)] ?? [];
@@ -288,6 +301,25 @@ function formatAssembledRules(enabledRules: ReadonlyArray<ProjectRuleItem>): str
     .join('\n\n');
 }
 
+export function assembleResolvedProjectRules(rules: ProjectRuleItem[]): ResolvedProjectRules {
+  const enabledRules = rules.filter((r) => r.enabled);
+  const assembled = formatAssembledRules(enabledRules);
+  const trunc = truncateAgentsMdSmart(assembled, AGENTS_MD_MAX_CHARS);
+
+  return {
+    ...(assembled ? { content: assembled } : {}),
+    summary: {
+      rules,
+      enabledCount: enabledRules.length,
+      totalCount: rules.length,
+      totalChars: assembled.length,
+      maxChars: AGENTS_MD_MAX_CHARS,
+      truncated: trunc.truncated,
+      omittedHeadings: trunc.omittedHeadings,
+    },
+  };
+}
+
 export function resolveEnabledProjectRules(
   osmatHomeDir?: string | null,
   workspaceRoot?: string | null,
@@ -310,23 +342,7 @@ export function resolveEnabledProjectRules(
     }
   }
 
-  const rules = [...globalRules, ...rootRules, ...workspaceRules];
-  const enabledRules = rules.filter((r) => r.enabled);
-  const assembled = formatAssembledRules(enabledRules);
-  const trunc = truncateAgentsMdSmart(assembled, AGENTS_MD_MAX_CHARS);
-
-  return {
-    ...(assembled ? { content: assembled } : {}),
-    summary: {
-      rules,
-      enabledCount: enabledRules.length,
-      totalCount: rules.length,
-      totalChars: assembled.length,
-      maxChars: AGENTS_MD_MAX_CHARS,
-      truncated: trunc.truncated,
-      omittedHeadings: trunc.omittedHeadings,
-    },
-  };
+  return assembleResolvedProjectRules([...globalRules, ...rootRules, ...workspaceRules]);
 }
 
 function resolveTargetRuleFile(
@@ -374,6 +390,7 @@ export function createProjectRule(params: {
 
   const ruleId = `${params.scope}:${checked.filename}`;
   setRuleEnabledState(params.osmatHomeDir, params.workspaceRoot, params.scope, ruleId, params.enabled !== false);
+  invalidateProjectRulesCache(params.osmatHomeDir, params.scope === 'global' ? undefined : params.workspaceRoot);
   const { summary } = resolveEnabledProjectRules(params.osmatHomeDir, params.workspaceRoot);
   return { ok: true, rule: summary.rules.find((r) => r.id === ruleId), summary };
 }
@@ -397,6 +414,7 @@ export function updateProjectRule(params: {
   if (typeof params.enabled === 'boolean') {
     setRuleEnabledState(params.osmatHomeDir, params.workspaceRoot, parsed.scope, parsed.id, params.enabled);
   }
+  invalidateProjectRulesCache(params.osmatHomeDir, parsed.scope === 'global' ? undefined : params.workspaceRoot);
   const { summary } = resolveEnabledProjectRules(params.osmatHomeDir, params.workspaceRoot);
   return { ok: true, rule: summary.rules.find((r) => r.id === parsed.id), summary };
 }
@@ -414,6 +432,7 @@ export function deleteProjectRule(params: {
 
   rmSync(target.filePath, { force: true });
   setRuleEnabledState(params.osmatHomeDir, params.workspaceRoot, parsed.scope, parsed.id, true);
+  invalidateProjectRulesCache(params.osmatHomeDir, parsed.scope === 'global' ? undefined : params.workspaceRoot);
   const { summary } = resolveEnabledProjectRules(params.osmatHomeDir, params.workspaceRoot);
   return { ok: true, summary };
 }

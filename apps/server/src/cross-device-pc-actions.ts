@@ -16,6 +16,8 @@ import {
   isIndeterminateHttpStatus,
   isSyntheticLocalRunnerId,
   normalizeCommandReceiptResponse,
+  normalizeReceiptStatus,
+  type LocalDirectHttpResult,
 } from './local-runner-protocol.js';
 
 export interface CrossDeviceToolResult {
@@ -49,6 +51,114 @@ export function isIndeterminateCommandStatus(status: number): boolean {
 
 function parseValidCursor(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function syntheticLocalRunnerOfflineResult(includeData = false): CrossDeviceToolResult {
+  const message = 'Local osmat-runner is offline.';
+  return {
+    ok: false,
+    code: 'runner_offline',
+    error: 'runner_offline',
+    status: 503,
+    message,
+    ...(includeData ? { data: { status: 503, code: 'runner_offline', error: 'runner_offline', message } } : {}),
+  };
+}
+
+function indeterminateCommandResult(
+  session: Record<string, unknown>,
+  status?: number,
+): CrossDeviceToolResult {
+  return {
+    ok: false,
+    code: 'COMMAND_OUTCOME_UNKNOWN',
+    ...(typeof status === 'number' && status >= 400 ? { status } : {}),
+    data: { ...session, status: 'indeterminate' },
+    message: 'Use read_session with this commandId before retrying.',
+  };
+}
+
+function normalizeLocalDirectCommandResult(
+  direct: LocalDirectHttpResult,
+  localSession: Record<string, unknown>,
+  runnerId: string,
+  hubSessionId: string,
+  clientCmdId: string,
+): CrossDeviceToolResult {
+  if (direct.status === 499 && direct.body.pre_send_abort === true) {
+    return {
+      ok: false,
+      code: String(direct.body.code ?? 'CLIENT_ABORTED'),
+      status: 499,
+      message: String(direct.body.message ?? 'Client disconnected.'),
+    };
+  }
+  if (direct.status === 503 && direct.body.pre_delivery === true) {
+    return {
+      ok: false,
+      code: String(direct.body.error ?? 'command_rejected'),
+      status: direct.status,
+      data: { ...localSession, status: 'rejected', local: true },
+      message: String(direct.body.message ?? 'Local command rejected.'),
+    };
+  }
+  if (
+    isIndeterminateCommandStatus(direct.status) ||
+    direct.body.error === 'command_outcome_unknown' ||
+    direct.body.error === 'indeterminate' ||
+    direct.body.indeterminate === true
+  ) {
+    return indeterminateCommandResult(localSession, direct.status);
+  }
+  const hasReceipt = asObject(direct.body.receipt) !== null;
+  const normalized = hasReceipt
+    ? normalizeCommandReceiptResponse(direct.status, direct.body, {
+        runnerId,
+        fallbackHubSessionId: hubSessionId,
+        fallbackCommandId: clientCmdId,
+        localDirect: true,
+      })
+    : { status: direct.status, body: direct.body };
+
+  if (normalized.body.ok !== true) {
+    if (normalized.body.indeterminate === true || normalized.body.error === 'indeterminate') {
+      return indeterminateCommandResult(localSession, normalized.status);
+    }
+    const receipt = asObject(normalized.body.receipt);
+    const normalizedReceiptStatus = normalizeReceiptStatus(receipt?.status);
+    const receiptStatus =
+      normalizedReceiptStatus === 'cancelled' ||
+      normalizedReceiptStatus === 'failed' ||
+      normalizedReceiptStatus === 'rejected'
+        ? normalizedReceiptStatus
+        : 'rejected';
+    const code =
+      typeof normalized.body.error === 'string' && normalized.body.error.trim()
+        ? normalized.body.error.trim()
+        : 'command_rejected';
+    const message =
+      typeof normalized.body.message === 'string' && normalized.body.message.trim()
+        ? normalized.body.message.trim()
+        : 'Local command rejected.';
+    return {
+      ok: false,
+      code,
+      ...(normalized.status >= 400 ? { status: normalized.status } : {}),
+      data: { ...localSession, status: receiptStatus, local: true },
+      message,
+    };
+  }
+
+  const receipt = asObject(normalized.body.receipt);
+  const receiptStatus = normalizeReceiptStatus(receipt?.status);
+  const okStatus =
+    receiptStatus === 'running' || receiptStatus === 'succeeded' || receiptStatus === 'accepted'
+      ? receiptStatus
+      : 'accepted';
+  return {
+    ok: true,
+    data: { ...localSession, status: okStatus, accepted: true, local: true },
+  };
 }
 
 function isEphemeralRemoteWorkspace(wsId: string, label?: string): boolean {
@@ -148,6 +258,9 @@ async function resolveOnlineRunnerTarget(params: {
   if (isLocalRunner) {
     sessionsSnap = await localRunnerDirect!.enrichRemoteSessionsResponse(503, {}, 'catalog');
   } else {
+    if (isSyntheticLocalRunnerId(runnerId)) {
+      return { ok: false, result: syntheticLocalRunnerOfflineResult() };
+    }
     const sessionsProxy = await agentHubClient.proxyJson('GET', '/v3/remote/sessions', undefined, signal ? { signal } : {});
     if (!sessionsProxy.ok && sessionsProxy.status === 499) {
       return {
@@ -179,6 +292,9 @@ async function resolveOnlineRunnerTarget(params: {
   const targetRaw = runners.find((r) => String(r.runner_id ?? r.id ?? '') === runnerId);
   const target = targetRaw ? extractRunnerMeta(targetRaw) : null;
   if (!target || !target.online) {
+    if (isSyntheticLocalRunnerId(runnerId)) {
+      return { ok: false, result: syntheticLocalRunnerOfflineResult() };
+    }
     return {
       ok: false,
       result: { ok: false, code: 'RUNNER_OFFLINE', message: `Target PC "${runnerId}" is offline or unreachable.` },
@@ -235,53 +351,10 @@ async function submitRunnerCommand(params: {
   if (localRunnerDirect) {
     const direct = await localRunnerDirect.executeCommandDirect(runnerId, payload, signal);
     if (direct.handled) {
-      if (direct.status === 499 && direct.body.pre_send_abort === true) {
-        return {
-          ok: false,
-          code: String(direct.body.code ?? 'CLIENT_ABORTED'),
-          status: 499,
-          message: String(direct.body.message ?? 'Client disconnected.'),
-        };
-      }
-      if (direct.body.ok !== true) {
-        if (direct.status === 503 && direct.body.pre_delivery === true) {
-          return {
-            ok: false,
-            code: String(direct.body.error ?? 'command_rejected'),
-            status: direct.status,
-            data: { ...localSession, status: 'rejected', local: true },
-            message: String(direct.body.message ?? 'Local command rejected.'),
-          };
-        }
-        if (
-          isIndeterminateCommandStatus(direct.status) ||
-          direct.body.error === 'command_outcome_unknown' ||
-          direct.body.error === 'indeterminate' ||
-          direct.body.indeterminate === true
-        ) {
-          return {
-            ok: false,
-            code: 'COMMAND_OUTCOME_UNKNOWN',
-            ...(direct.status >= 400 ? { status: direct.status } : {}),
-            data: { ...localSession, status: 'indeterminate' },
-            message: 'Use read_session with this commandId before retrying.',
-          };
-        }
-        return {
-          ok: false,
-          code: String(direct.body.error ?? 'command_rejected'),
-          ...(direct.status >= 400 ? { status: direct.status } : {}),
-          message: String(direct.body.message ?? 'Local command rejected.'),
-        };
-      }
-      return { ok: true, data: { ...localSession, status: 'accepted', accepted: true, local: true } };
+      return normalizeLocalDirectCommandResult(direct, localSession, runnerId, hubSessionId, clientCmdId);
     }
     fellBackFromLocal = true;
   }
-
-  const targetsExistingSession = command.action !== 'connect' || command.mode !== 'create';
-  const needsFallbackCursorHydration =
-    fellBackFromLocal && cursor === 0 && (localCursor !== undefined || targetsExistingSession);
 
   if (signal?.aborted) {
     return {
@@ -291,6 +364,13 @@ async function submitRunnerCommand(params: {
       message: 'Client disconnected.',
     };
   }
+  if (isSyntheticLocalRunnerId(runnerId)) {
+    return syntheticLocalRunnerOfflineResult();
+  }
+
+  const targetsExistingSession = command.action !== 'connect' || command.mode !== 'create';
+  const needsFallbackCursorHydration =
+    fellBackFromLocal && cursor === 0 && (localCursor !== undefined || targetsExistingSession);
 
   let resolvedCloudCursor = cursor;
   if (needsFallbackCursorHydration) {
@@ -457,6 +537,12 @@ export async function executePcControlAction(params: {
         return validateAndEnrichReadSessionPage({ runnerId, hubSessionId: hub, after, commandId, body: localPage.body });
       }
     }
+    if (signal?.aborted) {
+      return { ok: false, code: 'CLIENT_ABORTED', status: 499, message: 'Client disconnected.' };
+    }
+    if (isSyntheticLocalRunnerId(runnerId)) {
+      return syntheticLocalRunnerOfflineResult(true);
+    }
     const path = `/v3/remote/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hub)}`;
     const query = new URLSearchParams({ after: String(after) });
     if (commandId) query.set('commandId', commandId);
@@ -530,13 +616,7 @@ export async function executePcControlAction(params: {
       }
     }
     if (isSyntheticLocalRunnerId(runnerId)) {
-      return {
-        ok: false,
-        code: 'runner_offline',
-        error: 'runner_offline',
-        status: 503,
-        message: 'Local osmat-runner is offline.',
-      };
+      return syntheticLocalRunnerOfflineResult();
     }
     const res = await agentHubClient.proxyJson(
       'GET',

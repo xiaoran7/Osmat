@@ -250,6 +250,7 @@
 /* Main Column & Full-Width Hard-Anchored Header (`ui-design` Rule 11) */
 .remote-main { position: relative; flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--remote-bg); overflow: hidden; }
 .remote-main > header {
+  position: relative; z-index: 60;
   width: 100%; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
   gap: 16px; min-block-size: calc(62px + var(--safe-top));
   padding: calc(10px + var(--safe-top)) calc(24px + var(--safe-right)) 10px calc(24px + var(--safe-left));
@@ -325,8 +326,58 @@
     transition: transform 0.25s var(--ease-sheet), visibility 0s linear 0s;
   }
 }
-@media (orientation: landscape) {
-  .remote-sidebar.is-drawer .remote-session-tree { flex: 1 0 auto; overflow: visible; }
+@media (orientation: landscape) and (max-height: 500px) {
+  .remote-sidebar.is-drawer {
+    gap: 4px;
+    padding-top: calc(6px + var(--safe-top));
+    padding-bottom: calc(6px + var(--safe-bottom));
+  }
+  .remote-sidebar.is-drawer .remote-sidebar-header {
+    min-height: 30px;
+    gap: 6px;
+  }
+  .remote-sidebar.is-drawer .remote-header-icon-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .remote-sidebar.is-drawer .sidebar-quick-actions {
+    padding: 0 2px;
+  }
+  .remote-sidebar.is-drawer .sidebar-new-chat-btn {
+    min-height: 32px;
+  }
+  .remote-sidebar.is-drawer .remote-attention-queue {
+    max-height: 96px;
+    padding: 6px 8px;
+    gap: 4px;
+    overscroll-behavior-y: auto;
+  }
+  .remote-sidebar.is-drawer .ah-sb-panel,
+  .remote-sidebar.is-drawer .ah-sb-controls {
+    gap: 4px;
+  }
+  .remote-sidebar.is-drawer .ah-sb-controls .cds-select-trigger.cds-select-compact {
+    min-block-size: 28px;
+    height: 28px;
+  }
+  .remote-sidebar.is-drawer .ah-sb-search-box {
+    height: 28px;
+  }
+  .remote-sidebar.is-drawer .ah-sb-archive-tabs,
+  .remote-sidebar.is-drawer .ah-sb-batch-toggle {
+    height: 30px;
+  }
+  .remote-sidebar.is-drawer .ah-sb-archive-tab {
+    height: 24px;
+  }
+  .remote-sidebar.is-drawer .remote-sidebar-footer {
+    gap: 4px;
+    padding-top: 6px;
+  }
+  .remote-sidebar.is-drawer .sidebar-quiet-status,
+  .remote-sidebar.is-drawer .sidebar-settings-btn {
+    min-height: 30px;
+  }
 }
 @media (max-width: 700px) {
   .remote-main > header { gap: 8px; padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left)); min-block-size: calc(56px + var(--safe-top)); }
@@ -531,8 +582,8 @@
   height: 34px;
   padding: 0;
   border-radius: 999px;
-  border: 1px solid var(--remote-line);
-  background: var(--well-bg);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--remote-ink);
   cursor: pointer;
   flex-shrink: 0;
@@ -579,7 +630,7 @@
 .rules-hub-rows { display: flex; flex-direction: column; gap: 8px; }
 .stat-tile.rules-hub-row { flex-direction: row; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; }
 .rules-hub-row-main {
-  flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px;
+  flex: 1 1 auto; min-width: 0; overflow: hidden; display: flex; flex-direction: column; gap: 4px;
   border: 0; background: transparent; padding: 0; text-align: left; color: inherit; cursor: pointer;
 }
 .rules-hub-row-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 0.84375rem; font-weight: 600; }

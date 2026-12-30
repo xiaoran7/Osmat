@@ -6,7 +6,7 @@
  * Author: Tanner
  */
 import { isTauriDesktopHost, notifyDesktopNative } from '../utils/tauriHostBridge';
-import { isWithinQuietHours, playDesktopAlertSound } from './desktopAlertSound';
+import { isWithinQuietHours, playDesktopAlertSound, type DesktopAlertSoundKind } from './desktopAlertSound';
 import { validateNtfyServerUrl } from './notificationValidation';
 import { sendFcmPushNotification } from './productConfigActions';
 
@@ -33,12 +33,13 @@ export interface OsmatNotificationDispatchPrefs {
 export const NTFY_FETCH_TIMEOUT_MS = 10_000;
 
 export interface OsmatNotificationMetadata {
-  type?: 'reply' | 'approval' | 'error' | 'test' | 'alert';
+  type?: 'reply' | 'approval' | 'cancel_approval' | 'question' | 'cancel_question' | 'error' | 'test' | 'alert';
   sessionId?: string;
   approvalId?: string;
   runnerId?: string;
   hubSessionId?: string;
   questionId?: string;
+  turnId?: string;
   skipLocalAlerts?: boolean;
 }
 
@@ -208,14 +209,20 @@ export async function dispatchOsmatNotification(
 
   const sessionId = meta?.sessionId?.trim() || undefined;
   const focused = bridge?.isAppInForeground?.() ?? (typeof document !== 'undefined' && !document.hidden && document.hasFocus());
-  const suppressLocal = nativeAlreadyHandlesAlert || Boolean(meta?.skipLocalAlerts);
+  const metaType = meta?.type;
+  const isCancelType = metaType === 'cancel_approval' || metaType === 'cancel_question';
+  const suppressLocal = nativeAlreadyHandlesAlert || Boolean(meta?.skipLocalAlerts) || isCancelType;
   const shouldPlayChime = notifPrefs.soundEnabled !== false && !isWithinQuietHours(notifPrefs);
+  const soundKind: DesktopAlertSoundKind =
+    metaType === 'cancel_approval' || metaType === 'cancel_question'
+      ? 'alert'
+      : (metaType ?? 'alert');
   const webChimePlayed =
     !hasAndroidBridge &&
     !suppressLocal &&
     typeof window !== 'undefined' &&
     shouldPlayChime
-      ? playDesktopAlertSound(meta?.type ?? 'alert', notifPrefs)
+      ? playDesktopAlertSound(soundKind, notifPrefs)
       : false;
   const osSilent = !shouldPlayChime || webChimePlayed;
   const delegateSessionAlertToAndroid = hasAndroidBridge && Boolean(sessionId);
@@ -244,6 +251,7 @@ export async function dispatchOsmatNotification(
         body,
         {
           sessionId: meta?.sessionId,
+          approvalId: meta?.approvalId,
           runnerId: meta?.runnerId,
           hubSessionId: meta?.hubSessionId,
           questionId: meta?.questionId,
@@ -335,7 +343,9 @@ export async function dispatchOsmatNotification(
       type: meta?.type ?? 'alert',
       ...(meta?.sessionId?.trim() ? { sessionId: meta.sessionId.trim() } : {}),
       ...(meta?.approvalId?.trim() ? { approvalId: meta.approvalId.trim() } : {}),
-      suppressWhenPcActive: !forceEvenIfFocused && notifPrefs.smartPcActiveMute !== false,
+      ...(meta?.questionId?.trim() ? { questionId: meta.questionId.trim() } : {}),
+      ...(meta?.turnId?.trim() ? { turnId: meta.turnId.trim() } : {}),
+      suppressWhenPcActive: !isCancelType && !forceEvenIfFocused && notifPrefs.smartPcActiveMute !== false,
     });
     fcmSent = fcmRes.ok && fcmRes.sent > 0;
     if (

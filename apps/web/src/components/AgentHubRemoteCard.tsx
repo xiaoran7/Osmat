@@ -98,13 +98,21 @@ export function AgentHubRemoteCard({
       />
 
       {activeTab === 'runner' ? (
-        <AgentHubRunnerSidecarCard store={store} target={agentHub?.activeTarget} />
+        <AgentHubRunnerSidecarCard
+          store={store}
+          target={agentHub?.activeTarget}
+          onRunnerMutated={
+            agentHub
+              ? () => agentHub.refreshSnapshot({ silent: true, forceHello: true, forceLocalRefresh: true })
+              : undefined
+          }
+        />
       ) : !configured ? (
         <div className="muted-text" style={{ fontSize: 13, lineHeight: 1.6 }}>
           {m.ahUnconfiguredHint}
         </div>
       ) : activeTab === 'insights' ? (
-        <AgentHubInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={runners} onToast={store.pushToast} />
+        <AgentHubInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={runners} verifiedLocalRunnerId={agentHub?.verifiedLocalRunnerId} onToast={store.pushToast} />
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           {errorMsg ? (

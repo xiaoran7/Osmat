@@ -586,10 +586,10 @@ internal object AgentHubFcmPayloadHandler {
         cancelNotification: (Context, Int) -> Boolean = ::cancelSystemNotification,
         activeNotifications: () -> Iterable<ActiveNotificationEntry> = { queryActiveNotifications(context) },
         onAmbiguousApprovalCancel: (Context, String, List<ActiveNotificationEntry>) -> Unit = { ctx, targetId, entries ->
-            ApprovalNotificationReconciler.reconcileAsync(ctx, targetId, entries, cancelNotification)
+            ApprovalNotificationReconciler.reconcileAsync(ctx, targetId, entries, cancelNotification, onRemoteApprovalCancelled)
         },
         onAmbiguousQuestionCancel: (Context, String, List<ActiveNotificationEntry>) -> Unit = { ctx, targetId, entries ->
-            QuestionNotificationReconciler.reconcileAsync(ctx, targetId, entries, cancelNotification)
+            QuestionNotificationReconciler.reconcileAsync(ctx, targetId, entries, cancelNotification, onRemoteQuestionCancelled)
         },
     ): Boolean {
         val type = data["type"]?.trim()?.lowercase()

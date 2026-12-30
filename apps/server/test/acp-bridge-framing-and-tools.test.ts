@@ -213,19 +213,14 @@ describe('ACP bridge open-tool settlement, session ID trimming, and JSON-RPC 2.0
     const { br } = await setupMockHub(async (req, res) => {
       const url = req.url ?? '';
       requestedPaths.push(`${req.method} ${url}`);
-      if (req.method === 'GET' && url === '/v1/sessions/sess_pad') {
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ session: { sessionId: 'sess_pad', workspacePath: '/tmp/ws', modelId: 'm1' } }));
-        return;
-      }
       if (req.method === 'GET' && url === '/v1/sessions/sess_pad?branch=active') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ session: { entries: [] } }));
+        res.end(JSON.stringify({ session: { sessionId: 'sess_pad', title: 'Padded', workspacePath: '/tmp/ws', modelId: 'm1', cancelled: false, entries: [] } }));
         return;
       }
-      if (req.method === 'GET' && url === '/v1/sessions/sess_raw') {
+      if (req.method === 'GET' && url === '/v1/sessions/sess_raw?branch=active') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ session: { sessionId: 'sess_raw', workspacePath: '/tmp/ws', modelId: 'm1' } }));
+        res.end(JSON.stringify({ session: { sessionId: 'sess_raw', title: 'Raw', workspacePath: '/tmp/ws', modelId: 'm1', cancelled: false, entries: [] } }));
         return;
       }
       if (req.method === 'POST' && url === '/v1/runs/stream') {
@@ -252,12 +247,11 @@ describe('ACP bridge open-tool settlement, session ID trimming, and JSON-RPC 2.0
     br.send({ jsonrpc: '2.0', id: 22, method: 'session/load', params: { sessionId: '  sess_raw  ' } });
     await br.waitFor(() => br.received.some((m) => m.id === 22));
 
-    expect(br.received.find((m) => m.id === 20)).toMatchObject({ result: { sessionId: 'osmat_sess_pad' } });
+    expect(br.received.find((m) => m.id === 20)).toMatchObject({ result: { sessionId: 'osmat_sess_pad', title: 'Padded', modelId: 'm1', cancelled: false, items: [] } });
     expect(br.received.find((m) => m.id === 21)).toMatchObject({ result: { sessionId: 'osmat_sess_pad', items: [] } });
-    expect(br.received.find((m) => m.id === 22)).toMatchObject({ result: { sessionId: 'osmat_sess_raw' } });
-    expect(requestedPaths).toContain('GET /v1/sessions/sess_pad');
-    expect(requestedPaths).toContain('GET /v1/sessions/sess_pad?branch=active');
-    expect(requestedPaths).toContain('GET /v1/sessions/sess_raw');
+    expect(br.received.find((m) => m.id === 22)).toMatchObject({ result: { sessionId: 'osmat_sess_raw', title: 'Raw', modelId: 'm1', cancelled: false, items: [] } });
+    expect(requestedPaths.filter((p) => p === 'GET /v1/sessions/sess_pad?branch=active')).toHaveLength(2);
+    expect(requestedPaths).toContain('GET /v1/sessions/sess_raw?branch=active');
 
     br.send({ jsonrpc: '2.0', id: 23, method: 'session/prompt', params: { sessionId: '  osmat_sess_pad  ', prompt: 'hello' } });
     await br.waitFor(() => br.received.some((m) => m.method === 'session/update'));
@@ -328,5 +322,64 @@ describe('ACP bridge open-tool settlement, session ID trimming, and JSON-RPC 2.0
     expect(rest.find((m) => m.id === 102)).toMatchObject({ id: 102, error: { code: -32603 } });
     expect(rest.find((m) => m.id === 103)).toMatchObject({ id: 103, result: { protocolVersion: '1.0' } });
     expect(rest).toHaveLength(3);
+  });
+
+  it('forwards slotId, permissionPolicy, harnessMode, maxTurns, and tieredTools to /v1/runs/stream when present and omits them when absent', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const { br } = await setupMockHub(async (req, res) => {
+      if (req.method === 'POST' && req.url === '/v1/runs/stream') {
+        const body = await readJsonBody(req);
+        capturedBodies.push(body);
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': String(body.runId ?? 'run_fwd') });
+        res.write(`event: run_done\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    br.send({
+      jsonrpc: '2.0',
+      id: 201,
+      method: 'session/prompt',
+      params: {
+        sessionId: 'osmat_s_fwd',
+        prompt: 'with execution fields',
+        slotId: 'slot-worktree-7',
+        permissionPolicy: 'plan',
+        harnessMode: 'omo-guarded',
+        maxTurns: 6,
+        tieredTools: false,
+      },
+    });
+    await br.waitFor(() => br.received.some((m) => m.id === 201));
+    expect(br.received.find((m) => m.id === 201)).toMatchObject({ result: { stopReason: 'end_turn', sessionId: 'osmat_s_fwd' } });
+
+    br.send({
+      jsonrpc: '2.0',
+      id: 202,
+      method: 'session/prompt',
+      params: {
+        sessionId: 'osmat_s_fwd',
+        prompt: 'without optional fields',
+      },
+    });
+    await br.waitFor(() => br.received.some((m) => m.id === 202));
+    expect(br.received.find((m) => m.id === 202)).toMatchObject({ result: { stopReason: 'end_turn', sessionId: 'osmat_s_fwd' } });
+
+    expect(capturedBodies).toHaveLength(2);
+    expect(capturedBodies[0]).toMatchObject({
+      sessionId: 's_fwd',
+      prompt: 'with execution fields',
+      slotId: 'slot-worktree-7',
+      permissionPolicy: 'plan',
+      harnessMode: 'omo-guarded',
+      maxTurns: 6,
+      tieredTools: false,
+    });
+    for (const key of ['slotId', 'permissionPolicy', 'harnessMode', 'maxTurns', 'tieredTools']) {
+      expect(Object.hasOwn(capturedBodies[1]!, key)).toBe(false);
+    }
   });
 });

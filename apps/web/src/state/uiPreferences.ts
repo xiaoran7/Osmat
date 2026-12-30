@@ -23,7 +23,16 @@ import {
   isValidExternalMediaUrl,
   type AccentPaletteTokens,
 } from './uiPrefsAppearance';
-import { sanitizeChatUiPrefs, sanitizeNotificationPrefs } from './uiPrefsSanitize';
+import {
+  emitUiPrefSanitizeWarning,
+  isLegacyDefaultGlassAppearance,
+  normalizeMediaRevision,
+  sanitizeBackgroundPrefs,
+  sanitizeChatUiPrefs,
+  sanitizeCrossDevicePrefs,
+  sanitizeNotificationPrefs,
+  sanitizePinnedModelIds,
+} from './uiPrefsSanitize';
 
 export {
   ACCENT_PALETTES,
@@ -124,6 +133,7 @@ export interface OsmatChatUiPrefs {
   suggestedReplies: boolean;
   closeToTray: boolean;
   zoomPct: 90 | 100 | 110;
+  pinnedModelIds?: string[];
 }
 
 export interface OsmatCrossDevicePrefs {
@@ -166,14 +176,6 @@ const THEME_STORAGE_KEY = 'osmat-theme';
 const PREFS_DEBOUNCE_MS = 150;
 
 let mediaRevisionSeq = 0;
-
-function normalizeMediaRevision(raw: unknown): string {
-  if (typeof raw === 'string') return raw.trim();
-  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
-    return String(Math.floor(raw));
-  }
-  return '';
-}
 
 function randomMediaRevisionEntropy(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -263,6 +265,7 @@ export const DEFAULT_UI_PREFS: OsmatUiPreferences = {
     suggestedReplies: false,
     closeToTray: true,
     zoomPct: 100,
+    pinnedModelIds: [],
   },
   crossDevice: {
     enablePcControlTools: true,
@@ -272,6 +275,19 @@ export const DEFAULT_UI_PREFS: OsmatUiPreferences = {
   },
   keybindings: {},
 };
+
+export function togglePinnedModelId(
+  current: readonly string[] | undefined,
+  modelId: string,
+): string[] {
+  const clean = sanitizePinnedModelIds(current);
+  const target = modelId.trim();
+  if (!target) return clean;
+  if (clean.includes(target)) {
+    return clean.filter((id) => id !== target);
+  }
+  return sanitizePinnedModelIds([...clean, target]);
+}
 
 export function applySurfaceMaterialChoice(
   prev: OsmatUiPreferences,
@@ -340,76 +356,80 @@ export function readStoredUiPrefs(options?: { includeQuery?: boolean }): OsmatUi
   }
   if (!isPlainObject(parsedRaw)) return readFallbackUiPrefs(options);
   const parsed = parsedRaw as Partial<OsmatUiPreferences>;
-  const rawBg: Partial<OsmatBackgroundPrefs> = isPlainObject(parsed.background) ? parsed.background : {};
-    const schemaVer = typeof rawBg.glassSchemaVer === 'number' ? rawBg.glassSchemaVer : 0;
-    const cleanMediaUrl =
-      typeof rawBg.mediaExternalUrl === 'string' && isValidExternalMediaUrl(rawBg.mediaExternalUrl)
-        ? rawBg.mediaExternalUrl.trim()
-        : '';
-    const oldDefault = schemaVer < 7 && rawBg.mode === 'default' && parsed.surfaceStyle === 'acrylic'
-      && (rawBg.glassAlpha ?? 0.72) === 0.72 && (rawBg.acrylicBlurPx ?? 22) === 22
-      && (rawBg.veilPct ?? 14) === 14 && (rawBg.specularPct ?? 64) === 64;
-    const migratedMode = !oldDefault && rawBg.mode && ['default', 'preset', 'diy', 'media'].includes(rawBg.mode)
-      ? rawBg.mode : 'none';
-    const surfaceStyle = !oldDefault && (parsed.surfaceStyle === 'liquid' || parsed.surfaceStyle === 'acrylic')
-      ? parsed.surfaceStyle : 'solid';
-    // v2.5.4 (schema v6): lift overly transparent legacy glass (< 0.56 alpha) on upgrade,
-    // while allowing full 0%–100% DIY transparency (`glassAlpha` 0.00–1.00) once on v6+.
-    const rawAlpha = typeof rawBg.glassAlpha === 'number' ? rawBg.glassAlpha : DEFAULT_UI_PREFS.background.glassAlpha;
-    const migratedAlpha = schemaVer < 2 || (schemaVer < 6 && surfaceStyle !== 'solid' && rawAlpha < 0.56)
-      ? DEFAULT_UI_PREFS.background.glassAlpha
-      : Math.min(1, Math.max(0, rawAlpha));
-    const migratedBlur =
-      schemaVer < 6 && surfaceStyle !== 'solid' && (typeof rawBg.acrylicBlurPx !== 'number' || rawBg.acrylicBlurPx < 18)
-        ? (surfaceStyle === 'liquid' ? 20 : DEFAULT_UI_PREFS.background.acrylicBlurPx)
-        : (typeof rawBg.acrylicBlurPx === 'number' ? rawBg.acrylicBlurPx : DEFAULT_UI_PREFS.background.acrylicBlurPx);
-    const notifications = sanitizeNotificationPrefs(
-      parsed.notifications,
-      DEFAULT_UI_PREFS.notifications,
-      CURRENT_NOTIF_SCHEMA_VER,
-    );
-    cachedHapticsEnabled = notifications.haptics;
-    setCachedHapticsEnabled(notifications.haptics);
-    const prevPaletteVer = typeof parsed.paletteVer === 'number' ? parsed.paletteVer : 0;
-    const migratedAccent: AccentPresetId =
-      prevPaletteVer < CURRENT_PALETTE_VER && (!parsed.accent || parsed.accent === 'forest')
-        ? 'osmanthus'
-        : typeof parsed.accent === 'string' && Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, parsed.accent)
-          ? (parsed.accent as AccentPresetId)
-          : 'osmanthus';
-    const chat = sanitizeChatUiPrefs(
-      parsed.chat,
-      DEFAULT_UI_PREFS.chat,
-      CURRENT_CHAT_SCHEMA_VER,
-    );
-    const queryLocale = options?.includeQuery !== false ? readQueryLocale() : null;
-    const keybindings = sanitizeShortcutKeybindings(parsed.keybindings);
-    syncShortcutKeybindingsSnapshot(keybindings);
-    return {
-      locale: queryLocale ?? (parsed.locale === 'en' || parsed.locale === 'zh' ? parsed.locale : readStoredLocale(options)),
+  const invalidPaths: string[] = [];
+  const onInvalid = (path: string) => {
+    invalidPaths.push(path);
+  };
+  const rawBg: Record<string, unknown> = isPlainObject(parsed.background) ? parsed.background : {};
+  const rawSurfaceStyle: SurfaceMaterialStyle =
+    parsed.surfaceStyle === 'liquid' || parsed.surfaceStyle === 'acrylic'
+      ? parsed.surfaceStyle
+      : 'solid';
+  const oldDefault = isLegacyDefaultGlassAppearance(rawBg, rawSurfaceStyle, DEFAULT_UI_PREFS.background, 0);
+  const surfaceStyle: SurfaceMaterialStyle = oldDefault ? 'solid' : rawSurfaceStyle;
+  const background = sanitizeBackgroundPrefs(
+    parsed.background,
+    {
+      ...DEFAULT_UI_PREFS.background,
+      specularPct: surfaceStyle === 'liquid' ? 88 : 64,
+    },
+    {
+      currentSchemaVer: CURRENT_GLASS_SCHEMA_VER,
+      applySchemaMigrations: true,
+      forceModeNone: oldDefault,
       surfaceStyle,
-      accent: migratedAccent,
-      paletteVer: CURRENT_PALETTE_VER,
-      pureBlack: Boolean(parsed.pureBlack),
-      textSize: parsed.textSize && ['small', 'default', 'large', 'largest'].includes(parsed.textSize) ? parsed.textSize : 'default',
-      background: {
-        ...DEFAULT_UI_PREFS.background,
-        ...rawBg,
-        mode: migratedMode,
-        mediaExternalUrl: cleanMediaUrl,
-        hasStoredBlob: Boolean(rawBg.hasStoredBlob && (migratedMode === 'media' || rawBg.mediaKind)),
-        mediaRevision: normalizeMediaRevision(rawBg.mediaRevision),
-        glassAlpha: migratedAlpha,
-        acrylicBlurPx: migratedBlur,
-        veilPct: typeof rawBg.veilPct === 'number' ? rawBg.veilPct : DEFAULT_UI_PREFS.background.veilPct,
-        specularPct: typeof rawBg.specularPct === 'number' ? rawBg.specularPct : (surfaceStyle === 'liquid' ? 88 : 64),
-        glassSchemaVer: CURRENT_GLASS_SCHEMA_VER,
-      },
-      notifications,
-      chat,
-      crossDevice: { ...DEFAULT_UI_PREFS.crossDevice!, ...(isPlainObject(parsed.crossDevice) ? parsed.crossDevice : {}) },
-      keybindings,
-    };
+      onInvalid,
+    },
+  );
+  const notifications = sanitizeNotificationPrefs(
+    parsed.notifications,
+    DEFAULT_UI_PREFS.notifications,
+    CURRENT_NOTIF_SCHEMA_VER,
+    { onInvalid },
+  );
+  cachedHapticsEnabled = notifications.haptics;
+  setCachedHapticsEnabled(notifications.haptics);
+  const prevPaletteVer = typeof parsed.paletteVer === 'number' && Number.isFinite(parsed.paletteVer) ? parsed.paletteVer : 0;
+  const migratedAccent: AccentPresetId =
+    prevPaletteVer < CURRENT_PALETTE_VER && (!parsed.accent || parsed.accent === 'forest')
+      ? 'osmanthus'
+      : typeof parsed.accent === 'string' && Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, parsed.accent)
+        ? (parsed.accent as AccentPresetId)
+        : 'osmanthus';
+  const chat = sanitizeChatUiPrefs(
+    parsed.chat,
+    DEFAULT_UI_PREFS.chat,
+    CURRENT_CHAT_SCHEMA_VER,
+    { onInvalid },
+  );
+  const crossDevice = sanitizeCrossDevicePrefs(
+    parsed.crossDevice,
+    DEFAULT_UI_PREFS.crossDevice!,
+    onInvalid,
+  );
+  let pureBlack = DEFAULT_UI_PREFS.pureBlack;
+  if (typeof parsed.pureBlack === 'boolean') {
+    pureBlack = parsed.pureBlack;
+  } else if (parsed.pureBlack !== undefined) {
+    onInvalid('pureBlack');
+  }
+  emitUiPrefSanitizeWarning(invalidPaths, 'boot');
+  const queryLocale = options?.includeQuery !== false ? readQueryLocale() : null;
+  const keybindings = sanitizeShortcutKeybindings(parsed.keybindings);
+  syncShortcutKeybindingsSnapshot(keybindings);
+  return {
+    locale: queryLocale ?? (parsed.locale === 'en' || parsed.locale === 'zh' ? parsed.locale : readStoredLocale(options)),
+    surfaceStyle,
+    accent: migratedAccent,
+    paletteVer: CURRENT_PALETTE_VER,
+    pureBlack,
+    textSize: parsed.textSize && ['small', 'default', 'large', 'largest'].includes(parsed.textSize) ? parsed.textSize : 'default',
+    background,
+    notifications,
+    chat,
+    crossDevice,
+    keybindings,
+  };
 }
 
 function writeStoredUiPrefs(prefs: OsmatUiPreferences): void {

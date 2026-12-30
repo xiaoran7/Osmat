@@ -13,6 +13,9 @@ import dev.tanner.osmat.keepalive.VivoPowerGuide
 import dev.tanner.osmat.privilege.ShizukuController
 import dev.tanner.osmat.push.OsmatPushManager
 import dev.tanner.osmat.security.BiometricGuard
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.Base64
@@ -119,12 +122,11 @@ class OsmatAndroidBridge(
     @JavascriptInterface
     fun emergencyStopShizuku(): String {
         if (!requireTrustedBridgeOrigin()) return UNTRUSTED_ORIGIN_JSON
-        activity.shizukuBinderManager.disarmAndKillSwitch()
-        return buildJsonObject {
-            put("ok", true)
-            put("disarmed", true)
-            put("shizuku", activity.shizukuBinderManager.refreshState().toJson())
-        }.toString()
+        return performEmergencyStop(
+            disarmAndKillSwitch = { activity.shizukuBinderManager.disarmAndKillSwitch() },
+            abortActiveRuns = { reason -> OsmatKeepAliveService.abortAllActiveRuns(reason) },
+            refreshShizukuJson = { activity.shizukuBinderManager.refreshState().toJson() },
+        )
     }
 
     @JavascriptInterface
@@ -479,6 +481,21 @@ class OsmatAndroidBridge(
 
     internal companion object {
         internal const val UNTRUSTED_ORIGIN_JSON = """{"ok":false,"error":"untrusted_origin"}"""
+
+        internal fun performEmergencyStop(
+            disarmAndKillSwitch: () -> Unit,
+            abortActiveRuns: (reason: String) -> List<String>,
+            refreshShizukuJson: () -> JsonObject,
+        ): String {
+            val abortedRuns = abortActiveRuns("Emergency stop activated from app.")
+            disarmAndKillSwitch()
+            return buildJsonObject {
+                put("ok", true)
+                put("disarmed", true)
+                put("abortedRuns", buildJsonArray { abortedRuns.forEach(::add) })
+                put("shizuku", refreshShizukuJson())
+            }.toString()
+        }
 
         internal fun resolveMirroredActiveSessionKey(
             currentActiveSessionKey: String,

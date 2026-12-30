@@ -5,15 +5,15 @@
  * - Click opens a portaled stacked-bar breakdown chart with real session, prompt, memory & attachment token metrics.
  * Author: Tanner
  */
-import { estimateEntryPayloadTokens } from '@osmat/harness';
-import type { ContextEditPayload, SessionTreeEntry, WireTokenUsage } from '@osmat/protocol';
+import { estimateDocumentsTokens } from '@osmat/harness/entry-tokens';
+import { resolveActiveBranchContextBuckets } from '@osmat/harness/session-context-summary';
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { ESTIMATED_TOKENS_PER_IMAGE, estimateTextTokens, parseContextPolicy } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
-import { formatOptionalUsd } from '../lib/usageCost';
+import { formatOptionalUsd, resolveTotalPromptTokens, safeNonNegativeTokenCount } from '../lib/usageCost';
 import { getSessionActiveBranchEntries } from '../state/productSessionTree';
-import { getSessionRunUsage, getStreamingDeltaSnapshot, subscribeStreamingDelta } from '../state/ephemeralStores';
+import { getStreamingDeltaSnapshot, subscribeStreamingDelta, useSessionRunUsage } from '../state/ephemeralStores';
 import { readStoredUiPrefs } from '../state/uiPreferences';
 import type { OsmatProductStore } from '../types/product';
 import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerModelPopover';
@@ -53,6 +53,7 @@ interface BaseSessionContextUsage {
   memoryTokens: number;
   messagesTokens: number;
   toolsTokens: number;
+  needsSummaryRefresh?: boolean;
 }
 
 function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContextUsage {
@@ -84,143 +85,16 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
   let systemTokens = systemPromptTokens + toolSchemaTokens;
 
   const entries = getSessionActiveBranchEntries(store.activeSession?.entries ?? [], store.activeSession?.activeLeafId);
-  const hasValidTokensAfter = (entry: SessionTreeEntry): boolean => {
-    const tokensAfter = entry.compaction?.tokensAfter;
-    return typeof tokensAfter === 'number' && Number.isFinite(tokensAfter) && tokensAfter > 0;
-  };
-  let startIndex = 0;
-  let keptRangeStart = -1;
-  let compactedBaseTokens = 0;
-  let latestFullCompactionIdx = -1;
-  let meterCompactionIdx = -1;
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const entry = entries[i];
-    if (entry?.kind !== 'compaction') continue;
-    if (entry.compaction?.foldOnly) {
-      if (meterCompactionIdx === -1 && hasValidTokensAfter(entry)) {
-        meterCompactionIdx = i;
-      }
-      continue;
-    }
-    latestFullCompactionIdx = i;
-    if (meterCompactionIdx === -1 && hasValidTokensAfter(entry)) {
-      meterCompactionIdx = i;
-    }
-    break;
-  }
-
-  if (latestFullCompactionIdx >= 0) {
-    const fullCompactionEntry = entries[latestFullCompactionIdx]!;
-    const firstKeptId = fullCompactionEntry.compaction?.firstKeptEntryId ?? null;
-    const firstKeptIdx = firstKeptId ? entries.findIndex((item) => item.id === firstKeptId) : -1;
-
-    if (meterCompactionIdx >= 0) {
-      const meterEntry = entries[meterCompactionIdx]!;
-      const recordedSchemaTokens =
-        typeof meterEntry.compaction?.toolSchemaTokens === 'number' &&
-        Number.isFinite(meterEntry.compaction.toolSchemaTokens) &&
-        meterEntry.compaction.toolSchemaTokens > 0
-          ? meterEntry.compaction.toolSchemaTokens
-          : 0;
-      if (!hasCompiledToolSchema && recordedSchemaTokens > 0) {
-        systemTokens += recordedSchemaTokens;
-      }
-      const promptBaseTokens =
-        (compiledTotal > 0 ? compiledTotal : systemPromptTokens + effectiveMemoryTokens) + recordedSchemaTokens;
-      compactedBaseTokens = Math.max(0, meterEntry.compaction!.tokensAfter - promptBaseTokens);
-      keptRangeStart =
-        firstKeptIdx >= 0 && firstKeptIdx !== latestFullCompactionIdx
-          ? firstKeptIdx
-          : latestFullCompactionIdx + 1;
-      startIndex = firstKeptIdx > meterCompactionIdx ? firstKeptIdx : meterCompactionIdx + 1;
-    } else {
-      compactedBaseTokens =
-        typeof fullCompactionEntry.tokenEstimate === 'number' && fullCompactionEntry.tokenEstimate > 0
-          ? fullCompactionEntry.tokenEstimate
-          : estimateTextTokens(fullCompactionEntry.content);
-      startIndex = firstKeptIdx >= 0 ? firstKeptIdx : latestFullCompactionIdx + 1;
-    }
-  } else {
-    meterCompactionIdx = -1;
-  }
-
-  const editScanStart = keptRangeStart >= 0 ? Math.min(keptRangeStart, startIndex) : startIndex;
-  let editsAtMeter: Map<string, ContextEditPayload> | null = null;
-  let editsByTarget: Map<string, ContextEditPayload> | null = null;
-  for (let i = editScanStart; i < entries.length; i += 1) {
-    const entry = entries[i];
-    if (entry?.kind === 'context_edit' && entry.contextEdit) {
-      if (!editsByTarget) editsByTarget = new Map();
-      editsByTarget.set(entry.contextEdit.targetEntryId, entry.contextEdit);
-      if (meterCompactionIdx >= 0 && i < meterCompactionIdx) {
-        if (!editsAtMeter) editsAtMeter = new Map();
-        editsAtMeter.set(entry.contextEdit.targetEntryId, entry.contextEdit);
-      }
-    }
-  }
-
-  const estimateEntry = (entry: SessionTreeEntry): number => {
-    const stamped = typeof entry.tokenEstimate === 'number' && entry.tokenEstimate > 0 ? entry.tokenEstimate : 0;
-    const hasAssistantPayload =
-      entry.kind === 'assistant' &&
-      Boolean(entry.thinkingBlocks?.length || entry.thinkingSignature || entry.redactedThinking || entry.toolCalls?.length);
-    if (stamped > 0 && !hasAssistantPayload) return stamped;
-    const payloadTokens = estimateEntryPayloadTokens(entry);
-    return stamped > 0 ? Math.max(stamped, payloadTokens) : payloadTokens;
-  };
-
-  const estimateActiveEntry = (
-    entry: SessionTreeEntry,
-    edits: Map<string, ContextEditPayload> | null = editsByTarget,
-  ): number => {
-    const edit = edits?.get(entry.id);
-    if (edit?.action === 'omit') return 0;
-    if (edit?.action === 'fold') {
-      return edit.foldedSummary !== undefined
-        ? estimateTextTokens(edit.foldedSummary)
-        : edit.savedTokens > 0
-          ? Math.max(16, estimateEntry(entry) - Math.max(0, edit.savedTokens))
-          : estimateTextTokens('[context folded]');
-    }
-    return estimateEntry(entry);
-  };
-
-  let toolsTokens = 0;
-  if (keptRangeStart >= 0 && meterCompactionIdx >= 0) {
-    let postMeterSaved = 0;
-    let keptToolsTokens = 0;
-    for (let i = keptRangeStart; i < meterCompactionIdx; i += 1) {
-      const entry = entries[i];
-      if (!entry || entry.kind === 'context_edit' || entry.kind === 'compaction') continue;
-      const currentTokens = estimateActiveEntry(entry, editsByTarget);
-      if (editsByTarget) {
-        const meterTokens = estimateActiveEntry(entry, editsAtMeter);
-        if (meterTokens > currentTokens) {
-          postMeterSaved += meterTokens - currentTokens;
-        }
-      }
-      if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
-        keptToolsTokens += currentTokens;
-      }
-    }
-    if (postMeterSaved > 0) {
-      compactedBaseTokens = Math.max(0, compactedBaseTokens - postMeterSaved);
-    }
-    const reallocatedTools = Math.min(compactedBaseTokens, keptToolsTokens);
-    compactedBaseTokens -= reallocatedTools;
-    toolsTokens += reallocatedTools;
-  }
-
-  let messagesTokens = compactedBaseTokens;
-  for (let i = startIndex; i < entries.length; i += 1) {
-    const entry = entries[i];
-    if (!entry || entry.kind === 'context_edit' || entry.kind === 'compaction') continue;
-    const est = estimateActiveEntry(entry);
-    if (entry.kind === 'tool_call' || entry.kind === 'tool_result') {
-      toolsTokens += est;
-    } else if (entry.kind === 'user' || entry.kind === 'assistant') {
-      messagesTokens += est;
-    }
+  const resolved = resolveActiveBranchContextBuckets(
+    entries,
+    { compiledTotal, systemPromptTokens, effectiveMemoryTokens },
+    {
+      hasMoreOlder: Boolean(store.activeSessionPagination?.hasMoreOlder),
+      contextSummary: store.activeSessionPagination?.contextSummary,
+    },
+  );
+  if (!hasCompiledToolSchema && resolved.recordedSchemaTokens > 0) {
+    systemTokens += resolved.recordedSchemaTokens;
   }
 
   return {
@@ -228,8 +102,9 @@ function computeBaseSessionContext(store: OsmatProductStore): BaseSessionContext
     modelLabel,
     systemTokens,
     memoryTokens: effectiveMemoryTokens,
-    messagesTokens,
-    toolsTokens,
+    messagesTokens: resolved.messagesTokens,
+    toolsTokens: resolved.toolsTokens,
+    ...(resolved.needsSummaryRefresh ? { needsSummaryRefresh: true } : {}),
   };
 }
 
@@ -289,6 +164,7 @@ export function computeContextUsageBreakdown(
   const attachedTokens =
     quotesTokens +
     (store.attachedImages?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE +
+    estimateDocumentsTokens(store.attachedDocuments) +
     estimateTextTokens(composerDraft);
   return finalizeContextUsageBreakdown(base, streamingTokens, attachedTokens);
 }
@@ -349,7 +225,7 @@ export function ContextUsageButton({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const style = useComposerPopoverStyle({
-    open, anchorRef: card, composerCardRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
+    open, anchorRef: isMobile ? triggerRef : card, composerCardRef: card, isMobile, desiredDesktopWidth: 352, align: 'end',
   });
   useComposerPopoverFocus({
     open,
@@ -450,8 +326,29 @@ export function ComposerContextRing({
   );
   const baseUsage = useMemo(
     () => computeBaseSessionContext(store),
-    [store.models, store.selectedModelId, store.compiledPrompt, store.memory, store.skills, store.activeSession],
+    [
+      store.models,
+      store.selectedModelId,
+      store.compiledPrompt,
+      store.memory,
+      store.skills,
+      store.activeSession,
+      store.activeSessionPagination,
+    ],
   );
+  const refreshedSummaryKeyRef = useRef<string | null>(null);
+  const activeSessionId = store.activeSession?.sessionId;
+  const activeLeafId = store.activeSession?.activeLeafId ?? '';
+  const activeEntryCount = store.activeSession?.entries?.length ?? 0;
+  const refreshContextSummary = store.refreshContextSummary;
+  useEffect(() => {
+    if (!baseUsage.needsSummaryRefresh || !activeSessionId || !refreshContextSummary) return;
+    const key = `${activeSessionId}:${activeLeafId}:${activeEntryCount}`;
+    if (refreshedSummaryKeyRef.current === key) return;
+    refreshedSummaryKeyRef.current = key;
+    void refreshContextSummary(activeSessionId);
+  }, [activeEntryCount, activeLeafId, activeSessionId, baseUsage.needsSummaryRefresh, refreshContextSummary]);
+
   const quotesTokens = useMemo(
     () => (store.quotes ?? []).reduce((sum, q) => sum + estimateTextTokens(q.label) + estimateTextTokens(q.text), 0),
     [store.quotes],
@@ -464,9 +361,10 @@ export function ComposerContextRing({
         liveStreamingTokens,
         quotesTokens +
           (store.attachedImages?.length ?? 0) * ESTIMATED_TOKENS_PER_IMAGE +
+          estimateDocumentsTokens(store.attachedDocuments) +
           estimateTextTokens(composerDraft),
       ),
-    [baseUsage, liveStreamingTokens, quotesTokens, store.attachedImages, composerDraft],
+    [baseUsage, liveStreamingTokens, quotesTokens, store.attachedImages, store.attachedDocuments, composerDraft],
   );
 
   const compactLabel = `${formatTokensCompactK(summary.usedTokens)} / ${formatTokensCompactK(summary.maxTokens)}`;
@@ -523,37 +421,25 @@ export function ComposerContextRing({
   );
 }
 
-function safeTokenCount(value: number | undefined): number {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
-}
-
-function resolvePromptTokens(usage: WireTokenUsage | undefined): number {
-  if (!usage) return 0;
-  const totalInput = safeTokenCount(usage.totalInputTokens);
-  if (totalInput > 0) return totalInput;
-  const cacheInput = safeTokenCount(usage.cacheInputTokens);
-  return cacheInput > 0 ? cacheInput : safeTokenCount(usage.inputTokens);
-}
-
 export function ContextBreakdown({ store, summary, isEn }: {
   store: OsmatProductStore;
   summary: ContextUsageSummary;
   isEn: boolean;
 }) {
   const capacity = Math.max(summary.maxTokens, summary.usedTokens);
-  const runUsage = getSessionRunUsage(store.activeSession?.sessionId);
+  const runUsage = useSessionRunUsage(store.activeSession?.sessionId);
   const lastTurn = runUsage?.lastTurnUsage?.reported !== false ? runUsage?.lastTurnUsage : undefined;
   const totalUsage = runUsage?.totalUsage;
-  const lastTurnPrompt = resolvePromptTokens(lastTurn);
-  const lastTurnCacheInput = safeTokenCount(lastTurn?.cacheInputTokens);
-  const lastTurnCacheRead = safeTokenCount(lastTurn?.cacheReadTokens);
-  const lastTurnCacheWrite = safeTokenCount(lastTurn?.cacheWriteTokens);
+  const lastTurnPrompt = resolveTotalPromptTokens(lastTurn);
+  const lastTurnCacheInput = safeNonNegativeTokenCount(lastTurn?.cacheInputTokens);
+  const lastTurnCacheRead = safeNonNegativeTokenCount(lastTurn?.cacheReadTokens);
+  const lastTurnCacheWrite = safeNonNegativeTokenCount(lastTurn?.cacheWriteTokens);
   const totalReported = totalUsage && totalUsage.reported !== false ? totalUsage : undefined;
-  const totalInput = resolvePromptTokens(totalReported);
-  const totalOutput = safeTokenCount(totalReported?.outputTokens);
-  const legacyCacheInput = !lastTurn ? safeTokenCount(totalReported?.cacheInputTokens) : 0;
-  const legacyCacheRead = !lastTurn ? safeTokenCount(totalReported?.cacheReadTokens) : 0;
-  const legacyCacheWrite = !lastTurn ? safeTokenCount(totalReported?.cacheWriteTokens) : 0;
+  const totalInput = resolveTotalPromptTokens(totalReported);
+  const totalOutput = safeNonNegativeTokenCount(totalReported?.outputTokens);
+  const legacyCacheInput = !lastTurn ? safeNonNegativeTokenCount(totalReported?.cacheInputTokens) : 0;
+  const legacyCacheRead = !lastTurn ? safeNonNegativeTokenCount(totalReported?.cacheReadTokens) : 0;
+  const legacyCacheWrite = !lastTurn ? safeNonNegativeTokenCount(totalReported?.cacheWriteTokens) : 0;
   const hasReportedRunUsage = Boolean((lastTurn && lastTurnPrompt > 0) || (totalReported && (totalInput > 0 || totalOutput > 0)));
   const showUnknownUsage = Boolean(!hasReportedRunUsage && totalUsage?.reported === false);
   const lastRunCostUsd = runUsage?.lastRunCostUsd ?? null;

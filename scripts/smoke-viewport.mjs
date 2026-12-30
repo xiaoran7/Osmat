@@ -34,6 +34,8 @@ import {
   prepareSafeProfileDir,
   stopChildProcess,
 } from './smoke-cdp-harness.mjs';
+import { checkContextOverlayFocus, checkSidechatFocus } from './smoke-sidebar-focus.mjs';
+import { runLandscapeDrawerSmoke } from './smoke-landscape-drawer.mjs';
 
 const ROOT = process.cwd();
 const args = process.argv.slice(2);
@@ -42,45 +44,6 @@ const screenshotsDir = ssIdx >= 0 && args[ssIdx + 1] ? resolve(args[ssIdx + 1]) 
 if (screenshotsDir) mkdirSync(screenshotsDir, { recursive: true });
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-
-async function checkSidechatFocus(cdp, sessionId, mobile) {
-  const trigger = mobile ? '.session-actions > button' : '.header-action-pill[aria-controls="osmat-context-sidebar"]';
-  const key = async (key, windowsVirtualKeyCode) => {
-    for (const type of ['keyDown', 'keyUp']) {
-      const text = type === 'keyDown' && key === 'Enter' ? '\r' : '';
-      await cdp.send('Input.dispatchKeyEvent', { type, key, code: key, windowsVirtualKeyCode, text }, sessionId);
-    }
-  };
-  const waitFor = expression => cdp.eval(sessionId, `(async () => {
-    const until = performance.now() + 3000;
-    while (performance.now() < until) {
-      if (${expression}) return true;
-      await new Promise(requestAnimationFrame);
-    }
-    return false;
-  })()`);
-  for (const action of mobile ? ['escape', 'back'] : ['escape', 'back', 'outside']) {
-    await cdp.eval(sessionId, `document.querySelector('${trigger}').focus()`);
-    await key('Enter', 13);
-    if (mobile) {
-      const menuItem = `Array.from(document.querySelectorAll('.session-actions-menu button')).find(button => /侧聊|Sidechat/.test(button.textContent))`;
-      if (!await waitFor(menuItem)) return 'missing sidechat menu item';
-      await cdp.eval(sessionId, `${menuItem}.focus()`);
-      await key('Enter', 13);
-    }
-    if (!await waitFor(`document.activeElement?.id === 'osmat-context-sidebar'`)) {
-      return `${action}: focus did not enter drawer from ${await cdp.eval(sessionId, 'document.activeElement.outerHTML.slice(0, 120)')}`;
-    }
-    const target = action === 'outside' ? '.remote-composer-card .is-model' : trigger;
-    if (action === 'outside') await cdp.eval(sessionId, `document.querySelector('${target}').focus()`);
-    if (action === 'back') await cdp.eval(sessionId, `document.querySelector('.ctx-sidebar-header button').focus()`);
-    if (action === 'back') await key('Enter', 13);
-    else await key('Escape', 27);
-    if (!await waitFor(`!document.getElementById('osmat-context-sidebar') && document.activeElement === document.querySelector('${target}')`)) {
-      return `${action}: focus lost to ${await cdp.eval(sessionId, 'document.activeElement.outerHTML.slice(0, 85)')}`;
-    }
-  }
-}
 
 async function runScenario(cdp, baseUrl, spec, failures) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
@@ -91,12 +54,13 @@ async function runScenario(cdp, baseUrl, spec, failures) {
   try {
     await cdp.send('Page.enable', {}, sessionId);
     await cdp.send('Runtime.enable', {}, sessionId);
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: spec.width,
-      height: spec.height,
+    const setViewport = (width, height) => cdp.send('Emulation.setDeviceMetricsOverride', {
+      width,
+      height,
       deviceScaleFactor: spec.mobile ? 2 : 1,
       mobile: spec.mobile,
     }, sessionId);
+    await setViewport(spec.width, spec.height);
     if (spec.mobile) {
       await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 }, sessionId);
     }
@@ -315,18 +279,47 @@ async function runScenario(cdp, baseUrl, spec, failures) {
     }
 
     // Check 2: Open seeded conversation & verify minimalist assistant message + merged activity card
-    const openedChat = await cdp.eval(sessionId, `(() => {
+    await cdp.eval(sessionId, `(async () => {
       const mobileBtn = document.querySelector('.mobile-menu-btn');
       if (mobileBtn && getComputedStyle(mobileBtn).display !== 'none') mobileBtn.click();
-      return true;
+      await new Promise(requestAnimationFrame);
+      const drawer = document.querySelector('#osmat-remote-sidebar');
+      await Promise.all(drawer.getAnimations().map(animation => animation.finished));
     })()`);
-    if (openedChat) await delay(260);
 
-    const sidebarIssues = await cdp.eval(sessionId, `(() => {
+    if (spec.mobile) {
+      const touch = await cdp.eval(sessionId, `(() => {
+        const row = document.querySelector('.ah-tree-row-main');
+        const rect = row?.getBoundingClientRect();
+        if (!rect) return null;
+        const point = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+        return row.contains(document.elementFromPoint(point.x, point.y)) ? point : null;
+      })()`);
+      if (touch) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [touch] }, sessionId);
+        await cdp.eval(sessionId, `(async () => {
+          const until = performance.now() + 1500;
+          while (!document.querySelector('.ah-sb-batch-done') && performance.now() < until) {
+            await new Promise(requestAnimationFrame);
+          }
+        })()`);
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }, sessionId);
+        const selected = await cdp.eval(sessionId, `(async () => {
+          await new Promise(requestAnimationFrame);
+          const checked = document.querySelectorAll('.ah-tree-row-main[aria-pressed="true"]');
+          const done = document.querySelector('.ah-sb-batch-done');
+          done?.click();
+          return !!done && checked.length === 1;
+        })()`);
+        if (!selected) failures.push(`[${spec.name}] Long press did not select exactly one session`);
+      } else failures.push(`[${spec.name}] First session unreachable before long press`);
+    }
+    const sidebarIssues = await cdp.eval(sessionId, `(async () => {
       const sidebar = document.querySelector('#osmat-remote-sidebar');
       const sr = sidebar.getBoundingClientRect();
       const issues = [];
       if (!sr.width || sidebar.querySelector('.is-sidebar-switcher')) issues.push('multiple or missing lists');
+      if (sidebar.querySelector('.ah-sb-batch-toggle, .ah-sb-new-group-btn, .ah-sb-batch-done')) issues.push('unexpected batch or folder button');
       if (!document.querySelector('.is-remote-agent-trigger')) issues.push('agent picker missing');
       for (const b of sidebar.querySelectorAll('.sidebar-new-chat-btn,.ah-sb-search-box,.ah-tree-row-main')) {
         const br = b.getBoundingClientRect();
@@ -334,19 +327,51 @@ async function runScenario(cdp, baseUrl, spec, failures) {
         if (br.height < 28) issues.push('short:' + Math.round(br.height));
       }
       const item = sidebar.querySelector('.ah-tree-row-main');
+      const more = sidebar.querySelector('.ah-tree-copy-btn');
+      if (item && !${spec.mobile}) {
+        item.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+        await new Promise(resolve => setTimeout(resolve, 390));
+        const preview = document.querySelector('.session-preview');
+        if (!preview?.textContent.includes(item.querySelector('.ah-tree-title').textContent)) issues.push('session preview missing');
+        item.dispatchEvent(new PointerEvent('pointerout', { bubbles: true, pointerType: 'mouse' }));
+        await new Promise(resolve => setTimeout(resolve, 210));
+        if (preview?.isConnected) issues.push('session preview stuck');
+      }
+      more?.click();
+      await new Promise(requestAnimationFrame);
+      const menu = sidebar.querySelector('.session-menu-popover');
+      if (menu) {
+        await Promise.all(menu.getAnimations().map(animation => animation.finished));
+        const rect = menu.getBoundingClientRect();
+        const reachable = element => {
+          const box = element.getBoundingClientRect();
+          return element.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+        };
+        if (rect.top < sr.top || rect.bottom > sr.bottom || !reachable(more) || !reachable(menu.querySelector('[role=menuitem]'))) {
+          issues.push('session actions clipped or obstructed');
+        }
+        menu.scrollTop = menu.scrollHeight;
+        if (!reachable(menu.lastElementChild)) issues.push('last action unreachable');
+        more.click();
+        await new Promise(requestAnimationFrame);
+        if (menu.isConnected) issues.push('session actions did not close');
+      } else issues.push('session actions missing');
       if (item) item.click();
       else issues.push('seeded chat missing');
       return issues;
     })()`);
-    if (sidebarIssues.length > 0) {
-      failures.push(`[${spec.name}] Sidebar issues: ${sidebarIssues.join(', ')}`);
-    }
+    if (sidebarIssues.length) failures.push(`[${spec.name}] Sidebar issues: ${sidebarIssues.join(', ')}`);
     await delay(350);
 
     // Verify seeded assistant message has NO 3px clay left border in glass mode & text contrast is readable
     const chatAudit = await cdp.eval(sessionId, `(() => {
       const msg = document.querySelector('.remote-message.assistant');
-      if (!msg) return { found: false };
+      if (!msg) return { error: 'Seeded conversation failed to open (.remote-message.assistant not found)' };
+      const host = msg.closest('.remote-scroll-area');
+      const card = document.querySelector('.remote-composer-dock .remote-composer-card');
+      const edge = host?.getBoundingClientRect().bottom;
+      const box = card?.getBoundingClientRect();
+      if (!edge || !box || edge <= box.top || edge >= box.bottom) return { error: 'Timeline must end behind the composer, above its bottom edge' };
       const st = getComputedStyle(msg);
       const borderLeftW = parseFloat(st.borderLeftWidth || '0');
       const overflowX = document.documentElement.scrollWidth - window.innerWidth;
@@ -360,15 +385,13 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       const contrastOk = fgLum < 0 ? true : (isDark ? fgLum >= 0.65 : fgLum <= 0.35);
       return { found: true, borderLeftW, overflowX, paddingLeft: parseFloat(st.paddingLeft || '0'), fgLum: Number(fgLum.toFixed(2)), contrastOk };
     })()`);
-    if (!chatAudit.found) {
-      failures.push(`[${spec.name}] Seeded conversation failed to open (.remote-message.assistant not found)`);
+    if (chatAudit.error) {
+      failures.push(`[${spec.name}] ${chatAudit.error}`);
     } else {
       if (chatAudit.borderLeftW >= 2.5) {
         failures.push(`[${spec.name}] Assistant message regressed thick left border (${chatAudit.borderLeftW}px)`);
       }
-      if (chatAudit.overflowX > 1) {
-        failures.push(`[${spec.name}] Chat timeline horizontal overflow: +${chatAudit.overflowX}px`);
-      }
+      if (chatAudit.overflowX > 1) failures.push(`[${spec.name}] Chat timeline horizontal overflow: +${chatAudit.overflowX}px`);
       if (!chatAudit.contrastOk) {
         failures.push(`[${spec.name}] Assistant message ink luminance mismatch for theme=${audit.theme} (fgLum=${chatAudit.fgLum})`);
       }
@@ -379,12 +402,41 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       if (!row || !row.textContent.includes('读取文件') || row.getAttribute('aria-expanded') !== 'false') return false;
       row.click();
       await new Promise(requestAnimationFrame);
-      const expanded = row.getAttribute('aria-expanded') === 'true' && Boolean(row.parentElement.querySelector('.ah-activity-unified-body'));
+      const details = row.parentElement.querySelector('.ah-activity-unified-body');
+      if (row.getAttribute('aria-expanded') !== 'true' || !details) return false;
+      details.querySelector('.ah-tool-head')?.click();
+      await new Promise(requestAnimationFrame);
+      const output = details.querySelector('.ah-output-pre');
+      if (!output || output.clientHeight === 0 || output.scrollHeight <= output.clientHeight) return false;
+      const lines = output.clientHeight / parseFloat(getComputedStyle(output).lineHeight);
+      if (Math.abs(lines - Math.round(lines)) > 0.05) return false;
+      const body = document.querySelector('.remote-message.assistant .remote-md-content');
+      const size = getComputedStyle(body).fontSize;
+      document.documentElement.toggleAttribute('data-osmat-floating', true);
+      const floating = getComputedStyle(body).fontSize;
+      document.documentElement.removeAttribute('data-osmat-floating');
       row.click();
       await new Promise(requestAnimationFrame);
-      return expanded && row.getAttribute('aria-expanded') === 'false';
+      return size === floating && row.getAttribute('aria-expanded') === 'false';
     })()`);
-    if (!toolDisclosure) failures.push(`[${spec.name}] Tool action summary did not open and close from the conversation`);
+    if (!toolDisclosure) failures.push(`[${spec.name}] Tool disclosure, whole-line output or floating body size regressed`);
+
+    if (spec.mobile) {
+      await setViewport(304, 536);
+      const blockedTools = await cdp.eval(sessionId, `(async () => {
+        document.documentElement.setAttribute('data-osmat-floating', '');
+        await new Promise(requestAnimationFrame);
+        const blocked = [...document.querySelectorAll('.remote-composer-toolbar button')].filter(button => {
+          const rect = button.getBoundingClientRect();
+          return !button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+        });
+        document.documentElement.removeAttribute('data-osmat-floating');
+        return blocked.map(button => button.className);
+      })()`);
+      if (blockedTools.length) failures.push(`[${spec.name}] Floating toolbar blocked: ${blockedTools.join(', ')}`);
+      await setViewport(spec.width, spec.height);
+      await delay(150);
+    }
 
     if (screenshotsDir) {
       const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
@@ -393,11 +445,13 @@ async function runScenario(cdp, baseUrl, spec, failures) {
 
     const focusIssue = await checkSidechatFocus(cdp, sessionId, spec.mobile);
     if (focusIssue) failures.push(`[${spec.name}] Sidechat ${focusIssue}`);
+    const overlayIssue = await checkContextOverlayFocus(cdp, sessionId, spec.mobile);
+    if (overlayIssue) failures.push(`[${spec.name}] Context overlay ${overlayIssue}`);
     const effort = await cdp.eval(sessionId, `(async () => {
       const button = document.querySelector('.remote-composer-card .is-model');
       button.click();
       await new Promise(requestAnimationFrame);
-      const menu = document.querySelector('.ah-effort-bar');
+      const menu = document.querySelector('[data-composer-popover="model"]');
       if (!menu) return 'missing';
       await Promise.all(menu.getAnimations().map(animation => animation.finished));
       const trigger = button.getBoundingClientRect();
@@ -406,41 +460,42 @@ async function runScenario(cdp, baseUrl, spec, failures) {
       const ideal = innerWidth <= 700 ? card.left + (card.width - bounds.width) / 2 : trigger.left;
       const left = Math.max(12, Math.min(ideal, innerWidth - 12 - bounds.width));
       const frame = () => new Promise(requestAnimationFrame);
-      const row = index => document.querySelector('.ah-model-list .composer-model-scroll button:nth-child(' + index + ')');
+      const row = index => document.querySelectorAll('.ah-model-list .composer-model-scroll button.composer-tier-option')[index - 1] ?? null;
       const slider = () => document.querySelector('.ah-effort-strip input');
-      if (!row(2) || !slider()) return 'missing model list or effort';
+      const field = menu.querySelector('.composer-ws-search');
+      if (!row(2) || !field || slider() || menu.querySelector('.ah-effort-picker')) return 'model picker mixed with effort';
+      if (getComputedStyle(field).outlineStyle !== 'none') return 'outlined model search';
       if (innerWidth <= 700 && document.activeElement.matches('textarea, input[type=search]')) return 'automatic keyboard';
-      const sliderBottom = slider().getBoundingClientRect().bottom;
+      if (innerWidth > 700 && !field.contains(document.activeElement)) return 'model search not focused';
       row(1).click();
       await frame();
-      if (row(1) || !slider() || Math.abs(sliderBottom - slider().getBoundingClientRect().bottom) > 1) return 'effort moved';
-      document.querySelector('.ah-effort-model').click();
+      if (document.querySelector('.ah-picker') || document.activeElement !== button) return 'adjustable selection did not close';
+      button.click();
       await frame();
       row(2).focus();
       row(2).click();
       await frame();
-      if (document.querySelector('.ah-effort-bar, .is-model-wrap .is-effort')) return 'fixed model left a stale effort';
+      if (document.querySelector('.ah-picker, .is-model-wrap .is-effort')) return 'fixed model left a stale effort';
       if (document.activeElement !== button) return 'fixed model selection lost focus';
       button.click();
       await frame();
       row(1).click();
       await frame();
-      if (!slider() || row(1)) return 'fixed to adjustable did not reveal the slider';
+      if (document.querySelector('.ah-picker')) return 'fixed to adjustable auto-opened effort';
       const effortButton = document.querySelector('.is-model-wrap .is-effort');
+      if (!effortButton) return 'missing effort trigger';
+      effortButton.click();
+      await frame();
+      if (!slider() || !slider().closest('[data-composer-popover="effort"]') || document.querySelector('.ah-model-list')) return 'effort did not open alone';
+      if (effortButton.getAttribute('aria-expanded') !== 'true' || button.getAttribute('aria-expanded') !== 'false') return 'wrong expanded trigger';
       effortButton.click();
       await frame();
       if (slider()) return 'effort did not close';
-      effortButton.click();
-      await frame();
-      if (!slider() || row(1)) return 'effort did not open directly';
-      effortButton.click();
-      await frame();
       return bounds.right <= innerWidth - 11 && Math.abs(bounds.left - left) < 1.5 &&
         button.innerText.trim() ? null : { left, actual: bounds.left, width: bounds.width };
     })()`);
     if (effort) failures.push('[' + spec.name + '] Effort picker placement: ' + JSON.stringify(effort));
 
-    // Check 3: Mobile workspace picker opens as IME-safe bottom sheet below header
     if (spec.mobile) {
       const misplaced = await cdp.eval(sessionId, `(async () => {
         const root = document.documentElement.style;
@@ -451,15 +506,15 @@ async function runScenario(cdp, baseUrl, spec, failures) {
         const settle = async () => { await frame(); await frame(); await frame(); };
         const issues = [];
         try {
-          for (const [button, name] of [['is-model','model'], ['is-permission','permission'], ['is-add-plus','add'], ['ctx-ring-btn','context']]) {
+          for (const [button, name] of [['is-model','model'], ['is-permission','permission'], ['is-add-plus','add'], ['ctx-ring-btn','context'], ['composer-prompt-wrap button','prompt-picker']]) {
             root.setProperty('--vvh', Math.round(innerHeight * 0.65) + 'px');
             const trigger = card.querySelector('.' + button);
             trigger.click();
             await settle();
-            const menu = document.querySelector(name === 'model' ? '.ah-effort-bar' : '[data-composer-popover="' + name + '"]');
+            const menu = document.querySelector('[data-composer-popover="' + name + '"]');
             if (!menu) { issues.push(name + ' missing'); break; }
             await Promise.all(menu.getAnimations().map(animation => animation.finished));
-            const gap = () => card.getBoundingClientRect().bottom - menu.getBoundingClientRect().bottom;
+            const gap = () => trigger.getBoundingClientRect().top - menu.getBoundingClientRect().bottom;
             if (document.activeElement.matches('input[type="search"], textarea')) issues.push(name + ' invoked input');
             const initial = gap();
             const top = card.getBoundingClientRect().top;
@@ -471,10 +526,14 @@ async function runScenario(cdp, baseUrl, spec, failures) {
             root.setProperty('--osmat-safe-bottom', '24px');
             await settle();
             const inset = gap();
-            if (!moved || [initial, restored, inset].some(value => Math.abs(value - 8) > 1.5)) {
-              issues.push({ name, moved, initial, restored, inset });
+            const rect = trigger.getBoundingClientRect();
+            const reachable = trigger.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+            if (!moved || !reachable || [initial, restored, inset].some(value => Math.abs(value - 8) > 1.5)) {
+              issues.push({ name, moved, reachable, initial, restored, inset });
             }
             trigger.click();
+            await frame();
+            if (menu.isConnected) issues.push(name + ' did not toggle closed');
             root.setProperty('--osmat-safe-bottom', originalInset);
             await settle();
           }
@@ -500,8 +559,11 @@ async function runScenario(cdp, baseUrl, spec, failures) {
           if (!pop) return { opened: false };
           const pr = pop.getBoundingClientRect();
           const hr = header ? header.getBoundingClientRect() : { bottom: 0 };
+          const pill = document.querySelector('.composer-workspace-pill');
+          const trigger = pill.getBoundingClientRect();
           return {
             opened: true,
+            reachable: pill.contains(document.elementFromPoint(trigger.left + trigger.width / 2, trigger.top + trigger.height / 2)),
             isMobileSheet: pop.classList.contains('is-mobile-sheet'),
             top: Math.round(pr.top),
             bottom: Math.round(pr.bottom),
@@ -511,6 +573,7 @@ async function runScenario(cdp, baseUrl, spec, failures) {
         })()`);
         if (!sheetCheck.opened) failures.push(`[${spec.name}] Mobile workspace popover did not open`);
         else {
+          if (!sheetCheck.reachable) failures.push(`[${spec.name}] Mobile workspace popover covers its trigger`);
           if (!sheetCheck.isMobileSheet) failures.push(`[${spec.name}] Mobile workspace popover missing .is-mobile-sheet`);
           if (sheetCheck.top < sheetCheck.headerBottom - 2) failures.push(`[${spec.name}] Mobile workspace sheet covers header (top=${sheetCheck.top} < headerBottom=${sheetCheck.headerBottom})`);
           if (sheetCheck.bottom > sheetCheck.vh + 2) failures.push(`[${spec.name}] Mobile workspace sheet overflows viewport bottom (${sheetCheck.bottom} > ${sheetCheck.vh})`);
@@ -519,6 +582,12 @@ async function runScenario(cdp, baseUrl, spec, failures) {
           const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }, sessionId);
           writeFileSync(join(screenshotsDir, `${spec.name}-ws-sheet.png`), Buffer.from(shot.data, 'base64'));
         }
+        const closed = await cdp.eval(sessionId, `(async () => {
+          document.querySelector('.composer-workspace-pill').click();
+          await new Promise(requestAnimationFrame);
+          return !document.querySelector('.composer-ws-popover');
+        })()`);
+        if (!closed) failures.push(`[${spec.name}] Workspace picker did not toggle closed`);
       }
     }
 
@@ -642,7 +711,7 @@ async function main() {
   const now = new Date().toISOString();
   server.productStore.appendSessionEntriesFast(seeded.sessionId, [
     { id: 'e_user_1', kind: 'user', timestamp: now, content: '帮我核对下界面排版和工具折叠效果' },
-    { id: 'e_tool_1', kind: 'tool_result', timestamp: now, toolName: 'read_file', toolStatus: 'completed', content: 'ok' },
+    { id: 'e_tool_1', kind: 'tool_result', timestamp: now, toolName: 'read_file', toolStatus: 'completed', content: '工具结果行\n'.repeat(32) },
     {
       id: 'e_asst_1',
       kind: 'assistant',
@@ -671,6 +740,7 @@ async function main() {
     for (const spec of scenarios) {
       await runScenario(cdp, url, spec, failures);
     }
+    await runLandscapeDrawerSmoke(cdp, url, failures, server.productStore);
   } finally {
     if (cdp) cdp.close();
     await stopChildProcess(child);

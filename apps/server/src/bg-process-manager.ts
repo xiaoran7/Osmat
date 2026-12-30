@@ -12,7 +12,7 @@ import { isAbsolute, relative, resolve } from 'node:path';
 import type { WireToolSchema } from '@osmat/protocol';
 import { CATASTROPHIC_SHELL_RE } from '@osmat/harness';
 import { killProcessTreeSafe } from './process-tree.js';
-import { decodeUtf8Tail } from './utf8-output.js';
+import { Utf8TailRing } from './utf8-output.js';
 
 const MAX_CONCURRENT_TASKS_PER_WORKSPACE = 6;
 const MAX_GLOBAL_CONCURRENT_TASKS = 24;
@@ -68,34 +68,11 @@ interface ManagedBackgroundTask {
   exitCode: number | null;
   startedAt: string;
   endedAt?: string;
-  chunks: Buffer[];
-  totalBytes: number;
-  overflow: boolean;
-}
-
-function appendLogChunk(task: ManagedBackgroundTask, chunk: Buffer): void {
-  if (chunk.length === 0) return;
-  if (chunk.length >= MAX_LOG_BYTES) {
-    const droppedBytes = task.totalBytes > 0 || chunk.length > MAX_LOG_BYTES;
-    task.chunks.length = 0;
-    task.chunks.push(chunk.length > MAX_LOG_BYTES ? chunk.subarray(chunk.length - MAX_LOG_BYTES) : chunk);
-    task.totalBytes = MAX_LOG_BYTES;
-    if (droppedBytes) task.overflow = true;
-    return;
-  }
-  task.chunks.push(chunk);
-  task.totalBytes += chunk.length;
-  while (task.totalBytes > MAX_LOG_BYTES && task.chunks.length > 1) {
-    const dropped = task.chunks.shift()!;
-    task.totalBytes -= dropped.length;
-    task.overflow = true;
-  }
+  log: Utf8TailRing;
 }
 
 function readTaskLogTail(task: ManagedBackgroundTask, maxChars: number): string {
-  if (task.chunks.length === 0) return '';
-  const buf = task.chunks.length === 1 ? task.chunks[0]! : Buffer.concat(task.chunks, task.totalBytes);
-  const text = decodeUtf8Tail(buf, task.overflow);
+  const text = task.log.toUtf8();
   if (text.length <= maxChars) return text;
   let start = text.length - maxChars;
   const code = text.charCodeAt(start);
@@ -173,7 +150,7 @@ function toSnapshot(t: ManagedBackgroundTask): BackgroundTaskSnapshot {
     exitCode: t.exitCode,
     startedAt: t.startedAt,
     ...(t.endedAt ? { endedAt: t.endedAt } : {}),
-    logBytes: t.totalBytes,
+    logBytes: t.log.byteLength,
   };
 }
 
@@ -317,14 +294,12 @@ export class BackgroundProcessManager {
       status: 'running',
       exitCode: null,
       startedAt: new Date().toISOString(),
-      chunks: [],
-      totalBytes: 0,
-      overflow: false,
+      log: new Utf8TailRing(MAX_LOG_BYTES),
     };
 
-    child.stdin?.on('error', (err) => appendLogChunk(managed, Buffer.from(err.message)));
-    child.stdout?.on('data', (chunk: Buffer) => appendLogChunk(managed, chunk));
-    child.stderr?.on('data', (chunk: Buffer) => appendLogChunk(managed, chunk));
+    child.stdin?.on('error', (err) => managed.log.push(Buffer.from(err.message)));
+    child.stdout?.on('data', (chunk: Buffer) => managed.log.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => managed.log.push(chunk));
     const statusStream = !isWin ? child.stdio?.[3] : null;
     if (statusStream && 'on' in statusStream && typeof statusStream.on === 'function') {
       let statusBuf = '';
@@ -344,7 +319,7 @@ export class BackgroundProcessManager {
       });
     }
     child.once('error', (err) => {
-      appendLogChunk(managed, Buffer.from(`\n[spawn error] ${err.message}\n`, 'utf8'));
+      managed.log.push(Buffer.from(`\n[spawn error] ${err.message}\n`, 'utf8'));
       if (managed.status === 'running') {
         managed.status = 'error';
         managed.endedAt = new Date().toISOString();
@@ -505,7 +480,7 @@ export function buildBgProcessToolsRuntime(options: {
   manager?: BackgroundProcessManager;
   sessionId?: string;
   scopeKey?: string;
-  shellError?: (command: string, cwd?: string) => string | undefined;
+  shellError?: (command: string, cwd?: string) => string | undefined | Promise<string | undefined>;
   readonly?: boolean;
 }): {
   runtimeId: string;
@@ -540,7 +515,7 @@ export function buildBgProcessToolsRuntime(options: {
     const command = String(call.input.command ?? '');
     if (action === 'start') {
       const cwd = typeof call.input.cwd === 'string' ? call.input.cwd : undefined;
-      const error = options.shellError?.(command, cwd);
+      const error = await options.shellError?.(command, cwd);
       if (error) return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
       if (options.readonly) {
         const readonlyError = 'BLOCKED (READONLY_MODE): Cannot start background processes in readonly mode.';
@@ -583,7 +558,7 @@ export function buildBgProcessToolsRuntime(options: {
         if (!task) {
           return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `Unknown background taskId "${taskId}".` }) };
         }
-        const error = options.shellError(task.command, task.cwd) ?? options.shellError(stdinInput, task.cwd);
+        const error = (await options.shellError(task.command, task.cwd)) ?? (await options.shellError(stdinInput, task.cwd));
         if (error) return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
       }
       const res = manager.writeStdin(
@@ -607,7 +582,7 @@ export function buildBgProcessToolsRuntime(options: {
         if (!task) {
           return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `Unknown background taskId "${taskId}".` }) };
         }
-        const error = options.shellError(task.command, task.cwd);
+        const error = await options.shellError(task.command, task.cwd);
         if (error) return { ok: false, isError: true, content: JSON.stringify({ ok: false, error }) };
       }
       const res = await manager.stopTask(taskId, options.workspaceRoot, options.sessionId, options.scopeKey);

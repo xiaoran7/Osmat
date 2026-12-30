@@ -51,13 +51,13 @@ export function createTeamService(store: OsmatHubStore, options: OsmatProductRou
   const { productStore } = options;
   return new TeamService({
     createSession: (team, name, modelId) => {
-      const lead = productStore.getSession(team.members[0]!.sessionId);
+      const lead = productStore.getSessionRunSettings(team.members[0]!.sessionId);
       return productStore.createSession({
         title: `${team.title} · ${name}`, workspacePath: team.workspacePath,
         modelId: modelId ?? lead?.modelId, harnessMode: lead?.harnessMode, strengthProfile: lead?.strengthProfile,
       }).sessionId;
     },
-    sessionExists: (sessionId) => Boolean(productStore.getSession(sessionId)),
+    sessionExists: (sessionId) => productStore.getSessionEntryCount(sessionId) !== undefined,
     replies: (sessionId, limit) => finalReplies(productStore.getSession(sessionId), limit),
     sessionState: (sessionId) => {
       const run = productStore.getActiveRun(sessionId);
@@ -65,7 +65,7 @@ export function createTeamService(store: OsmatHubStore, options: OsmatProductRou
     },
     resolveWorkspace: (path) => resolveStrictRegisteredWorkspace(path?.trim() || options.workspace.rootDir, options),
     run: (sessionId, runId, prompt, workspacePath) => executeHeadlessRun(store, options, {
-      runId, sessionId, prompt, workspacePath, permissionPolicy: unattendedPolicy(productStore.getSession(sessionId)?.harnessMode),
+      runId, sessionId, prompt, workspacePath, permissionPolicy: unattendedPolicy(productStore.getSessionRunSettings(sessionId)?.harnessMode),
     }),
     abort: (sessionId) => { productStore.abortRun(sessionId); },
   }, dataDir);

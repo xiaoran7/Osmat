@@ -72,6 +72,7 @@ export function areConversationsDisplayEqual(prev: Conversation, next: Conversat
     prev.workspacePath !== next.workspacePath ||
     prev.workspaceLeaf !== next.workspaceLeaf ||
     prev.model !== next.model ||
+    prev.lastActivityAtMs !== next.lastActivityAtMs ||
     prev.canOpen !== next.canOpen ||
     prev.pendingCount !== next.pendingCount ||
     !isStatusEqual(prev.status, next.status)
@@ -88,6 +89,7 @@ export function areConversationsDisplayEqual(prev: Conversation, next: Conversat
       (prev.session.groupId ?? null) === (next.session.groupId ?? null) &&
       prev.session.workspacePath === next.session.workspacePath &&
       prev.session.workspaceLabel === next.session.workspaceLabel &&
+      prev.session.activeLeafId === next.session.activeLeafId &&
       prev.mirror?.runnerId === next.mirror?.runnerId &&
       prev.mirror?.hubSessionId === next.mirror?.hubSessionId &&
       prev.mirror?.providerSessionId === next.mirror?.providerSessionId
@@ -98,6 +100,8 @@ export function areConversationsDisplayEqual(prev: Conversation, next: Conversat
     return (
       prev.hubSessionId === next.hubSessionId &&
       prev.providerSessionId === next.providerSessionId &&
+      prev.boundSession?.hostGeneration === next.boundSession?.hostGeneration &&
+      prev.boundSession?.currentTurnId === next.boundSession?.currentTurnId &&
       prev.runnerOnline === next.runnerOnline &&
       prev.executionState === next.executionState &&
       prev.controlConnected === next.controlConnected &&

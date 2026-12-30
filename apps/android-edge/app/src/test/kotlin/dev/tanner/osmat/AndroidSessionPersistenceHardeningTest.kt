@@ -8,6 +8,7 @@ import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
 import dev.tanner.osmat.security.SessionDiskStore
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonObject
@@ -28,6 +29,7 @@ import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -307,6 +309,200 @@ class AndroidSessionPersistenceHardeningTest {
             assertEquals("SESSION_PERSIST_FAILED", errObj["code"]?.jsonPrimitive?.content)
         } finally {
             upstream.stop(0)
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyFileUnlinkFailurePopulatesSessionsSnapshotAndRetriesIdempotentlyAcrossRestarts() {
+        val tempRoot = Files.createTempDirectory("osmat-legacy-unlink-").toFile()
+        val storageDir = File(tempRoot, "store").apply { mkdirs() }
+        val key = SecureConfigStore.generateJvmTestKey()
+        val failLegacyDelete = AtomicBoolean(true)
+        val diskStoreFactory: (File, Json) -> SessionDiskStore = { dir, j ->
+            SessionDiskStore(
+                storageDir = dir,
+                json = j,
+                deleteFile = { file ->
+                    if (failLegacyDelete.get() && file.name == SessionDiskStore.LEGACY_SESSIONS_FILE) {
+                        false
+                    } else {
+                        Files.deleteIfExists(file.toPath())
+                    }
+                },
+            )
+        }
+        try {
+            val legacyKept = SecureConfigStore.StoredSessionRecord(
+                id = "legacy_kept",
+                title = "Legacy Kept",
+                modelId = "test/m1",
+                createdAt = 1_000L,
+                updatedAt = 4_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(
+                        role = "user",
+                        content = "from-legacy",
+                        timestampMs = 4_000L,
+                        entryId = "e_legacy",
+                    ),
+                ),
+            )
+            val legacyEvicted = SecureConfigStore.StoredSessionRecord(
+                id = "legacy_evicted",
+                title = "Legacy Evicted",
+                modelId = "test/m1",
+                createdAt = 1_000L,
+                updatedAt = 9_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(
+                        role = "user",
+                        content = "must-not-resurrect",
+                        timestampMs = 9_000L,
+                        entryId = "e_evicted",
+                    ),
+                ),
+            )
+            val legacyFile = File(storageDir, SessionDiskStore.LEGACY_SESSIONS_FILE)
+            val legacyTmp = File(storageDir, "${SessionDiskStore.LEGACY_SESSIONS_FILE}.tmp")
+            val pendingFile = File(storageDir, SessionDiskStore.PENDING_EVICTIONS_FILE)
+            legacyFile.writeText(json.encodeToString(listOf(legacyKept, legacyEvicted)), StandardCharsets.UTF_8)
+            legacyTmp.writeText("{stale-tmp", StandardCharsets.UTF_8)
+            pendingFile.writeText(json.encodeToString(listOf(legacyEvicted.id)), StandardCharsets.UTF_8)
+
+            // Startup 1: sessions.json unlink fails, sessions.json.tmp succeeds independently
+            val store1 = SecureConfigStore(key, LinkedHashMap(), storageDir, sessionDiskStoreFactory = diskStoreFactory)
+            assertEquals(listOf("legacy_kept"), store1.listSessions().map { it.id })
+            assertTrue("legacyFile should stay on disk after failed unlink", legacyFile.isFile)
+            assertFalse("legacyTmp should be cleaned up independently when its unlink succeeds", legacyTmp.exists())
+            assertTrue("pendingEvictionsFile must remain while legacyFile exists", pendingFile.isFile)
+
+            // SessionsSnapshot is populated: subsequent writes and deletes work without retrying failed loadAll
+            store1.appendSessionTurn("legacy_kept", "test/m1", "new-user", "new-assistant")
+            store1.appendSessionTurn("temp_other", "test/m1", "temp-u", "temp-a")
+            assertTrue(store1.deleteSession("temp_other"))
+            assertTrue("pendingEvictionsFile must stay intact during reconcile while legacyFile exists", pendingFile.isFile)
+
+            // Startup 2 (unlink still failing): idempotent, preserves newer per-session updatedAt and skips pendingEvictionIds
+            val store2 = SecureConfigStore(key, LinkedHashMap(), storageDir, sessionDiskStoreFactory = diskStoreFactory)
+            val loaded2 = store2.listSessions()
+            assertEquals(listOf("legacy_kept"), loaded2.map { it.id })
+            assertEquals(listOf("from-legacy", "new-user", "new-assistant"), loaded2.single().messages.map { it.content })
+            assertTrue(legacyFile.isFile)
+            assertTrue(pendingFile.isFile)
+
+            // Startup 3 (unlink recovers): legacyFile and pendingEvictionsFile are both cleaned up
+            failLegacyDelete.set(false)
+            val store3 = SecureConfigStore(key, LinkedHashMap(), storageDir, sessionDiskStoreFactory = diskStoreFactory)
+            val loaded3 = store3.listSessions()
+            assertEquals(listOf("legacy_kept"), loaded3.map { it.id })
+            assertEquals(listOf("from-legacy", "new-user", "new-assistant"), loaded3.single().messages.map { it.content })
+            assertFalse("legacyFile should be deleted once unlink recovers", legacyFile.exists())
+            assertFalse("pendingEvictionsFile should be cleared once legacyFile is gone", pendingFile.exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun legacyTmpUnlinkFailureDoesNotAbortMigrationAndRecoversOnSubsequentLoad() {
+        val tempRoot = Files.createTempDirectory("osmat-legacy-tmp-unlink-").toFile()
+        val storageDir = File(tempRoot, "store").apply { mkdirs() }
+        val key = SecureConfigStore.generateJvmTestKey()
+        val failTmpDelete = AtomicBoolean(true)
+        val tmpName = "${SessionDiskStore.LEGACY_SESSIONS_FILE}.tmp"
+        val diskStoreFactory: (File, Json) -> SessionDiskStore = { dir, j ->
+            SessionDiskStore(
+                storageDir = dir,
+                json = j,
+                deleteFile = { file ->
+                    if (failTmpDelete.get() && file.name == tmpName) {
+                        false
+                    } else {
+                        Files.deleteIfExists(file.toPath())
+                    }
+                },
+            )
+        }
+        try {
+            val legacySession = SecureConfigStore.StoredSessionRecord(
+                id = "legacy_tmp_case",
+                title = "Tmp Case",
+                modelId = "test/m1",
+                createdAt = 1_000L,
+                updatedAt = 2_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(
+                        role = "user",
+                        content = "hello",
+                        timestampMs = 2_000L,
+                        entryId = "e_tmp",
+                    ),
+                ),
+            )
+            val legacyFile = File(storageDir, SessionDiskStore.LEGACY_SESSIONS_FILE)
+            val legacyTmp = File(storageDir, tmpName)
+            legacyFile.writeText(json.encodeToString(listOf(legacySession)), StandardCharsets.UTF_8)
+            legacyTmp.writeText("{stale-tmp", StandardCharsets.UTF_8)
+
+            val store1 = SecureConfigStore(key, LinkedHashMap(), storageDir, sessionDiskStoreFactory = diskStoreFactory)
+            assertEquals(listOf("legacy_tmp_case"), store1.listSessions().map { it.id })
+            assertFalse("legacyFile should be deleted even when legacyTmp unlink fails", legacyFile.exists())
+            assertTrue("legacyTmp remains on disk until unlink succeeds", legacyTmp.isFile)
+
+            failTmpDelete.set(false)
+            val store2 = SecureConfigStore(key, LinkedHashMap(), storageDir, sessionDiskStoreFactory = diskStoreFactory)
+            assertEquals(listOf("legacy_tmp_case"), store2.listSessions().map { it.id })
+            assertFalse("legacyTmp should be cleaned up on subsequent load once unlink succeeds", legacyTmp.exists())
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun reconcilePendingEvictionsRetriesLegacyCleanupOnceUnlinkRecovers() {
+        val tempRoot = Files.createTempDirectory("osmat-legacy-reconcile-").toFile()
+        val storageDir = File(tempRoot, "store").apply { mkdirs() }
+        val key = SecureConfigStore.generateJvmTestKey()
+        val failLegacyDelete = AtomicBoolean(true)
+        val diskStoreFactory: (File, Json) -> SessionDiskStore = { dir, j ->
+            SessionDiskStore(
+                storageDir = dir,
+                json = j,
+                deleteFile = { file ->
+                    if (failLegacyDelete.get() && file.name == SessionDiskStore.LEGACY_SESSIONS_FILE) {
+                        false
+                    } else {
+                        Files.deleteIfExists(file.toPath())
+                    }
+                },
+            )
+        }
+        try {
+            val legacySession = SecureConfigStore.StoredSessionRecord(
+                id = "legacy_rec",
+                title = "Rec",
+                modelId = "test/m1",
+                createdAt = 1_000L,
+                updatedAt = 2_000L,
+                messages = emptyList(),
+            )
+            val legacyFile = File(storageDir, SessionDiskStore.LEGACY_SESSIONS_FILE)
+            val pendingFile = File(storageDir, SessionDiskStore.PENDING_EVICTIONS_FILE)
+            legacyFile.writeText(json.encodeToString(listOf(legacySession)), StandardCharsets.UTF_8)
+            pendingFile.writeText(json.encodeToString(listOf("evicted_rec")), StandardCharsets.UTF_8)
+
+            val store = SecureConfigStore(key, LinkedHashMap(), storageDir, sessionDiskStoreFactory = diskStoreFactory)
+            assertEquals(listOf("legacy_rec"), store.listSessions().map { it.id })
+            assertTrue(legacyFile.isFile)
+            assertTrue(pendingFile.isFile)
+
+            failLegacyDelete.set(false)
+            store.appendSessionTurn("ephemeral", "test/m1", "u", "a")
+            assertTrue(store.deleteSession("ephemeral"))
+            assertFalse("reconcilePendingEvictions should retry and remove legacyFile", legacyFile.exists())
+            assertFalse("pendingEvictionsFile should be cleared once legacyFile is removed", pendingFile.exists())
+        } finally {
             tempRoot.deleteRecursively()
         }
     }

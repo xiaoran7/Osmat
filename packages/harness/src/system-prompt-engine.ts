@@ -600,9 +600,10 @@ export function previewSessionPrompt(
   sessionId: string,
   params: CompileSystemPromptParams,
   branchKey?: string,
+  options?: { forceRecompile?: boolean },
 ): { prompt: CompiledSystemPrompt; fromCache: boolean } {
   const peeked = peekSessionPromptCache(cache, sessionId, params, branchKey);
-  if (peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
+  if (!options?.forceRecompile && peeked.fromCache && peeked.prompt) return { prompt: peeked.prompt, fromCache: true };
   const prompt = compileForSessionCache(cache, sessionId, params, peeked.configurationHash, branchKey);
   return { prompt, fromCache: false };
 }

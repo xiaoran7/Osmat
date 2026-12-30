@@ -204,9 +204,10 @@
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
-  max-height: 8lh;
+  max-height: calc(8lh + 16px);
   margin-block: 5px;
-  padding: 8px 10px;
+  padding: 0 10px;
+  border-block: 8px solid var(--remote-code-bg);
   border-radius: 9px;
   background: var(--remote-code-bg);
   color: var(--remote-ink);

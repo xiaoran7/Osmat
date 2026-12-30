@@ -96,6 +96,9 @@ open class PhoneDirectWireClient(
         val temperature: Double? = null,
         val topP: Double? = null,
         val maxOutputTokens: Int? = null,
+        val modelMaxOutputTokens: Int? = null,
+        val documents: List<WireDocumentAttachment> = emptyList(),
+        val supportsPdfInput: Boolean = true,
     )
 
     data class WireTurnOutcome(
@@ -116,6 +119,7 @@ open class PhoneDirectWireClient(
         val thinking: String = "",
         val signature: String = "",
         val redactedData: String = "",
+        val thoughtSignature: String = "",
         val reasoningDetail: JsonObject? = null,
         val reasoningDetailOrigin: String = "",
     )
@@ -150,6 +154,7 @@ open class PhoneDirectWireClient(
             val images: List<WireImageAttachment> = emptyList(),
             val checkpointSummary: String? = null,
             val steerId: String? = null,
+            val documents: List<WireDocumentAttachment> = emptyList(),
         ) : AgentMessage()
 
         data class Assistant(
@@ -177,13 +182,15 @@ open class PhoneDirectWireClient(
         val tools: List<AgentToolSpec> = emptyList(),
         val protocol: WireProtocol = WireProtocol.CHAT_COMPLETIONS,
         val sessionId: String? = null,
-        val maxOutputTokens: Int = 4096,
+        val maxOutputTokens: Int? = null,
+        val modelMaxOutputTokens: Int? = null,
         val temperature: Double? = null,
         val topP: Double? = null,
         val extraHeaders: Map<String, String> = emptyMap(),
         val reasoningEffort: String? = null,
         val thinkingBudgetTokens: Int = 0,
         val supportsImageInput: Boolean = true,
+        val supportsPdfInput: Boolean = true,
         val isCancelled: (() -> Boolean)? = null,
         val onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     )
@@ -204,25 +211,20 @@ open class PhoneDirectWireClient(
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    fun buildRequestPayload(request: WireTurnRequest): String = buildAgentPayload(
-        AgentWireRequest(
-            baseUrl = request.baseUrl, apiKey = request.apiKey, modelId = request.modelId,
-            messages = listOf(AgentMessage.User(request.prompt)), protocol = request.protocol, sessionId = request.sessionId,
-            maxOutputTokens = request.maxOutputTokens ?: 4096, temperature = request.temperature, topP = request.topP,
-        ),
+    private fun toAgentWireRequest(request: WireTurnRequest): AgentWireRequest = AgentWireRequest(
+        baseUrl = request.baseUrl, apiKey = request.apiKey, modelId = request.modelId,
+        messages = listOf(AgentMessage.User(request.prompt, documents = request.documents)),
+        protocol = request.protocol, sessionId = request.sessionId,
+        maxOutputTokens = request.maxOutputTokens, modelMaxOutputTokens = request.modelMaxOutputTokens,
+        temperature = request.temperature, topP = request.topP, supportsPdfInput = request.supportsPdfInput,
     )
+
+    fun buildRequestPayload(request: WireTurnRequest): String = buildAgentPayload(toAgentWireRequest(request))
 
     fun buildAgentPayload(request: AgentWireRequest): String = PhoneWireGeminiAndPayloads.buildPayload(request)
 
     open fun streamTurn(request: WireTurnRequest, onDelta: (String) -> Unit = {}): WireTurnOutcome {
-        val out = streamAgentTurn(
-            request = AgentWireRequest(
-                baseUrl = request.baseUrl, apiKey = request.apiKey, modelId = request.modelId,
-                messages = listOf(AgentMessage.User(request.prompt)), protocol = request.protocol, sessionId = request.sessionId,
-                maxOutputTokens = request.maxOutputTokens ?: 4096, temperature = request.temperature, topP = request.topP,
-            ),
-            onTextDelta = onDelta,
-        )
+        val out = streamAgentTurn(request = toAgentWireRequest(request), onTextDelta = onDelta)
         return WireTurnOutcome(out.ok, out.statusCode, out.protocol, out.text, out.errorMessage)
     }
 
@@ -451,11 +453,7 @@ open class PhoneDirectWireClient(
                 WireProtocol.MESSAGES -> when (evType) {
                     "message_start" -> {
                         st.sawAnthropicStart = true
-                        val u = payload["message"].objOrNull()?.get("usage").objOrNull()
-                        u?.get("input_tokens").intOrNull()?.let { st.inTokens = it }
-                        u?.get("output_tokens").intOrNull()?.let { st.outTokens = it }
-                        u?.get("cache_read_input_tokens").intOrNull()?.let { st.cacheReadTokens = it }
-                        u?.get("cache_creation_input_tokens").intOrNull()?.let { st.cacheWriteTokens = it }
+                        PhoneWireSseProcessors.recordAnthropicUsage(st, payload["message"].objOrNull()?.get("usage").objOrNull())
                     }
                     "content_block_start" -> {
                         val blockIdx = payload["index"].intOrNull() ?: 0
@@ -476,7 +474,7 @@ open class PhoneDirectWireClient(
                             }
                             "text" -> block["text"].strOrNull()?.let(st::emitText)
                             "tool_use" -> {
-                                onFirstDelta()
+                                st.onFirstDelta()
                                 st.toolAccumulators[idx] = PhoneWireSseProcessors.ToolAccumulator(
                                     id = block["id"].strOrNull() ?: "toolu_$idx",
                                     name = block["name"].strOrNull().orEmpty(),
@@ -503,7 +501,7 @@ open class PhoneDirectWireClient(
                             }
                             "text_delta" -> delta["text"].strOrNull()?.let(st::emitText)
                             "input_json_delta" -> delta["partial_json"].strOrNull()?.let {
-                                onFirstDelta(); st.toolAccumulators[idx]?.args?.append(it)
+                                st.onFirstDelta(); st.toolAccumulators[idx]?.args?.append(it)
                             }
                         }
                     }
@@ -536,11 +534,7 @@ open class PhoneDirectWireClient(
                                 }
                             }
                         }
-                        val u = payload["usage"].objOrNull()
-                        u?.get("input_tokens").intOrNull()?.let { st.inTokens = it }
-                        u?.get("output_tokens").intOrNull()?.let { st.outTokens = it }
-                        u?.get("cache_read_input_tokens").intOrNull()?.let { st.cacheReadTokens = it }
-                        u?.get("cache_creation_input_tokens").intOrNull()?.let { st.cacheWriteTokens = it }
+                        PhoneWireSseProcessors.recordAnthropicUsage(st, payload["usage"].objOrNull(), preservePositive = true)
                     }
                     "message_stop" -> st.sawAnthropicTerminal = true
                     "error" -> st.streamError = payload["error"].objOrNull()?.get("message").strOrNull()
@@ -563,7 +557,7 @@ open class PhoneDirectWireClient(
                         val calls = delta["tool_calls"].arrOrNull()
                         calls?.forEachIndexed { arrPos, tcEl ->
                             val tcObj = tcEl.objOrNull() ?: return@forEachIndexed
-                            onFirstDelta()
+                            st.onFirstDelta()
                             val explicitIdx = tcObj["index"].intOrNull()
                             val incomingId = tcObj["id"].strOrNull().orEmpty()
                             val existingById = if (incomingId.isNotEmpty()) slotsById[incomingId] else null
@@ -602,23 +596,19 @@ open class PhoneDirectWireClient(
                         }
                     }
                     firstChoice?.get("finish_reason").strOrNull()?.takeIf { it.isNotEmpty() }?.let { fr ->
-                        st.sawChatFinishOrDone = true
-                        if (fr == "content_filter") {
-                            if (st.streamError == null) st.streamError = "Chat Completions stream blocked by content_filter"
-                            st.explicitStopReason = "error"
-                        } else {
-                            st.explicitStopReason = when (fr) {
-                                "length" -> "length"
-                                "tool_calls", "function_call" -> "tool_use"
-                                else -> if (st.toolAccumulators.isNotEmpty() || st.emittedCalls.isNotEmpty()) "tool_use" else "end_turn"
-                            }
-                        }
+                        PhoneWireSseProcessors.recordChatFinishReason(st, fr)
                     }
                     PhoneWireSseProcessors.recordChatUsage(st, payload)
                 }
 
                 WireProtocol.GEMINI -> PhoneWireSseProcessors.processGeminiPayload(st, payload)
             }
+        }
+
+        fun handleDoneSentinel() {
+            if (protocol == WireProtocol.CHAT_COMPLETIONS) st.sawAnyFrame = true
+            if (protocol == WireProtocol.RESPONSES && !st.sawResponsesStart) st.sawResponsesTerminal = true
+            st.sawChatFinishOrDone = true
         }
 
         fun dispatchFrame() {
@@ -634,8 +624,7 @@ open class PhoneDirectWireClient(
             val rawData = (if (snapshot.size == 1) snapshot[0] else snapshot.joinToString("\n")).trim()
             if (rawData.isEmpty()) return
             if (rawData == "[DONE]") {
-                if (protocol == WireProtocol.CHAT_COMPLETIONS) st.sawAnyFrame = true
-                st.sawChatFinishOrDone = true
+                handleDoneSentinel()
                 return
             }
             val joined = json.parseObjectOrNull(rawData)
@@ -648,8 +637,7 @@ open class PhoneDirectWireClient(
                     val item = entry.trim()
                     if (item.isEmpty()) continue
                     if (item == "[DONE]") {
-                        if (protocol == WireProtocol.CHAT_COMPLETIONS) st.sawAnyFrame = true
-                        st.sawChatFinishOrDone = true
+                        handleDoneSentinel()
                         continue
                     }
                     json.parseObjectOrNull(item)?.let {
@@ -678,7 +666,7 @@ open class PhoneDirectWireClient(
                     if (st.streamError == null) st.streamError = "Wire request cancelled."
                     break
                 }
-                if (!st.sawAnyFrame) throw e
+                if (!st.firstDeltaEmitted) throw e
                 if (st.streamError == null) st.streamError = e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
                 break
             }
@@ -740,7 +728,7 @@ open class PhoneDirectWireClient(
                 }
                 WireProtocol.RESPONSES -> when {
                     !st.sawAnyFrame -> "Unexpected EOF: OpenAI Responses SSE stream closed with no events"
-                    remainingResponses.isNotEmpty() || (st.sawResponsesStart && !st.sawResponsesTerminal) ->
+                    remainingResponses.isNotEmpty() || !st.sawResponsesTerminal ->
                         "Unexpected EOF: OpenAI Responses SSE stream closed before terminal event"
                     else -> null
                 }
@@ -762,7 +750,6 @@ open class PhoneDirectWireClient(
             st.toolAccumulators.entries
                 .sortedWith(compareBy<Map.Entry<String, PhoneWireSseProcessors.ToolAccumulator>> { it.key.toIntOrNull() ?: Int.MAX_VALUE }.thenBy { it.key })
                 .forEach { (_, acc) -> finalizeCall(acc.id, acc.name, acc.args.toString(), acc.fallbackObj) }
-            remainingResponses.forEach { finalizeCall(it.id, it.name, it.doneArgs.ifEmpty { it.args.toString().ifEmpty { it.initialArgs } }, it.fallbackObj) }
         }
 
         val totalInput = when {

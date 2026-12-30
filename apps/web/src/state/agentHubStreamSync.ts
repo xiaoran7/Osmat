@@ -17,6 +17,7 @@ import {
 import { toCoreRemoteEvent } from '../lib/agenthubRemoteFold';
 import { terminalFailure, type FailedRemoteTurn } from '../lib/remoteTurnRetry';
 import { bindRateLimitCooldown, type RateLimitCooldownTracker } from '../lib/rateLimitCooldown';
+import { clearDirectPromptCmdIdById } from '../lib/remoteInFlightJournal';
 import type { AuthPauseGuard } from '../lib/remoteStreamGuard';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import {
@@ -42,9 +43,11 @@ import { isAppInBackground } from './notificationsBridge';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export const WAKE_RESYNC_GATE_WINDOW_MS = 5_000;
+const SETTLED_RECEIPT_STATUSES = new Set(['accepted', 'running', 'succeeded', 'queued', 'rejected', 'failed', 'cancelled', 'canceled']);
 
 export interface AgentHubStreamSyncDeps {
   endpointKey: string;
+  activeEndpointKeyRef?: MutableRefObject<string>;
   globalCursorRef: MutableRefObject<number>;
   snapshotCursorRef: MutableRefObject<number>;
   cursorRegressionRef: MutableRefObject<GatewayCursorRegressionState>;
@@ -76,6 +79,7 @@ export interface AgentHubStreamSyncDeps {
 export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => void {
   const {
     endpointKey,
+    activeEndpointKeyRef,
     globalCursorRef,
     snapshotCursorRef,
     cursorRegressionRef,
@@ -102,9 +106,17 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
   let disposed = false;
   let unsubStream: (() => void) | null = null;
   let wakeResyncWindowUntilMs = 0;
-  let wakeReconnectGateArmed = false;
-  let suppressImmediateReconnectResync = false;
   const cooldownTimerKey = `sse-cooldown:${endpointKey}`;
+  const ownedTimerKeys = new Set<string>();
+  const scheduleOwnedTimer = (key: string, fn: () => void, delayMs: number) => {
+    if (disposed) return;
+    ownedTimerKeys.add(key);
+    timersRef.current.schedule(key, () => {
+      ownedTimerKeys.delete(key);
+      if (disposed) return;
+      fn();
+    }, delayMs);
+  };
 
   const setDisconnected = () => {
     streamStateRef.current = 'disconnected';
@@ -124,8 +136,11 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
     if (next) commitActiveEvents(next, remoteTargetCacheKey(target));
   });
 
+  const isInactive = () =>
+    disposed || Boolean(activeEndpointKeyRef && activeEndpointKeyRef.current !== endpointKey);
+
   const ensureStreamStarted = () => {
-    if (disposed || unsubStream !== null) return;
+    if (isInactive() || unsubStream !== null) return;
     if (authGuardRef.current.isPaused()) {
       setDisconnected();
       return;
@@ -133,11 +148,12 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
     const remainingMs = rateLimitRef.current.getRemainingMs(endpointKey, now());
     if (remainingMs > 0) {
       setDisconnected();
-      timersRef.current.schedule(cooldownTimerKey, () => {
-        if (!disposed) ensureStreamStarted();
+      scheduleOwnedTimer(cooldownTimerKey, () => {
+        if (!isInactive()) ensureStreamStarted();
       }, remainingMs);
       return;
     }
+    ownedTimerKeys.delete(cooldownTimerKey);
     timersRef.current.cancel(cooldownTimerKey);
     unsubStream = subscribeRemoteStream(
       globalCursorRef.current,
@@ -145,10 +161,22 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
         if (disposed) return;
         if (frame.cursor > globalCursorRef.current) globalCursorRef.current = frame.cursor;
         const receipt = frame.payload.receipt ? toCoreRemoteEvent(frame).payload.receipt : undefined;
-        if (receipt) setOptimisticPrompts((prev) => applyPromptReceipt(prev, frame.runner_id, receipt));
+        if (receipt) {
+          const receiptStatus = receipt.status?.trim().toLowerCase();
+          if (receipt.client_cmd_id && receiptStatus && SETTLED_RECEIPT_STATUSES.has(receiptStatus)) {
+            clearDirectPromptCmdIdById(frame.runner_id, receipt.client_cmd_id);
+          }
+          setOptimisticPrompts((prev) => applyPromptReceipt(prev, frame.runner_id, receipt));
+        }
+        applyGlobalStreamFrameToInterventions(
+          frame,
+          setGlobalApprovals,
+          setGlobalQuestions,
+          () => triggerTactileFeedback('warning'),
+        );
+        if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
         const failure = terminalFailure(frame);
         if (failure) deps.onTurnFailed?.(failure);
-        if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
         if (receipt?.result?.binding) {
           applyBindings(
             [{ runnerId: frame.runner_id, binding: receipt.result.binding, cursor: frame.cursor > 0 ? frame.cursor : undefined }],
@@ -158,12 +186,6 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
         if (receipt && isAcceptedReceiptForTarget(activeTargetRef.current, frame.runner_id, receipt)) {
           void refreshActiveHistory(false, { background: true });
         }
-        applyGlobalStreamFrameToInterventions(
-          frame,
-          setGlobalApprovals,
-          setGlobalQuestions,
-          () => triggerTactileFeedback('warning'),
-        );
       },
       (nextState) => {
         if (disposed) return;
@@ -171,24 +193,12 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
         setStreamState((prev) => (prev === nextState ? prev : nextState));
         if (nextState === 'connected') {
           backoffAttemptRef.current = 0;
-          if (wakeReconnectGateArmed && now() <= wakeResyncWindowUntilMs) {
-            wakeReconnectGateArmed = false;
-            suppressImmediateReconnectResync = true;
-          }
-        } else {
-          suppressImmediateReconnectResync = false;
         }
       },
       (meta?: StreamChangeMeta) => {
         if (disposed || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey, now())) return;
-        const inWakeWindow = now() <= wakeResyncWindowUntilMs;
-        if (inWakeWindow && (meta?.replayableReconnect === true || (suppressImmediateReconnectResync && streamStateRef.current === 'connected'))) {
-          suppressImmediateReconnectResync = false;
+        if (now() <= wakeResyncWindowUntilMs && meta?.replayableReconnect === true) {
           return;
-        }
-        suppressImmediateReconnectResync = false;
-        if (streamStateRef.current === 'disconnected') {
-          wakeReconnectGateArmed = false;
         }
         cursorRegressionRef.current.armed = true;
         preloader.resync();
@@ -202,7 +212,7 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
         applyBindings(bindingUpdates, now());
         const affectedRunners = Array.from(new Set(bindingUpdates.map((u) => u.runnerId).filter(Boolean)));
         if (affectedRunners.length > 0) {
-          timersRef.current.schedule(
+          scheduleOwnedTimer(
             `hello-bind:${affectedRunners.join(',')}`,
             () => { void hydrateRunnerHello(affectedRunners, false); },
             1_200,
@@ -211,7 +221,7 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
       },
       (readyRunnerIds) => {
         if (disposed) return;
-        timersRef.current.schedule(
+        scheduleOwnedTimer(
           `hello:${readyRunnerIds.join(',')}`,
           () => { void hydrateRunnerHello(readyRunnerIds, false); },
           150,
@@ -219,7 +229,6 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
       },
       (rawFrames) => {
         if (disposed) return;
-        suppressImmediateReconnectResync = false;
         preloader.accept(rawFrames);
         const curTarget = activeTargetRef.current;
         if (!curTarget) return;
@@ -231,7 +240,7 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
           if (disposed || activeTargetRef.current !== curTarget) return;
           void refreshActiveHistory(false, { background: true, preferLocal: true, reconcileGap: batch.needsDetailReconcile });
         } else if (batch.needsDetailReconcile) {
-          timersRef.current.schedule(
+          scheduleOwnedTimer(
             `reconcile:${curTarget.runnerId}::${curTarget.hubSessionId}`,
             () => {
               if (activeTargetRef.current === curTarget) {
@@ -244,10 +253,10 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
       },
       () => snapshotCursorRef.current,
       (paused) => {
-        if (!disposed) authGuardRef.current.setPaused(paused);
+        if (!isInactive()) authGuardRef.current.setPaused(paused);
       },
       (retryAfterMs) => {
-        if (!disposed) bindRateLimitCooldown(rateLimitRef.current, endpointKey).onRateLimited(retryAfterMs);
+        if (!isInactive()) bindRateLimitCooldown(rateLimitRef.current, endpointKey).onRateLimited(retryAfterMs);
       },
       () => authGuardRef.current.isPaused(),
       () => rateLimitRef.current.getRemainingMs(endpointKey, now()),
@@ -255,7 +264,7 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
   };
 
   const unsubAuth = authGuardRef.current.subscribe(() => {
-    if (!disposed && !authGuardRef.current.isPaused()) ensureStreamStarted();
+    if (!isInactive() && !authGuardRef.current.isPaused()) ensureStreamStarted();
   });
   ensureStreamStarted();
 
@@ -263,11 +272,9 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
     isHidden: isAppInBackground,
     now,
     onWake: ({ staleThresholdMs }) => {
-      if (disposed || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey, now())) return;
+      if (isInactive() || authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey, now())) return;
       ensureStreamStarted();
       wakeResyncWindowUntilMs = now() + WAKE_RESYNC_GATE_WINDOW_MS;
-      wakeReconnectGateArmed = true;
-      suppressImmediateReconnectResync = false;
       backoffAttemptRef.current = 0;
       reviveRemoteStreams(staleThresholdMs);
       cursorRegressionRef.current.armed = true;
@@ -281,7 +288,8 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
 
   return () => {
     disposed = true;
-    timersRef.current.cancel(cooldownTimerKey);
+    for (const key of ownedTimerKeys) timersRef.current.cancel(key);
+    ownedTimerKeys.clear();
     unsubAuth();
     frameBatcher.cancel();
     detachWake();

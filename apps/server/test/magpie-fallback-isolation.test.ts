@@ -267,4 +267,146 @@ describe('@osmat/server lifecycle-gated fallback Magpie URL isolation', () => {
     expect(await uninstalledStream.text()).toContain('"code":"no_model"');
     expect(outboundRequests).toEqual([]);
   });
+
+  it('gates M1 live run /v1/magpie/route probes on enabled same-origin Magpie across lifecycle states', async () => {
+    const dataDir = makeDir('osmat-m1-route-probe-data-');
+    const wsDir = makeDir('osmat-m1-route-probe-ws-');
+    const nonMagpieEndpoint = 'https://third-party-llm.example.test/v1';
+    const crossPortMagpieEndpoint = 'https://fallback-magpie.example.test:3426/v1';
+    const sameOriginMagpieEndpoint = `${FALLBACK_MAGPIE_URL}/v1`;
+    const placeholderApiKey = 'sk-placeholder-non-magpie-key';
+
+    const outboundCalls: string[] = [];
+    const stubFetch: typeof fetch = (async (input) => {
+      const target = String(input);
+      outboundCalls.push(target);
+      if (target.includes('/v1/magpie/route')) {
+        return new Response(
+          JSON.stringify({
+            provider: 'magpie-anthropic',
+            model: 'anthropic/claude-opus-4-6',
+            account: 'acct-primary',
+          }),
+          { status: 200, headers: JSON_HEADERS },
+        );
+      }
+      return makeModelsResponse(['anthropic/claude-opus-4-6']);
+    }) as typeof fetch;
+
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+      fetchImpl: stubFetch,
+      streamTurnOverride: async (req) => ({
+        ok: true,
+        text: 'synthetic live answer',
+        toolCalls: [],
+        stopReason: 'end_turn',
+        resolvedProvider: 'wire-direct-provider',
+        resolvedModel: req.model.id,
+        ttftMs: 12,
+        totalMs: 24,
+        usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      }),
+    });
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    type LiveRunPayload = {
+      ok: boolean;
+      usedLiveWire: boolean;
+      magpieRoute: {
+        resolvedProvider: string;
+        resolvedModel: string;
+        hops: Array<{ candidate: string; status: string; latencyMs: number }>;
+      };
+    };
+
+    const runLive = async (
+      path: '/v1/runs/live' | '/v1/runs',
+      sessionId: string,
+      endpointBase: string,
+    ): Promise<LiveRunPayload> => {
+      const res = await fetch(`${url}${path}`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({
+          sessionId,
+          modelId: 'anthropic/claude-opus-4-6',
+          prompt: 'ping live route',
+          endpointBase,
+          apiKey: placeholderApiKey,
+          ...(path === '/v1/runs' ? { liveToolLoop: true } : {}),
+        }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as LiveRunPayload;
+    };
+
+    // 1. not_installed -> zero /v1/magpie/route calls, loopRes metadata preserved
+    expect(srv.magpieLifecycle.getState()).toBe('not_installed');
+    const notInstalledRes = await runLive('/v1/runs/live', 'sess-m1-uninstalled', nonMagpieEndpoint);
+    expect(notInstalledRes.ok).toBe(true);
+    expect(notInstalledRes.usedLiveWire).toBe(true);
+    expect(notInstalledRes.magpieRoute.resolvedProvider).toBe('wire-direct-provider');
+    expect(notInstalledRes.magpieRoute.resolvedModel).toBe('anthropic/claude-opus-4-6');
+    expect(notInstalledRes.magpieRoute.hops).toEqual([]);
+    expect(outboundCalls.filter((u) => u.includes('/v1/magpie/route'))).toEqual([]);
+
+    // 2. installed_disabled -> zero /v1/magpie/route calls
+    const installDisabledRes = await fetch(`${url}/v1/plugins/magpie/lifecycle/install`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ enabled: false }),
+    });
+    expect(installDisabledRes.status).toBe(200);
+    expect(srv.magpieLifecycle.getState()).toBe('installed_disabled');
+
+    const disabledRes = await runLive('/v1/runs/live', 'sess-m1-disabled', nonMagpieEndpoint);
+    expect(disabledRes.ok).toBe(true);
+    expect(disabledRes.magpieRoute.hops).toEqual([]);
+    expect(outboundCalls.filter((u) => u.includes('/v1/magpie/route'))).toEqual([]);
+
+    // 3. installed_enabled with explicit Magpie baseUrl -> cross-origin host & port blocked
+    const configRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        enabled: true,
+        reusePrimaryEndpoint: false,
+        baseUrl: FALLBACK_MAGPIE_URL,
+      }),
+    });
+    expect(configRes.status).toBe(200);
+    expect(srv.magpieLifecycle.getState()).toBe('installed_enabled');
+
+    const crossHostRes = await runLive('/v1/runs/live', 'sess-m1-cross-host', nonMagpieEndpoint);
+    expect(crossHostRes.ok).toBe(true);
+    expect(crossHostRes.magpieRoute.resolvedProvider).toBe('wire-direct-provider');
+    expect(crossHostRes.magpieRoute.hops).toEqual([]);
+
+    const crossPortRes = await runLive('/v1/runs', 'sess-m1-cross-port', crossPortMagpieEndpoint);
+    expect(crossPortRes.ok).toBe(true);
+    expect(crossPortRes.magpieRoute.hops).toEqual([]);
+    expect(outboundCalls.filter((u) => u.includes('/v1/magpie/route'))).toEqual([]);
+
+    // 4. same-origin installed_enabled -> exactly one /v1/magpie/route call populates hops
+    const sameOriginRes = await runLive('/v1/runs/live', 'sess-m1-same-origin', sameOriginMagpieEndpoint);
+    expect(sameOriginRes.ok).toBe(true);
+    expect(sameOriginRes.magpieRoute.resolvedProvider).toBe('magpie-anthropic');
+    expect(sameOriginRes.magpieRoute.resolvedModel).toBe('anthropic/claude-opus-4-6');
+    expect(sameOriginRes.magpieRoute.hops).toEqual([
+      {
+        candidate: 'magpie-anthropic/acct-primary',
+        status: 'selected',
+        latencyMs: 12,
+      },
+    ]);
+    const routeCalls = outboundCalls.filter((u) => u.includes('/v1/magpie/route'));
+    expect(routeCalls).toEqual([`${FALLBACK_MAGPIE_URL}/v1/magpie/route?session=sess-m1-same-origin`]);
+    expect(outboundCalls.some((u) => u.includes(':3430'))).toBe(false);
+  });
 });

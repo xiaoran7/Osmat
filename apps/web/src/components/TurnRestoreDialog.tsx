@@ -97,6 +97,15 @@ export function TurnRestoreDialog({
       } else {
         setMode('both');
       }
+    }).catch((err: unknown) => {
+      if (controller.signal.aborted) return;
+      setLoading(false);
+      setPreview(null);
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : (isEn ? 'Failed to load restore preview.' : '加载恢复预览失败。'),
+      );
     });
     return () => { controller.abort(); };
   }, [open, sessionId, turnId, previewEpoch, store.previewTurnRestore, isEn]);
@@ -315,11 +324,11 @@ export function TurnRestoreDialog({
           <button type="button" className="btn btn-compact btn-subtle" onClick={onClose}>
             {isEn ? 'Cancel' : '取消'}
           </button>
-          {stalePreview ? (
+          {stalePreview || (!loading && !preview?.ok) ? (
             <button
               type="button"
               className="btn btn-compact btn-primary"
-              disabled={loading}
+              disabled={loading || submitting}
               onClick={() => setPreviewEpoch((n) => n + 1)}
             >
               {isEn ? 'Refresh preview' : '重新预览'}

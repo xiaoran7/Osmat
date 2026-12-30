@@ -23,6 +23,7 @@ vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
     ...actual,
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
     useId: () => 'test-id',
     useContext(ctx: { _currentValue?: unknown }) {
       return harnessBox.current ? ctx._currentValue : actual.useContext(ctx as never);

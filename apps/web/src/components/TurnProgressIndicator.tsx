@@ -49,14 +49,22 @@ const phases = {
 
 export function programLabel(activity: TurnActivity, isEn: boolean) {
   if (Object.hasOwn(programs, activity)) return programs[activity as keyof typeof programs][isEn ? 1 : 0];
+  if (activity === 'read' || activity === 'edit' || activity === 'search' || activity === 'web') {
+    return actions[activity][isEn ? 1 : 0];
+  }
+}
+
+export function turnActivityLabel(activity: TurnActivity = 'thinking', isEn: boolean, fallback?: string) {
+  if (activity === 'thinking' && fallback) return fallback;
+  return (phases[activity as keyof typeof phases] ?? actions.other)[isEn ? 1 : 0];
 }
 
 export function TurnProgressIndicator({ activity = 'thinking', isEn, inline, fallback }: {
   activity?: TurnActivity; isEn: boolean; inline?: boolean; fallback?: string;
 }) {
   const initials = activity.startsWith('tool:') ? activity.slice(5) : '';
-  const [zh, en, Glyph] = phases[activity as keyof typeof phases] ?? actions.other;
-  const label = activity === 'thinking' && fallback ? fallback : isEn ? en : zh;
+  const Glyph = (phases[activity as keyof typeof phases] ?? actions.other)[2];
+  const label = turnActivityLabel(activity, isEn, fallback);
   return <span className="turn-progress-indicator" role={inline ? undefined : 'img'}
     aria-hidden={inline || undefined} aria-label={inline ? undefined : label} title={label} data-activity={activity}>
     <span key={activity}>{initials ? <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">

@@ -3,28 +3,31 @@
  * Author: Tanner
  */
 import type {
+  AssistantPersona,
   AutoApproveSettings, CompiledSystemPrompt, DagNodeState, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
-  FileCheckpointRecord, HarnessMode, MemoryMutationResult, MemoryTargetFile,
+  FileCheckpointRecord, HarnessMode, HookCreateInput, HookPatchInput, HooksSummary, HookTrustInput, MemoryMutationResult, MemoryTargetFile,
   ModelDescriptor, ModelGenerationParams, ModelStrengthProfile, NativeShizukuLiveStatus, PermissionPolicy, PersistentChatSession, ProductHostCapabilities,
-  ProjectRuleCreateInput, ProjectRulePatchInput, ProjectRulesSummary, PromptSnippet, ReasoningEffort,
+  ProjectRuleCreateInput, ProjectRulePatchInput, ProjectRulesSummary, PromptSnippet, PublicWebSearchSettings, ReasoningEffort,
   RunErrorCode, SessionGroup, SkillCategory, SkillDocument, SlashCommandDocument, TerminalEngineKind, TerminalExecResult, TodoChecklistItem,
-  TurnRestoreMode, TurnRestoreResponse,
+  TurnRestoreMode, TurnRestoreResponse, WebSearchMode,
   WireDocumentAttachment, WireImageAttachment, WireTokenUsage, WorkspaceBrowseResult, WorkspaceDirectoryEntry, WorkspaceTreeFileItem,
 } from '@osmat/protocol';
 import type { SessionExportAction } from '../lib/sessionExport';
 import type { QueuedFollowUpItem } from '../state/productSessionTree';
 import type { ModelProviderProfile, ModelProviderProfilePatch } from '../state/modelProviderProfiles';
+import type { WebSearchSettingsPatch } from '../state/webSearchSettings';
 
-export type { QueuedFollowUpItem, ModelProviderProfile, ModelProviderProfilePatch };
+export type { QueuedFollowUpItem, ModelProviderProfile, ModelProviderProfilePatch, WebSearchSettingsPatch };
 
 export type MainPageId = 'chat' | 'terminal' | 'prompts' | 'devices';
-export type RightSidebarTabId = 'host' | 'collab' | 'team' | 'board' | 'review' | 'files' | 'prompts' | 'devices' | 'steps' | 'sidechat' | 'subagents';
+export type RightSidebarTabId = 'host' | 'collab' | 'team' | 'board' | 'review' | 'files' | 'prompts' | 'snippets' | 'devices' | 'steps' | 'sidechat' | 'subagents';
 export type SessionFilterKind = 'all' | 'pinned' | 'archived';
 export type ConnectionRuntimeMode = 'server-hub' | 'android-standalone' | 'browser-local' | 'platform-gateway';
 export type ProductEffortLevel = ReasoningEffort | '';
 
 export interface UseProductStoreOptions {
   onOpenModelSettings?: () => void;
+  onOpenSettings?: (category: string, subView?: string) => void;
   initialLocalSessionId?: string | null;
   suggestedReplies?: boolean;
 }
@@ -67,13 +70,18 @@ export interface ProductSettingsState {
   autoApprove?: AutoApproveSettings;
   sessionGroups?: SessionGroup[];
   promptSnippets?: PromptSnippet[];
+  webSearch?: PublicWebSearchSettings;
+  assistantPersonas?: AssistantPersona[];
 }
 
-export type ProductSettingsPatch = Omit<Partial<ProductSettingsState>, 'modelProfiles'> & {
+export type ProductSettingsPatch = Omit<Partial<ProductSettingsState>, 'modelProfiles' | 'webSearch'> & {
   modelProfiles?: ModelProviderProfilePatch[];
+  webSearch?: WebSearchSettingsPatch;
   clearUpstreamApiKey?: boolean;
   clearAgentHubToken?: boolean;
   clearAgentHubCookie?: boolean;
+  clearBraveApiKey?: boolean;
+  clearTavilyApiKey?: boolean;
 };
 
 export type LastRunOutcome = 'completed' | 'aborted' | 'detached' | 'error';
@@ -81,6 +89,8 @@ export type LastRunOutcome = 'completed' | 'aborted' | 'detached' | 'error';
 export interface ActiveStreamingRun {
   runId: string;
   submittedEntryId?: string;
+  /** Immutable per-manual-submission viewport trigger; preserved across `run_start` ID reconciliation. */
+  submissionToken?: string;
   sessionId: string;
   startedAtMs: number;
   thinkingText: string;
@@ -215,6 +225,10 @@ export interface BootstrapRefreshResult {
   models: readonly ModelDescriptor[];
 }
 
+export type WorkspaceGitRefreshResult =
+  | { ok: true; workspace: WorkspaceDirectoryEntry }
+  | { ok: false; error: string; aborted: boolean };
+
 export interface OsmatProductStore {
   promptSuggestion?: import('../lib/promptSuggestion').NativePromptSuggestion;
   clearPromptSuggestion?: () => void;
@@ -262,10 +276,12 @@ export interface OsmatProductStore {
   agents: EmbeddedAgentDescriptor[];
   selectedAgentId: string;
   setSelectedAgentId: (agentId: string) => void;
+  selectedAssistantId?: string;
+  setSelectedAssistantId?: (assistantId: string) => void;
   workspaces: WorkspaceDirectoryEntry[];
   selectedWorkspacePath: string;
   selectWorkspacePath: (path: string, signal?: AbortSignal) => Promise<{ ok: boolean; error?: string }>;
-  refreshWorkspaceGit?: (path?: string) => Promise<WorkspaceDirectoryEntry | null>;
+  refreshWorkspaceGit?: (path?: string, signal?: AbortSignal) => Promise<WorkspaceGitRefreshResult>;
   browseWorkspaceDir: (path?: string, signal?: AbortSignal) => Promise<WorkspaceBrowseResult>;
   listWorkspaceTree: (subPath?: string, opts?: { recursive?: boolean; workspacePath?: string; onTruncated?: (truncated: boolean) => void; signal?: AbortSignal; throwOnError?: boolean }) => Promise<WorkspaceTreeFileItem[]>;
   readWorkspaceFile: (relPath: string, signal?: AbortSignal) => Promise<{ ok: boolean; path: string; content: string; truncated: boolean }>;
@@ -277,7 +293,10 @@ export interface OsmatProductStore {
   sessionHistory?: 'loading' | 'failed';
   activeSessionPagination?: import('../state/productSessionPagination').SessionPaginationState | null;
   loadOlderHistory?: (sessionId?: string) => Promise<boolean>;
+  refreshContextSummary?: (sessionId?: string) => Promise<boolean>;
+  loadFullHistory?: (sessionId?: string) => Promise<PersistentChatSession | null>;
   activeSessionId: string;
+  localNavigationSeq?: number;
   persistedLocalSessionId?: string | null;
   activeSession: PersistentChatSession | null;
   sessionFilter: SessionFilterKind;
@@ -290,6 +309,8 @@ export interface OsmatProductStore {
     title?: string;
     workspacePath?: string;
     agentId?: string;
+    assistantId?: string;
+    assistantInstruction?: string;
     strengthProfile?: ModelStrengthProfile;
     modelId?: string;
     harnessMode?: HarnessMode;
@@ -377,7 +398,7 @@ export interface OsmatProductStore {
   ) => Promise<boolean>;
   enqueuePrompt: (text: string, targetSessionId?: string, images?: WireImageAttachment[], documents?: WireDocumentAttachment[]) => void;
   removeQueuedPrompt?: (itemId: string) => void;
-  editQueuedPrompt?: (itemId: string) => void;
+  editQueuedPrompt?: (itemId: string) => boolean | void;
   promoteQueuedPromptToSteer?: (itemId: string) => Promise<void>;
   abortRun: () => Promise<void>;
   pendingApproval: PendingRuntimeApproval | null;
@@ -406,6 +427,9 @@ export interface OsmatProductStore {
   // Prompt, Skills & Memory
   settings: ProductSettingsState;
   updateSettings: (patch: ProductSettingsPatch, opts?: { silent?: boolean }) => Promise<boolean>;
+  webSearchMode?: WebSearchMode;
+  setWebSearchMode?: (mode: WebSearchMode) => void;
+  openWebSearchSettings?: () => void;
   compiledPrompt: CompiledSystemPrompt | null;
   refreshCompiledPrompt: (invalidate?: boolean) => Promise<void>;
   memory: DeclarativeMemoryState;
@@ -427,7 +451,7 @@ export interface OsmatProductStore {
   patchSkill: (id: string, patch: Partial<SkillDocument>) => Promise<{ ok: boolean; error?: string }>;
   deleteSkill: (id: string) => Promise<{ ok: boolean; error?: string }>;
   commands?: SlashCommandDocument[];
-  refreshCommands?: () => Promise<void>;
+  refreshCommands?: () => Promise<{ ok: boolean } | void>;
   createCommand?: (input: { id: string; description?: string; body: string }) => Promise<{ ok: boolean; error?: string }>;
   patchCommand?: (id: string, patch: { description?: string; body?: string }) => Promise<{ ok: boolean; error?: string }>;
   deleteCommand?: (id: string) => Promise<{ ok: boolean; error?: string }>;
@@ -436,6 +460,12 @@ export interface OsmatProductStore {
   createRule?: (input: ProjectRuleCreateInput) => Promise<{ ok: boolean; error?: string }>;
   patchRule?: (input: ProjectRulePatchInput) => Promise<{ ok: boolean; error?: string }>;
   deleteRule?: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  hooksSummary?: HooksSummary;
+  refreshHooks?: () => Promise<void>;
+  createHook?: (input: HookCreateInput) => Promise<{ ok: boolean; error?: string }>;
+  patchHook?: (input: HookPatchInput) => Promise<{ ok: boolean; error?: string }>;
+  deleteHook?: (id: string) => Promise<{ ok: boolean; error?: string }>;
+  trustHook?: (input: HookTrustInput) => Promise<{ ok: boolean; error?: string }>;
 
   // Built-in Terminal, Shizuku, Termux & Media
   terminalEngine: TerminalEngineKind;

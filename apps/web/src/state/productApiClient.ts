@@ -5,9 +5,9 @@
 import {
   resolveBranchTodos,
   type CompiledSystemPrompt, type DeclarativeMemoryState, type EmbeddedAgentDescriptor, type ExecutionPlane,
-  type FileCheckpointRecord, type HarnessMode, type MemoryMutationResult, type MemoryTargetFile,
+  type FileCheckpointRecord, type HarnessMode,
   type ModelDescriptor, type ModelStrengthProfile, type NativeShizukuLiveStatus, type NativeTermuxLiveStatus,
-  type PersistentChatSession, type ProductHostCapabilities, type SessionTreeEntry, type SkillDocument,
+  type PermissionPolicy, type PersistentChatSession, type ProductHostCapabilities, type SessionTreeEntry, type SkillDocument,
   type TerminalExecResult, type TodoChecklistItem, type WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import type {
@@ -25,7 +25,7 @@ import {
 } from './productAndroidBridge';
 import {
   DEFAULT_PRODUCT_SETTINGS, EMPTY_DECLARATIVE_MEMORY, clearStandaloneMemoryStorage, compileStandalonePrompt,
-  formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry, mutateStandaloneMemory,
+  formatSessionMarkdown, getStandaloneMemoryStore, getStandaloneSkillsRegistry,
   normalizeProductSettings, sanitizeSettingsForStorage,
   saveStandaloneSessionTurn,
 } from './productSseClient';
@@ -40,8 +40,10 @@ import { probeDirectModels } from './productModelProbe';
 import { applyLocalSessionPatch, knownSessionEntryCount, type LocalSessionPatch } from './productSessionTree';
 import { getDesktopLocalHubToken, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
+import { createLinkedTimeoutAbort } from '../lib/abortSignal';
 import { clientVersion } from '../lib/clientRelease';
 import { notifyPromptSnippetsChanged } from './promptSnippetsStore';
+import { buildWebSearchServerPayload } from './webSearchSettings';
 
 export {
   DEFAULT_PRODUCT_SETTINGS, fetchWithAndroidLoopbackAuth, getActiveConnectionInfo, getAndroidLoopbackToken, getDesktopHubToken,
@@ -113,10 +115,8 @@ export function resolveAndroidNativeUrl(path: string): string | null {
 }
 
 export async function fetchProductJson(url: string, init: RequestInit = {}, timeoutMs = 3_500) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const { signal, cleanup } = createLinkedTimeoutAbort(init.signal, timeoutMs);
   try {
-    const signal = init.signal ? AbortSignal.any([init.signal, ctrl.signal]) : ctrl.signal;
     const res = await fetchWithAndroidLoopbackAuth(url, { ...init, signal });
     if (!(res.headers.get('content-type') ?? '').toLowerCase().includes('application/json')) {
       return { ok: false, status: res.status, data: null as Record<string, unknown> | null };
@@ -125,7 +125,7 @@ export async function fetchProductJson(url: string, init: RequestInit = {}, time
   } catch {
     return { ok: false, status: 0, data: null as Record<string, unknown> | null };
   } finally {
-    clearTimeout(timer);
+    cleanup();
   }
 }
 
@@ -201,12 +201,12 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
       setActiveConnectionInfo({ mode: 'platform-gateway', hubOrigin: '', androidOrigin: null });
     }
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const { promptSnippets, sessionGroups } = normalizeProductSettings(null);
+    const { promptSnippets, sessionGroups, assistantPersonas } = normalizeProductSettings(null);
     if (isScopeCurrent()) notifyPromptSnippetsChanged(promptSnippets);
     return buildPlatformGatewayBootstrap({
       serverVersion: clientVersion,
       origin,
-      settings: { ...DEFAULT_PRODUCT_SETTINGS, promptSnippets, sessionGroups },
+      settings: { ...DEFAULT_PRODUCT_SETTINGS, promptSnippets, sessionGroups, assistantPersonas },
       memory: EMPTY_DECLARATIVE_MEMORY,
       hostCapabilities: DEFAULT_HOST_CAPABILITIES,
       agents: DEFAULT_BUILTIN_AGENTS,
@@ -287,7 +287,7 @@ async function fetchProductBootstrapInternal(requestScope: string, requestEpoch:
       const hostCapabilities: ProductHostCapabilities = androidStatus
         ? { ...baseCaps, ...(androidStatus.shizuku ? { shizuku: androidStatus.shizuku as NativeShizukuLiveStatus } : {}), ...(androidStatus.termux ? { termux: androidStatus.termux as NativeTermuxLiveStatus } : {}) }
         : baseCaps;
-      const settings = normalizeProductSettings({ sessionGroups: [], promptSnippets: [], ...res.data.settings as Record<string, unknown> });
+      const settings = normalizeProductSettings({ sessionGroups: [], promptSnippets: [], assistantPersonas: [], ...res.data.settings as Record<string, unknown> });
       const discoveryObj = (res.data.magpieDiscovery as { fallbackUsed?: boolean; errorCode?: string } | undefined) ?? {};
       const rawModels = Array.isArray(res.data.models) && !discoveryObj.fallbackUsed
         ? (res.data.models as ModelDescriptor[])
@@ -391,7 +391,7 @@ export async function updateProductSettings(
 ): Promise<{ ok: boolean; settings: ProductSettingsState; error?: string }> {
   const canPersist = captureApiScopeCheck(isScopeCurrent);
   const base = currentSettings ?? normalizeProductSettings(null);
-  const { clearUpstreamApiKey, clearAgentHubToken, clearAgentHubCookie, ...restPatch } = patch;
+  const { clearUpstreamApiKey, clearAgentHubToken, clearAgentHubCookie, clearBraveApiKey, clearTavilyApiKey, ...restPatch } = patch;
   const hasProfileUpdate =
     Array.isArray(restPatch.modelProfiles) || typeof restPatch.activeModelProfileId === 'string';
   const hasLegacyEndpointUpdate =
@@ -433,7 +433,8 @@ export async function updateProductSettings(
 
   const mode = getActiveConnectionInfo().mode;
   if (mode === 'server-hub') {
-    const serverPayload: Record<string, unknown> = { ...restPatch };
+    const wsPayload = buildWebSearchServerPayload(restPatch.webSearch, clearBraveApiKey, clearTavilyApiKey);
+    const serverPayload: Record<string, unknown> = { ...restPatch, ...(wsPayload ? { webSearch: wsPayload } : {}) };
     if (clearUpstreamApiKey) {
       serverPayload.clearUpstreamApiKey = true;
       delete serverPayload.upstreamApiKey;
@@ -501,9 +502,9 @@ export async function fetchProductSession(sessionId: string, signal?: AbortSigna
 }
 
 export async function createProductSession(opts?: {
-  sessionId?: string; title?: string; workspacePath?: string; workspaceLabel?: string; agentId?: string;
+  sessionId?: string; title?: string; workspacePath?: string; workspaceLabel?: string; agentId?: string; assistantId?: string; assistantInstruction?: string;
   effort?: PersistentChatSession['effort']; generationParams?: PersistentChatSession['generationParams'];
-  strengthProfile?: ModelStrengthProfile; modelId?: string; harnessMode?: HarnessMode; executionPlane?: ExecutionPlane;
+  strengthProfile?: ModelStrengthProfile; modelId?: string; harnessMode?: HarnessMode; permissionPolicy?: PersistentChatSession['permissionPolicy'] | null; executionPlane?: ExecutionPlane;
   allowedTools?: string[]; activeLeafId?: string | null; parentSessionId?: string; branchedFromEntryId?: string;
 }): Promise<PersistentChatSession | null> {
   const canPersist = captureApiScopeCheck();
@@ -515,15 +516,22 @@ export async function createProductSession(opts?: {
   const executionPlane = opts?.executionPlane ?? cfg.defaultExecutionPlane;
   const workspacePath = opts?.workspacePath?.trim();
   const agentId = opts?.agentId?.trim() || 'osmat';
+  const assistantId = opts?.assistantId?.trim() || undefined;
+  const assistantInstruction = opts?.assistantInstruction?.trim() || undefined;
   const strengthProfile = opts?.strengthProfile ?? 'auto';
   const effort = opts?.effort ?? '';
   const generationParams = opts?.generationParams;
+  const permissionPolicy = opts?.permissionPolicy ?? undefined;
+  const sessionOptions = {
+    ...(assistantId ? { assistantId } : {}), ...(assistantInstruction ? { assistantInstruction } : {}),
+    ...(permissionPolicy ? { permissionPolicy } : {}),
+  };
 
   const mode = getActiveConnectionInfo().mode;
   if (mode === 'server-hub') {
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
-      sessionId, title, workspacePath, agentId, strengthProfile, modelId, effort,
-      ...(generationParams ? { generationParams } : {}), harnessMode, executionPlane,
+      sessionId, title, workspacePath, agentId, ...sessionOptions,
+      strengthProfile, modelId, effort, ...(generationParams ? { generationParams } : {}), harnessMode, executionPlane,
     }));
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
@@ -534,7 +542,8 @@ export async function createProductSession(opts?: {
     if (!res.ok || !res.data?.session) return null;
     if (!canPersist()) return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, {});
     const overlay = patchAndroidSessionOverlay(sessionId, {
-      title, workspacePath, agentId, ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
+      title, workspacePath, agentId, ...sessionOptions,
+      ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
     });
     const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
     syncAndroidSessionOverlay(mapped);
@@ -547,7 +556,7 @@ export async function createProductSession(opts?: {
     : [];
   const created: PersistentChatSession = {
     sessionId, title, pinned: false, archived: false, workspaceLabel: wsLabel,
-    ...(workspacePath ? { workspacePath } : {}), agentId, strengthProfile,
+    ...(workspacePath ? { workspacePath } : {}), agentId, ...sessionOptions, strengthProfile,
     modelId, effort, ...(generationParams ? { generationParams } : {}), harnessMode, executionPlane, createdAt: now, updatedAt: now, entries: [], todos: [],
     ...(opts?.parentSessionId ? { parentSessionId: opts.parentSessionId } : {}),
     ...(opts?.branchedFromEntryId ? { branchedFromEntryId: opts.branchedFromEntryId } : {}),
@@ -635,7 +644,7 @@ export async function branchProductSession(
     title: target.newTitle || `${src.title} (分支)`,
     modelId: src.modelId,
     effort: src.effort, ...(src.generationParams ? { generationParams: src.generationParams } : {}),
-    harnessMode: src.harnessMode,
+    harnessMode: src.harnessMode, ...(src.permissionPolicy ? { permissionPolicy: src.permissionPolicy } : {}),
     executionPlane: src.executionPlane,
     ...(src.workspacePath ? { workspacePath: src.workspacePath } : {}),
     ...(src.workspaceLabel ? { workspaceLabel: src.workspaceLabel } : {}),
@@ -684,20 +693,7 @@ export async function rollbackProductCheckpoint(checkpointId: string): Promise<{
   return { ok: false, error: '连接本机服务后方可执行文件检查点回滚。' };
 }
 
-export async function mutateProductMemory(params: {
-  action: 'add' | 'patch' | 'remove'; target: MemoryTargetFile; content?: string; oldText?: string;
-}): Promise<MemoryMutationResult> {
-  const mode = getActiveConnectionInfo().mode;
-  if (mode === 'server-hub') {
-    const res = await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params));
-    if (res.data && typeof res.data.ok === 'boolean' && res.data.state) return res.data as unknown as MemoryMutationResult;
-  }
-  const { result, memoryMd, userMd } = await mutateStandaloneMemory(params, mode);
-  if (result.ok && mode === 'android-standalone') {
-    await fetchJson(resolveHubApiUrl('/v1/memory'), jsonPost('POST', params.target === 'USER.md' ? { userMd } : { memoryMd }));
-  }
-  return result;
-}
+export { mutateProductMemory } from './productMemoryApi';
 
 export {
   createProductSkill,
@@ -709,7 +705,7 @@ export {
 
 export async function compileProductPrompt(params: {
   sessionId?: string; activeLeafId?: string | null; modelId: string; strengthProfile?: ModelStrengthProfile; workspacePath?: string;
-  harnessMode: HarnessMode; executionPlane: ExecutionPlane; startInstruction: string;
+  harnessMode: HarnessMode; permissionPolicy?: PermissionPolicy | null; executionPlane: ExecutionPlane; startInstruction: string;
   memory: DeclarativeMemoryState; skills: SkillDocument[]; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; invalidate?: boolean;
 }): Promise<CompiledSystemPrompt | null> {
@@ -719,8 +715,8 @@ export async function compileProductPrompt(params: {
       sessionId: params.sessionId, ...(params.activeLeafId !== undefined ? { activeLeafId: params.activeLeafId } : {}),
       modelId: params.modelId, strengthProfile: params.strengthProfile,
       workspacePath: params.workspacePath, tiered: true,
-      harnessMode: params.harnessMode, executionPlane: params.executionPlane,
-      startInstruction: params.startInstruction, invalidate: params.invalidate,
+      harnessMode: params.harnessMode, ...(params.permissionPolicy ? { permissionPolicy: params.permissionPolicy } : {}),
+      executionPlane: params.executionPlane, startInstruction: params.startInstruction, invalidate: params.invalidate,
     }));
     if (res.ok && res.data?.prompt) return res.data.prompt as CompiledSystemPrompt;
     // A summary cannot be compiled locally without the memory and skill bodies.

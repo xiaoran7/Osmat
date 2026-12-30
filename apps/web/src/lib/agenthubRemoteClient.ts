@@ -123,10 +123,16 @@ export async function requestRemoteV3Json<T>(
   const res = await fetchRemoteJson<T>(fullPath, init);
   if (!res.ok || res.data === null) {
     const code = res.errorCode || `HTTP_${res.status}`;
+    const meta = {
+      status: res.status,
+      code,
+      payload: res.errorPayload,
+      ...(res.retryAfterMs !== undefined ? { retryAfterMs: res.retryAfterMs } : {}),
+    };
     if (res.status === 401 || res.status === 403) {
-      throw Object.assign(new Error('authentication_required'), { status: res.status, code, payload: res.errorPayload });
+      throw Object.assign(new Error('authentication_required'), meta);
     }
-    throw Object.assign(new Error(code), { status: res.status, code, payload: res.errorPayload });
+    throw Object.assign(new Error(code), meta);
   }
   return res.data;
 }
@@ -152,6 +158,11 @@ function parseRemoteRunner(r: Record<string, unknown>, fallbackId = ''): RemoteR
   return {
     id,
     online: r.online === undefined ? !!fallbackId : Boolean(r.online),
+    ...(typeof r.control_connected === 'boolean'
+      ? { controlConnected: r.control_connected }
+      : typeof r.controlConnected === 'boolean'
+        ? { controlConnected: r.controlConnected }
+        : {}),
     ...(r.local_direct === true ? { localDirect: true } : {}),
     hostGeneration: parsedHello.hostGeneration || String(r.host_generation ?? r.hostGeneration ?? ''),
     deviceName:
@@ -202,14 +213,96 @@ type SessionList = Pick<RemoteSessionsSnapshot, 'cursor' | 'runners' | 'sessions
 type RemoteSessionsSnapshotResult = RemoteSessionsSnapshot & {
   gateway?: RemoteGatewayStatus;
   retainedSessionKeys?: ReadonlySet<string>;
+  localDirectSessionKeys?: ReadonlySet<string>;
 };
+
+function shouldPreferRunner(candidate: RemoteRunnerInfo, current: RemoteRunnerInfo): boolean {
+  if (candidate.online !== current.online) return candidate.online;
+  const candCtrl = Boolean(candidate.controlConnected);
+  const currCtrl = Boolean(current.controlConnected);
+  if (candCtrl !== currCtrl) return candCtrl;
+  const candFull = Boolean(candidate.hasFullDiscovery);
+  const currFull = Boolean(current.hasFullDiscovery);
+  if (candFull !== currFull) return candFull;
+  return false;
+}
+
+function mergeDuplicateRunners(existing: RemoteRunnerInfo, incoming: RemoteRunnerInfo): RemoteRunnerInfo {
+  const [primary, secondary] = shouldPreferRunner(incoming, existing) ? [incoming, existing] : [existing, incoming];
+  const workspaces = [...primary.workspaces];
+  const workspaceSet = new Set(workspaces);
+  for (const ws of secondary.workspaces) {
+    if (!workspaceSet.has(ws)) {
+      workspaceSet.add(ws);
+      workspaces.push(ws);
+    }
+  }
+  const workspaceLabels: Record<string, string> = {};
+  for (const [k, v] of Object.entries(secondary.workspaceLabels)) {
+    if (v && v.trim()) workspaceLabels[k] = v;
+  }
+  for (const [k, v] of Object.entries(primary.workspaceLabels)) {
+    if (v && v.trim()) workspaceLabels[k] = v;
+  }
+  const candidates = [...primary.candidates];
+  const seenCandidates = new Set(
+    candidates.map((c) => c.providerSessionId).filter((pid): pid is string => Boolean(pid)),
+  );
+  for (const cand of secondary.candidates) {
+    if (cand.providerSessionId && seenCandidates.has(cand.providerSessionId)) continue;
+    if (cand.providerSessionId) seenCandidates.add(cand.providerSessionId);
+    candidates.push(cand);
+  }
+  const hasFullDiscovery = Boolean(primary.hasFullDiscovery || secondary.hasFullDiscovery);
+  return {
+    ...primary,
+    ...(primary.localDirect || secondary.localDirect ? { localDirect: true } : {}),
+    hostGeneration: primary.hostGeneration || secondary.hostGeneration,
+    deviceName: primary.deviceName || secondary.deviceName,
+    workspaces,
+    workspaceLabels,
+    candidates,
+    ...(primary.availableAgents?.length
+      ? { availableAgents: primary.availableAgents }
+      : secondary.availableAgents?.length
+        ? { availableAgents: secondary.availableAgents }
+        : {}),
+    ...(primary.models ? { models: primary.models } : secondary.models ? { models: secondary.models } : {}),
+    ...(primary.pendingApprovals?.length
+      ? { pendingApprovals: primary.pendingApprovals }
+      : secondary.pendingApprovals?.length
+        ? { pendingApprovals: secondary.pendingApprovals }
+        : {}),
+    ...(primary.pendingQuestions?.length
+      ? { pendingQuestions: primary.pendingQuestions }
+      : secondary.pendingQuestions?.length
+        ? { pendingQuestions: secondary.pendingQuestions }
+        : {}),
+    hasFullDiscovery,
+    discoveryPending: hasFullDiscovery ? false : primary.discoveryPending,
+  };
+}
+
+function dedupeParsedRunners(parsed: RemoteRunnerInfo[]): RemoteRunnerInfo[] {
+  const byId = new Map<string, RemoteRunnerInfo>();
+  for (const runner of parsed) {
+    const prev = byId.get(runner.id);
+    byId.set(runner.id, prev ? mergeDuplicateRunners(prev, runner) : runner);
+  }
+  return [...byId.values()];
+}
 
 export async function fetchRemoteSessionsSnapshot(
   previous?: SessionList,
   localOnly: boolean | 'live' = false,
   signal?: AbortSignal,
+  forceLocalRefresh = false,
 ): Promise<RemoteSessionsSnapshotResult> {
-  const path = '/v3/remote/sessions' + (localOnly ? `?osmat_local=${localOnly === 'live' ? 'live' : '1'}` : '');
+  const params = new URLSearchParams();
+  if (localOnly) params.set('osmat_local', localOnly === 'live' ? 'live' : '1');
+  if (forceLocalRefresh) params.set('osmat_refresh', '1');
+  const query = params.toString();
+  const path = `/v3/remote/sessions${query ? `?${query}` : ''}`;
   const res = await fetchRemoteJson<Record<string, unknown>>(path, { signal: remoteRequestSignal(signal, 22_000) });
   if (!res.ok || !res.data) {
     if (res.errorCode === 'AGENTHUB_NOT_CONFIGURED') {
@@ -233,9 +326,11 @@ export function parseRemoteSessionsSnapshotData(
   previous?: SessionList,
 ): RemoteSessionsSnapshotResult {
   const rawRunners = Array.isArray(raw.runners) ? (raw.runners as Array<Record<string, unknown>>) : [];
-  const runners: RemoteRunnerInfo[] = rawRunners
-    .filter((r) => typeof r.runner_id === 'string' || typeof r.id === 'string')
-    .map(r => parseRemoteRunner(r));
+  const runners: RemoteRunnerInfo[] = dedupeParsedRunners(
+    rawRunners
+      .filter((r) => typeof r.runner_id === 'string' || typeof r.id === 'string')
+      .map((r) => parseRemoteRunner(r)),
+  );
 
   const runnerMap = new Map(runners.map((r) => [r.id, r]));
   const rawSessions = Array.isArray(raw.sessions) ? (raw.sessions as Array<Record<string, unknown>>) : [];

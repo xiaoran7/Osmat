@@ -43,6 +43,8 @@ export function SidebarResizer({ side, width, onResize }: {
     width: number;
     zoom: number;
     dragged: boolean;
+    latestX: number;
+    frame?: number;
   } | null>(null);
 
   const right = side === 'right';
@@ -94,35 +96,48 @@ export function SidebarResizer({ side, width, onResize }: {
     };
   }, [controlsOpen]);
 
+  const endDrag = () => {
+    if (drag.current?.frame !== undefined) cancelAnimationFrame(drag.current.frame);
+    drag.current = null;
+  };
+  useEffect(() => endDrag, []);
+
+  const previewWidth = (start: NonNullable<typeof drag.current>, clientX: number, parent: HTMLElement) => {
+    const delta = direction * (clientX - start.x) / start.zoom;
+    const limit = resolveEffectiveMaxWidth(side, start.width, start.zoom);
+    const next = Math.max(min, Math.min(limit, Math.round(start.width + delta)));
+    if (parent.style.width !== `${next}px`) parent.style.width = `${next}px`;
+    return next;
+  };
+
   const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const start = drag.current;
     if (!start || event.pointerId !== start.id) return;
-    const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
     if (!start.dragged) {
-      if (distance <= SIDEBAR_RESIZE_CLICK_THRESHOLD_PX) return;
+      if (Math.hypot(event.clientX - start.x, event.clientY - start.y) <= SIDEBAR_RESIZE_CLICK_THRESHOLD_PX) return;
       start.dragged = true;
       setControlsOpen(false);
     }
-    const delta = direction * (event.clientX - start.x) / start.zoom;
-    const limit = resolveEffectiveMaxWidth(side, start.width, start.zoom);
-    const next = Math.max(min, Math.min(limit, Math.round(start.width + delta)));
-    event.currentTarget.parentElement!.style.width = `${next}px`;
+    start.latestX = event.clientX;
+    if (start.frame !== undefined) return;
+    const parent = event.currentTarget.parentElement!;
+    start.frame = requestAnimationFrame(() => {
+      start.frame = undefined;
+      previewWidth(start, start.latestX, parent);
+    });
   };
 
   const handlePointerUp = (event: PointerEvent<HTMLDivElement>) => {
     const start = drag.current;
     if (!start || event.pointerId !== start.id) return;
-    drag.current = null;
+    endDrag();
     const distance = Math.hypot(event.clientX - start.x, event.clientY - start.y);
     const dragged = start.dragged || distance > SIDEBAR_RESIZE_CLICK_THRESHOLD_PX;
     if (!dragged) {
       setControlsOpen(open => !open);
       return;
     }
-    const delta = direction * (event.clientX - start.x) / start.zoom;
-    const limit = resolveEffectiveMaxWidth(side, start.width, start.zoom);
-    const next = Math.max(min, Math.min(limit, Math.round(start.width + delta)));
-    event.currentTarget.parentElement!.style.width = `${next}px`;
+    const next = previewWidth(start, event.clientX, event.currentTarget.parentElement!);
     setControlsOpen(false);
     onResize(next);
   };
@@ -148,12 +163,13 @@ export function SidebarResizer({ side, width, onResize }: {
         aria-valuenow={width}
         title={isEn ? 'Drag to resize, click for width controls, double-click to reset' : '拖动调整宽度，点击展开宽度控制，双击恢复默认宽度'}
         onPointerDown={event => {
-          if (event.button !== 0 || !event.isPrimary) return;
+          if (event.button !== 0 || !event.isPrimary || drag.current) return;
           event.preventDefault();
           event.currentTarget.setPointerCapture(event.pointerId);
           drag.current = {
             id: event.pointerId,
             x: event.clientX,
+            latestX: event.clientX,
             y: event.clientY,
             width,
             zoom: getActiveCssZoom(),
@@ -165,7 +181,7 @@ export function SidebarResizer({ side, width, onResize }: {
         onLostPointerCapture={event => {
           const start = drag.current;
           if (!start || start.id !== event.pointerId) return;
-          drag.current = null;
+          endDrag();
           if (start.dragged) event.currentTarget.parentElement!.style.width = `${width}px`;
         }}
         onDoubleClick={() => {

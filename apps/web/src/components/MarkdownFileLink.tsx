@@ -1,5 +1,6 @@
 import { useId, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { stripLeadingSlashWindowsDrivePath } from '@osmat/harness';
 import { useI18n } from '../i18n/messages';
 import { getDesktopOsmatRunnerStatus, invokeTauriCommand, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { IconChevronDown, IconCopy, IconFileText } from './Icons';
@@ -23,7 +24,7 @@ function decodeValidPercentRuns(value: string): string {
 export function isInlineFilePath(text: string): boolean {
   if (!text || text !== text.trim() || /[\x00-\x1f\x7f]/.test(text)) return false;
   if (!text.includes('/') && !text.includes('\\')) return false;
-  const stripped = text.replace(LOCATION_SUFFIX_RE, '');
+  const stripped = stripLeadingSlashWindowsDrivePath(text.replace(LOCATION_SUFFIX_RE, ''));
   const hasDrive = /^[a-z]:[\\/]/i.test(stripped);
   const rooted = hasDrive || stripped.startsWith('/') || stripped.startsWith('\\');
   const body = hasDrive ? stripped.slice(3) : rooted ? stripped.slice(1) : stripped;
@@ -38,8 +39,9 @@ export function isInlineFilePath(text: string): boolean {
 }
 
 export function windowsFilePath(href: string): string | null {
-  if (!/^\/?[a-z]:[\\/]/i.test(href)) return null;
-  const raw = href.replace(/^\//, '').replace(LOCATION_SUFFIX_RE, '');
+  const normalized = stripLeadingSlashWindowsDrivePath(href);
+  if (!/^[a-z]:[\\/]/i.test(normalized)) return null;
+  const raw = normalized.replace(LOCATION_SUFFIX_RE, '');
   const path = decodeValidPercentRuns(raw).replaceAll('/', '\\');
   const parts = path.slice(3).split('\\');
   if (parts.some(part => !part || /[\x00-\x1f\x7f<>:"|?*]|[. ]$/.test(part))) return null;

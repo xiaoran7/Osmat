@@ -286,14 +286,14 @@ describe('fail-closed strict approval evaluation', () => {
       expect(req).toMatchObject({ code: 'CATASTROPHIC_SHELL_COMMAND', risk: 'critical' });
     }
 
-    // sessionAllowedTools allows either exposed or canonical name for non-catastrophic calls
+    // sessionAllowedTools only matches the exposed tool name (aliased extra tools never inherit built-in approvals)
     expect(
       evaluateToolApprovalRequirement({
         call: makeCall('extra__exec_shell', { command: 'echo ok' }),
         policy: 'strict',
         sessionAllowedTools: new Set(['exec_shell']),
       }),
-    ).toBeNull();
+    ).toMatchObject({ code: 'STRICT_MODE_APPROVAL', risk: 'high' });
     expect(
       evaluateToolApprovalRequirement({
         call: makeCall('extra__exec_shell', { command: 'echo ok' }),
@@ -301,6 +301,105 @@ describe('fail-closed strict approval evaluation', () => {
         sessionAllowedTools: new Set(['extra__exec_shell']),
       }),
     ).toBeNull();
+  });
+
+  it('keeps colliding extra read_file/write_file fail-closed in strict mode while keeping non-colliding pc_list_devices exempt', async () => {
+    expect(
+      evaluateToolApprovalRequirement({
+        call: makeCall('extra__read_file', { path: 'README.md' }),
+        policy: 'strict',
+        sessionAllowedTools: new Set(),
+      }),
+    ).toMatchObject({ code: 'STRICT_MODE_APPROVAL', risk: 'medium' });
+
+    expect(
+      evaluateToolApprovalRequirement({
+        call: makeCall('extra__read_file__2', { path: 'README.md' }),
+        policy: 'strict',
+        sessionAllowedTools: new Set(),
+      }),
+    ).toMatchObject({ code: 'STRICT_MODE_APPROVAL', risk: 'medium' });
+
+    // Built-in write_file approval must not carry over to extra__write_file, and vice versa
+    expect(
+      evaluateToolApprovalRequirement({
+        call: makeCall('extra__write_file', { path: 'a.ts', content: 'x' }),
+        policy: 'strict',
+        sessionAllowedTools: new Set(['write_file']),
+      }),
+    ).toMatchObject({ code: 'STRICT_MODE_APPROVAL', risk: 'medium' });
+    expect(
+      evaluateToolApprovalRequirement({
+        call: makeCall('extra__write_file', { path: 'a.ts', content: 'x' }),
+        policy: 'strict',
+        sessionAllowedTools: new Set(['extra__write_file']),
+      }),
+    ).toBeNull();
+    expect(
+      evaluateToolApprovalRequirement({
+        call: makeCall('write_file', { path: 'a.ts', content: 'x' }),
+        policy: 'strict',
+        sessionAllowedTools: new Set(['extra__write_file']),
+      }),
+    ).toMatchObject({ code: 'STRICT_MODE_APPROVAL', risk: 'medium' });
+
+    expect(
+      evaluateToolApprovalRequirement({
+        call: makeCall('pc_list_devices', {}),
+        policy: 'strict',
+        sessionAllowedTools: new Set(),
+      }),
+    ).toBeNull();
+
+    const prompted: Array<{ toolName: string; code: string }> = [];
+    const executed: string[] = [];
+    let turn = 0;
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('check aliased strict tools', 'desktop'), diy, 'omo-guarded');
+    const res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-strict-colliding-extra',
+      prompt: 'Check colliding extra tools',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace: createStubWorkspace(),
+      permissionPolicy: 'strict',
+      tieredTools: false,
+      sessionAllowedTools: ['write_file'],
+      extraTools: [
+        { name: 'read_file', description: 'Colliding extra read_file', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
+        { name: 'write_file', description: 'Colliding extra write_file', inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+        { name: 'pc_list_devices', description: 'List devices', inputSchema: { type: 'object', properties: {} } },
+      ],
+      extraToolExecutor: async (call) => {
+        executed.push(call.name);
+        return { ok: true, content: `ran:${call.name}` };
+      },
+      awaitToolApproval: async (req) => {
+        prompted.push({ toolName: req.toolName, code: req.code });
+        return { approved: false, reason: 'Denied aliased extra tool' };
+      },
+      streamTurn: async () => {
+        turn += 1;
+        if (turn === 1) {
+          return makeTurnResult({
+            toolCalls: [
+              makeCall('pc_list_devices', {}, 'tc_pc_list'),
+              makeCall('extra__read_file', { path: 'a.ts' }, 'tc_extra_read'),
+              makeCall('extra__write_file', { path: 'a.ts', content: 'x' }, 'tc_extra_write'),
+            ],
+          });
+        }
+        return makeTurnResult({ text: 'Done.' });
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(executed).toEqual(['pc_list_devices']);
+    expect(prompted).toEqual([
+      { toolName: 'extra__read_file', code: 'STRICT_MODE_APPROVAL' },
+      { toolName: 'extra__write_file', code: 'STRICT_MODE_APPROVAL' },
+    ]);
   });
 
   it('invokes awaitToolApproval before extraToolExecutor for colliding extra__exec_shell in runAdaptiveAgentLoop', async () => {
@@ -399,5 +498,147 @@ describe('fail-closed strict approval evaluation', () => {
     expect(strictRes.ok).toBe(true);
     expect(strictApprovals).toEqual(['extra__exec_shell:STRICT_MODE_APPROVAL:high']);
     expect(executedStrict).toEqual(['exec_shell']);
+  });
+
+  it('fails closed on CATASTROPHIC_SHELL_COMMAND when awaitToolApproval is omitted while preserving non-catastrophic execution', async () => {
+    for (const policy of ['full', 'auto', 'strict'] as const satisfies PermissionPolicy[]) {
+      const executedCommands: string[] = [];
+      const toolEndEvents: Array<{ toolCallId: string; status: string; isError: boolean; content?: string }> = [];
+      const workspace: WorkspaceOperations = {
+        ...createStubWorkspace(),
+        execShell: async ({ command }) => {
+          executedCommands.push(command);
+          return {
+            ok: true,
+            command,
+            exitCode: 0,
+            stdout: `ran:${command}`,
+            stderr: '',
+            durationMs: 1,
+            truncated: false,
+            timedOut: false,
+            treeKilled: false,
+            windowsHideApplied: true,
+          };
+        },
+      };
+
+      let turn = 0;
+      const diy = makeDiy();
+      const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('run shell', 'desktop'), diy, 'pi-sovereign');
+      const result = await runAdaptiveAgentLoop({
+        sessionId: `sess-cat-fail-closed-${policy}`,
+        prompt: 'Run catastrophic and safe commands without approval handler',
+        model: FRONTIER_MODEL,
+        decision,
+        diy,
+        workspace,
+        permissionPolicy: policy,
+        tieredTools: false,
+        streamTurn: async () => {
+          turn += 1;
+          if (turn === 1) {
+            return makeTurnResult({
+              toolCalls: [
+                makeCall('exec_shell', { command: 'rm -rf /' }, `tc_cat_${policy}`),
+                makeCall('exec_shell', { command: 'echo safe-ok' }, `tc_safe_${policy}`),
+              ],
+            });
+          }
+          return makeTurnResult({ text: 'Done.' });
+        },
+        onLoopEvent: (ev) => {
+          if (ev.type === 'tool_end') {
+            toolEndEvents.push({
+              toolCallId: ev.toolCallId,
+              status: ev.status,
+              isError: ev.isError,
+              content: ev.content,
+            });
+          }
+        },
+      });
+
+      expect(result.ok).toBe(true);
+      expect(executedCommands).toEqual(['echo safe-ok']);
+      const gateEntry = result.entries.find(
+        (entry) => entry.kind === 'approval_gate' && entry.toolCallId === `tc_cat_${policy}`,
+      );
+      expect(gateEntry).toMatchObject({
+        kind: 'approval_gate',
+        toolCallId: `tc_cat_${policy}`,
+        toolName: 'exec_shell',
+        toolStatus: 'blocked',
+      });
+      const blockedEnd = toolEndEvents.find((ev) => ev.toolCallId === `tc_cat_${policy}`);
+      expect(blockedEnd).toMatchObject({
+        toolCallId: `tc_cat_${policy}`,
+        status: 'blocked',
+        isError: true,
+      });
+    }
+  });
+
+  it('never bypasses CATASTROPHIC_SHELL_COMMAND via allowInSession under full policy', async () => {
+    const executedCommands: string[] = [];
+    const approvalCalls: string[] = [];
+    const workspace: WorkspaceOperations = {
+      ...createStubWorkspace(),
+      execShell: async ({ command }) => {
+        executedCommands.push(command);
+        return {
+          ok: true,
+          command,
+          exitCode: 0,
+          stdout: 'ok',
+          stderr: '',
+          durationMs: 1,
+          truncated: false,
+          timedOut: false,
+          treeKilled: false,
+          windowsHideApplied: true,
+        };
+      },
+    };
+
+    let turn = 0;
+    const diy = makeDiy();
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('catastrophic twice', 'desktop'), diy, 'pi-sovereign');
+    const result = await runAdaptiveAgentLoop({
+      sessionId: 'sess-cat-no-session-bypass',
+      prompt: 'Run catastrophic shell twice',
+      model: FRONTIER_MODEL,
+      decision,
+      diy,
+      workspace,
+      permissionPolicy: 'full',
+      tieredTools: false,
+      streamTurn: async () => {
+        turn += 1;
+        if (turn === 1) {
+          return makeTurnResult({
+            toolCalls: [
+              makeCall('exec_shell', { command: 'rm -rf /' }, 'tc_cat_1'),
+              makeCall('exec_shell', { command: 'rm -rf /' }, 'tc_cat_2'),
+            ],
+          });
+        }
+        return makeTurnResult({ text: 'Finished.' });
+      },
+      awaitToolApproval: async (req) => {
+        approvalCalls.push(`${req.toolCallId}:${req.code}`);
+        if (req.toolCallId === 'tc_cat_1') {
+          return { approved: true, allowInSession: true };
+        }
+        return { approved: false, reason: 'Denied second catastrophic command' };
+      },
+    });
+
+    expect(result.ok).toBe(true);
+    expect(approvalCalls).toEqual([
+      'tc_cat_1:CATASTROPHIC_SHELL_COMMAND',
+      'tc_cat_2:CATASTROPHIC_SHELL_COMMAND',
+    ]);
+    expect(executedCommands).toHaveLength(1);
   });
 });

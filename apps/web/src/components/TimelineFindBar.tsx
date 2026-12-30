@@ -30,6 +30,13 @@ import {
   resolveAnchoredFindMatchIndex,
 } from '../utils/timelineFindIncremental';
 import { IconArrowDown, IconArrowUp, IconClose } from './Icons';
+import {
+  TimelineFindHiddenNotice,
+  TimelineFindHistoryRow,
+  type TimelineFindHiddenTargetNotice,
+} from './TimelineFindBarExtras';
+
+export type { TimelineFindHiddenTargetNotice };
 
 export function useTimelineFindCacheCleanup(
   isOpen: boolean, scopeKey: string, cleanup = clearMarkdownSegmentsCache,
@@ -168,12 +175,49 @@ export function useActiveFindMark({
   ]);
 }
 
+export interface FindStatusPaginationOptions {
+  hasMoreOlder?: boolean;
+  unloadedOlderCount?: number;
+  loadingOlderHistory?: boolean;
+  olderHistoryError?: string | null;
+}
+
 export function formatFindStatusAnnouncement(
   findQuery: string,
   totalCount: number,
   locale: 'zh' | 'en',
+  opts?: FindStatusPaginationOptions,
 ): string {
   if (!findQuery) return '';
+  if (opts?.hasMoreOlder) {
+    if (opts.loadingOlderHistory) {
+      return locale === 'en'
+        ? `Loading full history to search for "${findQuery}"`
+        : `正在加载完整历史以搜索 "${findQuery}"`;
+    }
+    if (opts.olderHistoryError) {
+      return locale === 'en'
+        ? `Could not load earlier history for "${findQuery}"`
+        : `加载更早历史失败，无法继续搜索 "${findQuery}"`;
+    }
+    const count = opts.unloadedOlderCount && opts.unloadedOlderCount > 0 ? opts.unloadedOlderCount : 0;
+    if (totalCount === 0) {
+      return locale === 'en'
+        ? (count > 0
+          ? `No matches in loaded messages for "${findQuery}". ${count} earlier ${count === 1 ? 'message' : 'messages'} not loaded yet.`
+          : `No matches in loaded messages for "${findQuery}". Earlier messages are not loaded yet.`)
+        : (count > 0
+          ? `已加载消息中未找到 "${findQuery}"，另有 ${count} 条更早消息未加载`
+          : `已加载消息中未找到 "${findQuery}"，还有更早消息未加载`);
+    }
+    return locale === 'en'
+      ? (count > 0
+        ? `${totalCount} ${totalCount === 1 ? 'match' : 'matches'} in loaded messages for "${findQuery}". ${count} earlier ${count === 1 ? 'message' : 'messages'} not loaded yet.`
+        : `${totalCount} ${totalCount === 1 ? 'match' : 'matches'} in loaded messages for "${findQuery}". Earlier messages are not loaded yet.`)
+      : (count > 0
+        ? `已加载消息中找到 ${totalCount} 处 "${findQuery}" 匹配，另有 ${count} 条更早消息未加载`
+        : `已加载消息中找到 ${totalCount} 处 "${findQuery}" 匹配，还有更早消息未加载`);
+  }
   if (totalCount === 0) {
     return locale === 'en'
       ? `No matches for "${findQuery}"`
@@ -191,20 +235,34 @@ export interface TimelineFindBarProps {
   activeQuery: string;
   currentIndex: number;
   totalCount: number;
+  hiddenTargetNotice?: TimelineFindHiddenTargetNotice | null;
   locale: 'zh' | 'en';
   findLabel: string;
   clearLabel: string;
   closeLabel: string;
   fallbackFocusRef?: RefObject<HTMLElement | null>;
+  hasMoreOlder?: boolean;
+  unloadedOlderCount?: number;
+  loadingOlderHistory?: boolean;
+  olderHistoryError?: string | null;
+  onLoadFullHistory?: () => void;
   onQueryChange: (value: string) => void;
   onStep: (delta: 1 | -1) => void;
   onClear: () => void;
   onClose: () => void;
 }
 
+export interface TimelineFindTargetItem {
+  itemId: string;
+  nonce: number;
+}
+
 export interface UseTimelineFindControllerOptions<TUnit> {
   isOpen?: boolean;
   externalQuery: string;
+  targetItem?: TimelineFindTargetItem | null;
+  targetHidden?: boolean;
+  hiddenTargetNotice?: TimelineFindHiddenTargetNotice | null;
   scopeKey: string;
   locale: 'zh' | 'en';
   findLabel: string;
@@ -222,6 +280,11 @@ export interface UseTimelineFindControllerOptions<TUnit> {
   onExpandHistoryForMatch: (targetStart: number) => void;
   onExternalQueryChange?: (next: string) => void;
   onCleanupCache?: () => void;
+  hasMoreOlder?: boolean;
+  unloadedOlderCount?: number;
+  loadingOlderHistory?: boolean;
+  olderHistoryError?: string | null;
+  onLoadFullHistory?: () => Promise<boolean> | boolean | void;
   onClose: () => void;
 }
 
@@ -237,6 +300,9 @@ export interface TimelineFindControllerResult {
 export function useTimelineFindController<TUnit,>({
   isOpen = true,
   externalQuery,
+  targetItem = null,
+  targetHidden = false,
+  hiddenTargetNotice = null,
   scopeKey,
   locale,
   findLabel,
@@ -254,15 +320,24 @@ export function useTimelineFindController<TUnit,>({
   onExpandHistoryForMatch,
   onExternalQueryChange,
   onCleanupCache = clearMarkdownSegmentsCache,
+  hasMoreOlder,
+  unloadedOlderCount,
+  loadingOlderHistory,
+  olderHistoryError,
+  onLoadFullHistory,
   onClose,
 }: UseTimelineFindControllerOptions<TUnit>): TimelineFindControllerResult {
   const [localFindQuery, setLocalFindQuery] = useState<string>(() => externalQuery);
   const [debouncedFindQuery, setDebouncedFindQuery] = useState<string>(() => (isOpen ? externalQuery.trim() : ''));
   const [activeMatchIndex, setActiveMatchIndex] = useState<number>(0);
-  const [revealToken, setRevealToken] = useState<number>(() => (isOpen && externalQuery.trim() ? 1 : 0));
+  const [revealToken, setRevealToken] = useState<number>(() => (isOpen && externalQuery.trim() && !targetHidden ? 1 : 0));
+  const [dismissedTargetNonce, setDismissedTargetNonce] = useState<number>(0);
 
   useTimelineFindCacheCleanup(isOpen, scopeKey, onCleanupCache);
   const activeKey = useRef('');
+  const lastHandledTargetNonceRef = useRef<number>(0);
+  const autoLoadedQueryKeyRef = useRef('');
+  const pendingRevealAfterFullLoadRef = useRef(false);
 
   const lastExternalQueryRef = useRef(externalQuery);
   const prevIsOpenRef = useRef(isOpen);
@@ -282,6 +357,8 @@ export function useTimelineFindController<TUnit,>({
     if (prevScopeRef.current === scopeKey) return;
     prevScopeRef.current = scopeKey;
     activeKey.current = '';
+    autoLoadedQueryKeyRef.current = '';
+    pendingRevealAfterFullLoadRef.current = false;
     setLocalFindQuery('');
     setDebouncedFindQuery('');
     setActiveMatchIndex(0);
@@ -313,8 +390,10 @@ export function useTimelineFindController<TUnit,>({
 
   const prevFindQueryRef = useRef(findQuery);
   const previousOptions = useRef(optionsKey);
+  const prevHasMoreOlderRef = useRef(hasMoreOlder);
   const queryChanged = prevFindQueryRef.current !== findQuery;
-  const flush = !findQuery || queryChanged || previousOptions.current !== optionsKey;
+  const paginationChanged = prevHasMoreOlderRef.current !== hasMoreOlder;
+  const flush = !findQuery || queryChanged || previousOptions.current !== optionsKey || paginationChanged;
   const indexedUnits = flush ? units : syncedUnits ?? units;
   const findIndex = useMemo(
     () => buildIndex(indexedUnits, findQuery, cache),
@@ -323,6 +402,7 @@ export function useTimelineFindController<TUnit,>({
 
   useEffect(() => {
     previousOptions.current = optionsKey;
+    prevHasMoreOlderRef.current = hasMoreOlder;
     if (flush) {
       cancelRefresh();
       if (findQuery || syncedUnits) setSyncedUnits(findQuery ? units : null);
@@ -332,22 +412,65 @@ export function useTimelineFindController<TUnit,>({
         setSyncedUnits(latestUnits.current);
       }, FIND_STREAM_REFRESH_COALESCE_MS);
     }
-  }, [units, syncedUnits, flush, optionsKey, findQuery, cancelRefresh]);
+  }, [units, syncedUnits, flush, optionsKey, hasMoreOlder, findQuery, cancelRefresh]);
+
+  const isTargetHidden = Boolean(
+    findQuery
+      && targetHidden
+      && targetItem?.itemId
+      && lastHandledTargetNonceRef.current !== targetItem.nonce
+      && dismissedTargetNonce !== targetItem.nonce,
+  );
+
+  const pendingTargetIdx = useMemo(() => {
+    if (!findQuery || !targetItem?.itemId || isTargetHidden) return -1;
+    if (lastHandledTargetNonceRef.current === targetItem.nonce || dismissedTargetNonce === targetItem.nonce) return -1;
+    return findIndex.matches.findIndex(
+      (match) => match.entryId === targetItem.itemId || match.toolItemId === targetItem.itemId,
+    );
+  }, [dismissedTargetNonce, findIndex.matches, findQuery, isTargetHidden, targetItem]);
 
   useEffect(() => {
     if (prevFindQueryRef.current === findQuery) return;
     prevFindQueryRef.current = findQuery;
     activeKey.current = '';
+    pendingRevealAfterFullLoadRef.current = false;
     setActiveMatchIndex(0);
-    if (findQuery) setRevealToken((tok) => tok + 1);
+    if (findQuery && !isTargetHidden) setRevealToken((tok) => tok + 1);
     else setRevealToken(0);
-  }, [findQuery]);
+  }, [findQuery, isTargetHidden]);
+
+  useEffect(() => {
+    if (!targetItem?.itemId || !findQuery || isTargetHidden) return;
+    if (lastHandledTargetNonceRef.current === targetItem.nonce || dismissedTargetNonce === targetItem.nonce) return;
+    if (pendingTargetIdx < 0) return;
+    lastHandledTargetNonceRef.current = targetItem.nonce;
+    activeKey.current = getFindMatchStableKey(findIndex.matches[pendingTargetIdx] ?? null);
+    setActiveMatchIndex(pendingTargetIdx);
+    setRevealToken((tok) => tok + 1);
+  }, [dismissedTargetNonce, findIndex.matches, findQuery, isTargetHidden, pendingTargetIdx, targetItem]);
+
+  useEffect(() => {
+    if (!pendingRevealAfterFullLoadRef.current) return;
+    if (!findQuery) {
+      pendingRevealAfterFullLoadRef.current = false;
+      return;
+    }
+    if (findIndex.totalCount > 0) {
+      pendingRevealAfterFullLoadRef.current = false;
+      setRevealToken((tok) => tok + 1);
+    } else if (!hasMoreOlder && !loadingOlderHistory) {
+      pendingRevealAfterFullLoadRef.current = false;
+    }
+  }, [findIndex.totalCount, findQuery, hasMoreOlder, loadingOlderHistory]);
 
   const clampedMatchIndex = useMemo(
-    () => queryChanged ? 0 : resolveAnchoredFindMatchIndex(findIndex.matches, activeKey.current, activeMatchIndex),
-    [findIndex.matches, queryChanged, activeMatchIndex],
+    () => pendingTargetIdx >= 0
+      ? pendingTargetIdx
+      : queryChanged ? 0 : resolveAnchoredFindMatchIndex(findIndex.matches, activeKey.current, activeMatchIndex),
+    [findIndex.matches, pendingTargetIdx, queryChanged, activeMatchIndex],
   );
-  const activeFindMatch = findIndex.matches[clampedMatchIndex] ?? null;
+  const activeFindMatch = isTargetHidden ? null : (findIndex.matches[clampedMatchIndex] ?? null);
   useEffect(() => {
     activeKey.current = getFindMatchStableKey(activeFindMatch);
     if (activeMatchIndex !== clampedMatchIndex) setActiveMatchIndex(clampedMatchIndex);
@@ -377,7 +500,14 @@ export function useTimelineFindController<TUnit,>({
     notifyStreamingFrame,
   });
 
-  const findStatusAnnouncement = formatFindStatusAnnouncement(findQuery, findIndex.totalCount, locale);
+  const findStatusAnnouncement = isTargetHidden && hiddenTargetNotice
+    ? hiddenTargetNotice.message
+    : formatFindStatusAnnouncement(findQuery, findIndex.totalCount, locale, {
+        hasMoreOlder,
+        unloadedOlderCount,
+        loadingOlderHistory,
+        olderHistoryError,
+      });
   const [announcedFindStatus, setAnnouncedFindStatus] = useState(findStatusAnnouncement);
   useEffect(() => {
     if (!findStatusAnnouncement) {
@@ -390,40 +520,86 @@ export function useTimelineFindController<TUnit,>({
 
   const handleQueryChange = useCallback(
     (next: string) => {
+      if (targetItem) {
+        lastHandledTargetNonceRef.current = targetItem.nonce;
+        setDismissedTargetNonce(targetItem.nonce);
+      }
       lastExternalQueryRef.current = next;
       setLocalFindQuery(next);
       onExternalQueryChange?.(next);
     },
-    [onExternalQueryChange],
+    [onExternalQueryChange, targetItem],
   );
+
+  const handleLoadFullHistory = useCallback(() => {
+    if (!onLoadFullHistory || !hasMoreOlder || loadingOlderHistory) return;
+    if (findIndex.totalCount === 0) {
+      pendingRevealAfterFullLoadRef.current = true;
+    }
+    void onLoadFullHistory();
+  }, [findIndex.totalCount, hasMoreOlder, loadingOlderHistory, onLoadFullHistory]);
 
   const stepFindMatch = useCallback(
     (delta: 1 | -1) => {
       if (!findQuery) return;
+      if (targetItem) {
+        lastHandledTargetNonceRef.current = targetItem.nonce;
+        setDismissedTargetNonce(targetItem.nonce);
+      }
       cancelRefresh();
       const latest = latestUnits.current;
       const index = latest === indexedUnits ? findIndex : buildIndex(latest, findQuery, cache);
       if (latest !== indexedUnits) setSyncedUnits(latest);
-      if (!index.totalCount) return;
+      if (!index.totalCount) {
+        if (hasMoreOlder && onLoadFullHistory && !loadingOlderHistory && !olderHistoryError) {
+          const autoKey = `${scopeKey}\u0000${findQuery}`;
+          if (autoLoadedQueryKeyRef.current !== autoKey) {
+            autoLoadedQueryKeyRef.current = autoKey;
+            pendingRevealAfterFullLoadRef.current = true;
+            void onLoadFullHistory();
+          }
+        }
+        return;
+      }
       const current = resolveAnchoredFindMatchIndex(index.matches, activeKey.current, clampedMatchIndex);
       const next = stepFindMatchIndex(current, index.totalCount, delta);
       activeKey.current = getFindMatchStableKey(index.matches[next] ?? null);
       setActiveMatchIndex(next);
       setRevealToken((tok) => tok + 1);
     },
-    [findQuery, cancelRefresh, indexedUnits, findIndex, buildIndex, cache, clampedMatchIndex],
+    [
+      findQuery,
+      targetItem,
+      cancelRefresh,
+      indexedUnits,
+      findIndex,
+      buildIndex,
+      cache,
+      clampedMatchIndex,
+      hasMoreOlder,
+      onLoadFullHistory,
+      loadingOlderHistory,
+      olderHistoryError,
+      scopeKey,
+    ],
   );
 
   const handleClear = useCallback(() => {
+    if (targetItem) {
+      lastHandledTargetNonceRef.current = targetItem.nonce;
+      setDismissedTargetNonce(targetItem.nonce);
+    }
     cancelRefresh();
     activeKey.current = '';
+    autoLoadedQueryKeyRef.current = '';
+    pendingRevealAfterFullLoadRef.current = false;
     lastExternalQueryRef.current = '';
     setLocalFindQuery('');
     setDebouncedFindQuery('');
     setActiveMatchIndex(0);
     setRevealToken(0);
     onExternalQueryChange?.('');
-  }, [onExternalQueryChange, cancelRefresh]);
+  }, [onExternalQueryChange, cancelRefresh, targetItem]);
 
   const handleClose = useCallback(() => {
     onCleanupCache();
@@ -436,11 +612,17 @@ export function useTimelineFindController<TUnit,>({
     activeQuery: findQuery,
     currentIndex: clampedMatchIndex,
     totalCount: findIndex.totalCount,
+    hiddenTargetNotice: isTargetHidden ? hiddenTargetNotice : null,
     locale,
     findLabel,
     clearLabel,
     closeLabel,
     fallbackFocusRef: timelineRef,
+    hasMoreOlder,
+    unloadedOlderCount,
+    loadingOlderHistory,
+    olderHistoryError,
+    onLoadFullHistory: onLoadFullHistory ? handleLoadFullHistory : undefined,
     onQueryChange: handleQueryChange,
     onStep: stepFindMatch,
     onClear: handleClear,
@@ -462,11 +644,17 @@ export const TimelineFindBar = memo(function TimelineFindBar({
   activeQuery,
   currentIndex,
   totalCount,
+  hiddenTargetNotice = null,
   locale,
   findLabel,
   clearLabel,
   closeLabel,
   fallbackFocusRef,
+  hasMoreOlder,
+  unloadedOlderCount = 0,
+  loadingOlderHistory,
+  olderHistoryError,
+  onLoadFullHistory,
   onQueryChange,
   onStep,
   onClear,
@@ -504,80 +692,98 @@ export const TimelineFindBar = memo(function TimelineFindBar({
     onClose();
   };
 
-  return (
-    <div className="timeline-find-bar-slot">
-      <div
-        ref={barRef}
-        className="timeline-find-bar"
-        role="search"
+  const bar = (
+    <div
+      ref={barRef}
+      className="timeline-find-bar"
+      role="search"
+      aria-label={findLabel}
+      onKeyDown={(e) => {
+        if (isImeComposingEvent(e)) return;
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          handleClose();
+        }
+      }}
+    >
+      <input
+        ref={inputRef}
+        type="search"
+        autoFocus={canAutoFocusInput()}
+        placeholder={locale === 'en' ? 'Find in conversation…' : '在当前对话中搜索关键词…'}
         aria-label={findLabel}
+        value={query}
+        onChange={(e) => onQueryChange(e.target.value)}
         onKeyDown={(e) => {
           if (isImeComposingEvent(e)) return;
-          if (e.key === 'Escape') {
+          if (e.key === 'Enter') {
             e.preventDefault();
-            e.stopPropagation();
-            handleClose();
+            onStep(e.shiftKey ? -1 : 1);
           }
         }}
+      />
+      {activeQuery ? (
+        <span className="pill tabular timeline-find-count" aria-hidden="true">
+          {totalCount > 0 ? `${currentIndex + 1} / ${totalCount}` : '0 / 0'}
+        </span>
+      ) : null}
+      <button
+        type="button"
+        className="timeline-find-nav-btn"
+        disabled={totalCount === 0}
+        aria-label={locale === 'en' ? 'Previous match' : '上一处匹配'}
+        onClick={() => onStep(-1)}
       >
-        <input
-          ref={inputRef}
-          type="search"
-          autoFocus={canAutoFocusInput()}
-          placeholder={locale === 'en' ? 'Find in conversation…' : '在当前对话中搜索关键词…'}
-          aria-label={findLabel}
-          value={query}
-          onChange={(e) => onQueryChange(e.target.value)}
-          onKeyDown={(e) => {
-            if (isImeComposingEvent(e)) return;
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              onStep(e.shiftKey ? -1 : 1);
-            }
-          }}
+        <IconArrowUp size={14} />
+      </button>
+      <button
+        type="button"
+        className="timeline-find-nav-btn"
+        disabled={totalCount === 0}
+        aria-label={locale === 'en' ? 'Next match' : '下一处匹配'}
+        onClick={() => onStep(1)}
+      >
+        <IconArrowDown size={14} />
+      </button>
+      {query ? (
+        <button
+          type="button"
+          className="remote-search-clear"
+          aria-label={clearLabel}
+          onClick={handleClear}
+        >
+          <IconClose size={12} />
+        </button>
+      ) : null}
+      <button
+        type="button"
+        className="btn btn-compact"
+        style={{ minHeight: 28, padding: '0 9px' }}
+        onClick={handleClose}
+      >
+        {closeLabel}
+      </button>
+      {activeQuery && hasMoreOlder && onLoadFullHistory ? (
+        <TimelineFindHistoryRow
+          locale={locale}
+          unloadedOlderCount={unloadedOlderCount}
+          loadingOlderHistory={loadingOlderHistory}
+          olderHistoryError={olderHistoryError}
+          onLoadFullHistory={onLoadFullHistory}
         />
-        {activeQuery ? (
-          <span className="pill tabular timeline-find-count" aria-hidden="true">
-            {totalCount > 0 ? `${currentIndex + 1} / ${totalCount}` : '0 / 0'}
-          </span>
-        ) : null}
-        <button
-          type="button"
-          className="timeline-find-nav-btn"
-          disabled={totalCount === 0}
-          aria-label={locale === 'en' ? 'Previous match' : '上一处匹配'}
-          onClick={() => onStep(-1)}
-        >
-          <IconArrowUp size={14} />
-        </button>
-        <button
-          type="button"
-          className="timeline-find-nav-btn"
-          disabled={totalCount === 0}
-          aria-label={locale === 'en' ? 'Next match' : '下一处匹配'}
-          onClick={() => onStep(1)}
-        >
-          <IconArrowDown size={14} />
-        </button>
-        {query ? (
-          <button
-            type="button"
-            className="remote-search-clear"
-            aria-label={clearLabel}
-            onClick={handleClear}
-          >
-            <IconClose size={12} />
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className="btn btn-compact"
-          style={{ minHeight: 28, padding: '0 9px' }}
-          onClick={handleClose}
-        >
-          {closeLabel}
-        </button>
-      </div>
+      ) : null}
+    </div>
+  );
+
+  return (
+    <div className="timeline-find-bar-slot">
+      {hiddenTargetNotice ? (
+        <>
+          {bar}
+          <TimelineFindHiddenNotice notice={hiddenTargetNotice} locale={locale} />
+        </>
+      ) : bar}
     </div>
   );
 });

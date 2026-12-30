@@ -7,10 +7,6 @@ import { useI18n } from '../i18n/messages';
 import { buildDeviceDisplayLabelMap } from '../lib/agenthubRunnerLabels';
 import { clientVersion } from '../lib/clientRelease';
 import {
-  buildPlatformAuditContextItems,
-  formatPlatformAuditMetadata,
-} from '../lib/platformAuditFormat';
-import {
   clearRevokedWorkstationState,
   evaluateBindingDeadline,
   evaluateBindingExpiry,
@@ -23,48 +19,38 @@ import {
   fetchPlatformDevices,
   platformAccountErrorMessage,
   revokePlatformDevice,
-  usePlatformGateway,
   type PlatformAuditEvent,
   type PlatformAuditScope,
   type PlatformDeviceRecord,
 } from '../lib/platformGateway';
-import {
-  disablePlatformWebPush,
-  enablePlatformWebPush,
-  formatPlatformWebPushToast,
-  inspectPlatformWebPush,
-  type PlatformWebPushStatus,
-} from '../lib/platformPush';
-import type { OsmatUiPreferences } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import type { OsmatProductStore } from '../types/product';
 import { useNativeModalDialog } from '../utils/useNativeModalDialog';
+import { useSettingsReopenRefresh } from '../utils/useSettingsReopenRefresh';
 import { ContextHostTelemetryCard } from './ContextHostTelemetryCard';
 import { DetailHelpToggletip } from './DetailHelpTip';
 import {
-  IconBell,
-  IconChevronDown,
-  IconChevronRight,
   IconCopy,
   IconExternalLink,
   IconHistory,
   IconMonitor,
   IconRefresh,
-  IconShieldKey,
   IconSliders,
 } from './Icons';
 import { formatPlatformShortTime, PlatformInlineErrorBanner, useBusyKeys } from './PlatformAccountPanel';
+import { PlatformAuditEventRow } from './PlatformAuditEventRow';
 import {
   SegmentedControl,
   SettingsDivider,
   SettingsInfoRow,
   SettingsNavRow,
   SettingsSection,
-  SettingsSwitchRow,
 } from './Primitives';
 
 export { evaluateBindingDeadline, evaluateBindingExpiry, type BindingExpiryState };
+export { PlatformAuditEventRow };
+export { formatPlatformWebPushLabel, PlatformNotificationsPanel } from './PlatformNotificationsPanel';
 
 interface ActiveDeviceBinding {
   binding_code: string;
@@ -76,10 +62,12 @@ export function PlatformDevicesPanel({
   store,
   agentHub,
   remoteDesktop,
+  settingsOpen = true,
 }: {
   store: OsmatProductStore;
   agentHub?: AgentHubGlobalStore;
   remoteDesktop?: RemoteDesktopStore;
+  settingsOpen?: boolean;
 }) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
@@ -147,6 +135,10 @@ export function PlatformDevicesPanel({
     };
   }, [loadDevices]);
 
+  useSettingsReopenRefresh(settingsOpen, () => {
+    void loadDevices();
+  });
+
   useEffect(() => {
     if (!binding) return;
     const { expired, remainingMs } = evaluateBindingDeadline(binding.deadlineMonoMs, nowMonoMs);
@@ -212,9 +204,9 @@ export function PlatformDevicesPanel({
         await revokePlatformDevice(target.device_id);
         const currentHub = agentHubRef.current;
         void currentHub?.refreshSnapshot({ silent: true, forceHello: true });
-        if (!mountedRef.current) return;
         clearRevokedWorkstationState(target.device_id, currentHub, remoteDesktopRef.current);
         storeRef.current.pushToast(isEn ? 'Device revoked' : '设备已撤销');
+        if (!mountedRef.current) return;
         void loadDevices();
       } catch (err) {
         if (!mountedRef.current) return;
@@ -408,206 +400,14 @@ export function PlatformDevicesPanel({
   );
 }
 
-export function formatPlatformWebPushLabel(
-  pushStatus: PlatformWebPushStatus | 'loading',
-  isEn: boolean,
-): string {
-  if (pushStatus === 'loading') return isEn ? 'Checking…' : '检测中…';
-  if (pushStatus === 'subscribed') return isEn ? 'Active on this browser' : '已在当前浏览器开启';
-  if (pushStatus === 'denied') return isEn ? 'Blocked by browser' : '浏览器已拦截权限';
-  if (pushStatus === 'disabled') return isEn ? 'Not enabled on server' : '服务端未配置 VAPID';
-  if (pushStatus === 'unsupported') return isEn ? 'Unsupported browser' : '当前浏览器不支持';
-  if (pushStatus === 'error') return isEn ? 'Status check failed, toggle to retry' : '状态检查失败，点击开关重试';
-  return isEn ? 'Receive approval & reply alerts in background' : '工作站待审批或回复完成时发送浏览器推送';
-}
-
-export function PlatformNotificationsPanel({
-  store,
-  prefs,
-  updateUiPrefs,
-}: {
-  store: OsmatProductStore;
-  prefs: OsmatUiPreferences;
-  updateUiPrefs: (fn: (prev: OsmatUiPreferences) => OsmatUiPreferences) => void;
-}) {
-  const { locale } = useI18n();
-  const isEn = locale === 'en';
-  const { account } = usePlatformGateway();
-  const currentUserId = account?.user.user_id;
-  const [pushStatus, setPushStatus] = useState<PlatformWebPushStatus | 'loading'>('loading');
-  const [pushBusy, setPushBusy] = useState(false);
-  const pushBusyRef = useRef(false);
-  const mountedRef = useRef(true);
-  const userGenRef = useRef(0);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      userGenRef.current += 1;
-    };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    userGenRef.current += 1;
-    pushBusyRef.current = false;
-    setPushBusy(false);
-    setPushStatus('loading');
-    void inspectPlatformWebPush(currentUserId).then((st) => { if (active) setPushStatus(st); });
-    return () => { active = false; };
-  }, [currentUserId]);
-
-  const togglePush = async (next: boolean) => {
-    if (pushBusyRef.current) return;
-    pushBusyRef.current = true;
-    setPushBusy(true);
-    const gen = userGenRef.current;
-    try {
-      const result = next ? await enablePlatformWebPush(currentUserId) : await disablePlatformWebPush();
-      if (!mountedRef.current || userGenRef.current !== gen) return;
-      setPushStatus(result);
-      store.pushToast(formatPlatformWebPushToast(result, next, isEn));
-    } catch {
-      if (!mountedRef.current || userGenRef.current !== gen) return;
-      store.pushToast(isEn ? 'Failed to update push subscription' : '更新浏览器推送订阅失败');
-    } finally {
-      if (mountedRef.current && userGenRef.current === gen) {
-        pushBusyRef.current = false;
-        setPushBusy(false);
-      }
-    }
-  };
-
-  const pushLabel = formatPlatformWebPushLabel(pushStatus, isEn);
-  const pushDisabled = pushBusy || pushStatus === 'loading' || pushStatus === 'unsupported' || pushStatus === 'disabled';
-
-  return (
-    <div className="settings-pane-stack">
-      <SettingsSection title={isEn ? 'Browser Push' : '浏览器推送通知'}>
-        <SettingsSwitchRow
-          icon={<IconBell size={15} />}
-          title={isEn ? 'Web Push Notifications' : '开启 Web Push 推送'}
-          detail={pushLabel}
-          checked={pushStatus === 'subscribed'}
-          disabled={pushDisabled}
-          onChange={(next) => {
-            if (pushDisabled) return;
-            void togglePush(next);
-          }}
-        />
-      </SettingsSection>
-
-      <SettingsSection title={isEn ? 'In-App Alerts' : '页面提醒偏好'}>
-        <SettingsSwitchRow
-          icon={<IconShieldKey size={15} />}
-          title={isEn ? 'Approval & Question Banners' : '审批与提问顶部提醒'}
-          checked={prefs.notifications.inAppBanner}
-          onChange={(next) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, inAppBanner: next } }))}
-        />
-        <SettingsDivider />
-        <SettingsSwitchRow
-          icon={<IconBell size={15} />}
-          title={isEn ? 'Notify on Pending Approvals' : '等待审批时提醒'}
-          checked={prefs.notifications.notifyApprovals}
-          onChange={(next) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, notifyApprovals: next } }))}
-        />
-        <SettingsDivider />
-        <SettingsSwitchRow
-          icon={<IconBell size={15} />}
-          title={isEn ? 'Notify on Task Completion' : '任务回复完成时提醒'}
-          checked={prefs.notifications.notifyReplies}
-          onChange={(next) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, notifyReplies: next } }))}
-        />
-      </SettingsSection>
-    </div>
-  );
-}
-
-export function PlatformAuditEventRow({
-  ev,
-  activeScope,
-  isEn,
-  expanded,
-  detailId,
-  onToggle,
-}: {
-  ev: PlatformAuditEvent;
-  activeScope: PlatformAuditScope;
-  isEn: boolean;
-  expanded: boolean;
-  detailId: string;
-  onToggle: () => void;
-}) {
-  const contextItems = buildPlatformAuditContextItems(ev, activeScope, isEn);
-  const metadataEntries = formatPlatformAuditMetadata(ev.metadata);
-  const hasDetails = metadataEntries.length > 0;
-  const hasEventId = typeof ev.event_id === 'string' && ev.event_id.trim().length > 0;
-
-  return (
-    <div className="platform-audit-row">
-      <div className="platform-audit-head">
-        <span className="mono">{ev.action}</span>
-        <span className="platform-audit-time">{formatPlatformShortTime(ev.created_at, isEn)}</span>
-      </div>
-      {contextItems.length > 0 || hasDetails ? (
-        <div className="platform-audit-meta">
-          {contextItems.length > 0 ? (
-            <div className="platform-audit-context">
-              {contextItems.map((item) => (
-                <span key={item.kind} className="platform-audit-context-item">
-                  <span className="platform-audit-context-label">{item.label}</span>
-                  <span className="platform-audit-context-value mono">{item.value}</span>
-                </span>
-              ))}
-            </div>
-          ) : null}
-          {hasDetails ? (
-            <button
-              type="button"
-              className="platform-audit-toggle"
-              aria-expanded={expanded}
-              aria-controls={expanded ? detailId : undefined}
-              onClick={onToggle}
-            >
-              {expanded ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
-              <span>
-                {isEn
-                  ? (expanded ? 'Hide details' : `Details (${metadataEntries.length})`)
-                  : (expanded ? '收起详情' : `详情 (${metadataEntries.length})`)}
-              </span>
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-      {hasDetails && expanded ? (
-        <dl id={detailId} className="platform-audit-details">
-          {hasEventId ? (
-            <div className="platform-audit-detail-row">
-              <dt className="platform-audit-detail-key mono">event_id</dt>
-              <dd className="platform-audit-detail-val mono">{ev.event_id}</dd>
-            </div>
-          ) : null}
-          {metadataEntries.map((entry) => (
-            <div key={entry.key} className="platform-audit-detail-row">
-              <dt className="platform-audit-detail-key mono">{entry.key}</dt>
-              <dd className={`platform-audit-detail-val mono${entry.redacted ? ' is-redacted' : ''}`}>
-                {entry.value}
-              </dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
-    </div>
-  );
-}
-
 export function PlatformSystemAuditPanel({
   store,
   resetAppearance,
+  settingsOpen = true,
 }: {
   store: OsmatProductStore;
   resetAppearance: () => Promise<void>;
+  settingsOpen?: boolean;
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
@@ -672,6 +472,10 @@ export function PlatformSystemAuditPanel({
       abortRef.current?.abort();
     };
   }, [loadAudit, scope]);
+
+  useSettingsReopenRefresh(settingsOpen, () => {
+    void loadAudit(scope);
+  });
 
   return (
     <div className="settings-pane-stack">

@@ -10,12 +10,19 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import {
+  buildAcpBridgeHubErrorSnippet,
+  buildAcpBridgeSessionFetchSnippet,
+  buildAcpBridgeStreamHelpersSnippet,
+} from './acp-bridge-stream-helpers.js';
 import { buildAcpBridgeRedactionSnippet } from './acp-memory-redaction.js';
 import {
+  buildAcpBridgeExternalCancelSnippet,
   buildAcpBridgeHistoryFilterSnippet,
   buildAcpBridgeHubDiscoverySnippet,
   buildAcpBridgePromptSnippet,
 } from './acp-session-helpers.js';
+import { buildAcpBridgeLiveBufferSnippet } from './osmat-acp-bridge-live-buffer.js';
 import { resolveDefaultOsmatHomeDir } from './osmat-home.js';
 import { writeAtomicUtf8Sync } from './product-store-io.js';
 
@@ -152,6 +159,10 @@ function bumpCancelGeneration(sid) {
 
 ${buildAcpBridgeHubDiscoverySnippet()}
 
+${buildAcpBridgeHubErrorSnippet()}
+
+${buildAcpBridgeExternalCancelSnippet()}
+
 async function hubFetch(path, init = {}, timeoutMs = 4000) {
   const { url, token } = readHubEndpoint();
   if (!url) throw new Error('osmat_hub_offline');
@@ -181,6 +192,14 @@ const addPrefix = (sid) => {
 ${buildAcpBridgeRedactionSnippet()}
 
 ${buildAcpBridgeHistoryFilterSnippet()}
+
+${buildAcpBridgeLiveBufferSnippet()}
+
+const liveBuffer = createAcpBridgeLiveBuffer();
+
+${buildAcpBridgeSessionFetchSnippet()}
+
+${buildAcpBridgeStreamHelpersSnippet()}
 
 async function abortOwnedRun(runId, rec) {
   const cleanRunId = typeof runId === 'string' ? runId.trim() : '';
@@ -262,12 +281,7 @@ async function registerSessionWorkspace(cwd) {
   }, 3000);
   const data = await r.json().catch(() => null);
   if (!r.ok || !data?.ok) {
-    const msg = typeof data?.message === 'string' && data.message.trim()
-      ? data.message.trim()
-      : typeof data?.error === 'string' && data.error.trim()
-        ? data.error.trim()
-        : 'Failed to register workspace (HTTP ' + r.status + ')';
-    return { ok: false, message: msg };
+    return { ok: false, message: formatHubError(data, r.status, 'Failed to register workspace') };
   }
   const resolvedPath = typeof data?.workspace?.path === 'string' && data.workspace.path.trim()
     ? data.workspace.path.trim()
@@ -331,16 +345,12 @@ async function handleRequest(req) {
   }
   if (method === 'agenthub/history') {
     const sid = stripPrefix(params.sessionId || params.session_id || '');
-    if (!sid) { sendRes(id, { sessionId: '', items: [] }); return; }
-    try {
-      const r = await hubFetch('/v1/sessions/' + encodeURIComponent(sid) + '?branch=active', { method: 'GET' }, 3500);
-      const data = r.ok ? await r.json().catch(() => null) : null;
-      const entries = Array.isArray(data?.session?.entries) ? data.session.entries : [];
-      const items = projectEntriesToAcpHistory(entries);
-      sendRes(id, { sessionId: addPrefix(sid), items });
-    } catch {
-      sendRes(id, { sessionId: addPrefix(sid), items: [] });
-    }
+    if (!sid) { sendErr(id, -32602, 'sessionId is required'); return; }
+    const fetched = await fetchHubActiveSession(sid, 3500);
+    if (!fetched.ok) { sendErr(id, fetched.code, fetched.message); return; }
+    const entries = Array.isArray(fetched.session.entries) ? fetched.session.entries : [];
+    const items = liveBuffer.mergeHistory(sid, projectEntriesToAcpHistory(entries));
+    sendRes(id, { sessionId: addPrefix(sid), items });
     return;
   }
   if (method === 'session/new') {
@@ -356,18 +366,31 @@ async function handleRequest(req) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Osmat 对话', ...(workspacePath ? { workspacePath } : {}), ...(modelId ? { modelId } : {}), agentId: 'osmat' }),
     }, 5000);
-    const data = r.ok ? await r.json().catch(() => null) : null;
+    if (!r.ok) { sendErr(id, -32000, await readHubErrorMessage(r, 'Failed to create Osmat session')); return; }
+    const data = await r.json().catch(() => null);
     const sid = data?.session?.sessionId;
-    if (!sid) { sendErr(id, -32000, 'Failed to create Osmat session'); return; }
+    if (!sid) { sendErr(id, -32000, formatHubError(data, r.status, 'Failed to create Osmat session')); return; }
     sendRes(id, { sessionId: addPrefix(sid), cwd: workspacePath || '', model: data?.session?.modelId || modelId || '' });
     return;
   }
   if (method === 'session/load') {
     const sid = stripPrefix(params.sessionId || params.session_id || '');
-    const r = await hubFetch('/v1/sessions/' + encodeURIComponent(sid), { method: 'GET' }, 4000);
-    if (!r.ok) { sendErr(id, -32004, 'Session not found: ' + sid); return; }
-    const data = await r.json().catch(() => null);
-    sendRes(id, { sessionId: addPrefix(sid), cwd: data?.session?.workspacePath || '', model: data?.session?.modelId || '' });
+    if (!sid) { sendErr(id, -32602, 'sessionId is required'); return; }
+    const fetched = await fetchHubActiveSession(sid, 4000, 'Failed to load Osmat session');
+    if (!fetched.ok) { sendErr(id, fetched.code, fetched.message); return; }
+    const s = fetched.session;
+    const entries = Array.isArray(s.entries) ? s.entries : [];
+    const items = liveBuffer.mergeHistory(sid, projectEntriesToAcpHistory(entries));
+    const modelVal = typeof s.modelId === 'string' ? s.modelId : '';
+    sendRes(id, {
+      sessionId: addPrefix(sid),
+      cwd: typeof s.workspacePath === 'string' ? s.workspacePath : '',
+      title: typeof s.title === 'string' ? s.title : '',
+      model: modelVal,
+      modelId: modelVal,
+      cancelled: Boolean(s.cancelled),
+      items,
+    });
     return;
   }
   if (method === 'session/cancel') {
@@ -376,6 +399,12 @@ async function handleRequest(req) {
     const rec = activeRuns.get(sid);
     if (rec) {
       await cancelActiveRun(sid, rec);
+    } else if (sid) {
+      const ext = await cancelExternalHubRuns(sid);
+      if (!ext.ok) {
+        sendErr(id, -32000, ext.message);
+        return;
+      }
     }
     sendRes(id, { cancelled: true, stopReason: 'cancelled', sessionId: addPrefix(sid) });
     return;
@@ -414,22 +443,9 @@ async function handleRequest(req) {
     const requestedRunId = 'run_acp_' + randomUUID().replace(/-/g, '').slice(0, 12);
     const runState = { ac, requestedRunId, runId: '', cancelled: false, denialFailed: false, abortedRunIds: new Set(), abortInFlight: new Map(), headerAbortTimer: null };
     activeRuns.set(sid, runState);
-    const toolNamesByCallId = new Map();
-    const taintedToolCalls = new Set();
-    const taintedToolTargets = new Map();
     const pushUpdate = (sessionUpdate, extra) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: wireSid, update: { sessionUpdate, ...extra } } });
-    const closeOpenTools = (reason) => {
-      for (const toolCallId of toolNamesByCallId.keys()) {
-        pushUpdate('tool_call_update', {
-          toolCallId,
-          status: 'failed',
-          content: [{ type: 'content', content: { type: 'text', text: reason } }],
-        });
-      }
-      toolNamesByCallId.clear();
-      taintedToolCalls.clear();
-      taintedToolTargets.clear();
-    };
+    const toolTracker = createBridgeToolStreamTracker(pushUpdate);
+    const closeOpenTools = (reason) => toolTracker.closeOpenTools(reason);
     try {
       const r = await hubFetch('/v1/runs/stream', {
         method: 'POST',
@@ -442,6 +458,11 @@ async function handleRequest(req) {
           contextPolicy: params.contextPolicy,
           collabMode: params.collabMode,
           writeScope: params.writeScope,
+          ...(params.slotId !== undefined ? { slotId: params.slotId } : {}),
+          ...(params.permissionPolicy !== undefined ? { permissionPolicy: params.permissionPolicy } : {}),
+          ...(params.harnessMode !== undefined ? { harnessMode: params.harnessMode } : {}),
+          ...(params.maxTurns !== undefined ? { maxTurns: params.maxTurns } : {}),
+          ...(params.tieredTools !== undefined ? { tieredTools: params.tieredTools } : {}),
           agentId: 'osmat',
           ...(sourceTurnId ? { suggestNextPrompt: true } : {}),
           ...(modelId ? { modelId } : {}),
@@ -461,7 +482,8 @@ async function handleRequest(req) {
         sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
         return;
       }
-      if (!r.ok || !r.body) { sendErr(id, -32000, 'Osmat stream failed (HTTP ' + r.status + ')'); return; }
+      if (!r.ok) { sendErr(id, -32000, await readHubErrorMessage(r, 'Osmat stream failed')); return; }
+      if (!r.body) { sendErr(id, -32000, 'Osmat stream failed (HTTP ' + r.status + ')'); return; }
       const decoder = new TextDecoder();
       let buf = '';
       let evName = '';
@@ -475,45 +497,29 @@ async function handleRequest(req) {
         let payload = null;
         try { payload = JSON.parse(line.slice(5).trim()); } catch { return; }
         const evType = evName || String(payload?.type || '');
-        if (evType === 'text_delta' || evType === 'delta') {
+        if (evType === 'turn_start') {
+          liveBuffer.startTurn(sid, runState, payload?.assistantEntryId);
+        } else if (evType === 'text_delta' || evType === 'delta') {
           const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
-          if (text) pushUpdate('agent_message_chunk', { content: { type: 'text', text } });
+          if (text) {
+            liveBuffer.appendText(sid, runState, text);
+            pushUpdate('agent_message_chunk', { content: { type: 'text', text } });
+          }
         } else if (evType === 'thinking_delta' || evType === 'thinking') {
           const text = typeof payload?.delta === 'string' ? payload.delta : typeof payload?.text === 'string' ? payload.text : '';
-          if (text) pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
-        } else if (evType === 'tool_start' || evType === 'tool_end') {
-          const rawCallId = payload.toolCallId || payload.callId || payload.id;
-          const callKey = typeof rawCallId === 'string' ? rawCallId.trim() : '';
-          const toolCallId = callKey || 'tool';
-          if (evType === 'tool_start') {
-            const toolTitle = typeof payload.toolName === 'string' && payload.toolName.trim()
-              ? payload.toolName.trim()
-              : 'tool';
-            toolNamesByCallId.set(toolCallId, toolTitle);
-            const toolInput = payload.input !== undefined ? payload.input : payload.toolInput;
-            const taint = inspectMemoryToolCallTaint(payload.toolName, toolInput);
-            if (taint.tainted) {
-              taintedToolCalls.add(toolCallId);
-              if (taint.target) taintedToolTargets.set(toolCallId, taint.target);
-            }
-            pushUpdate('tool_call', { toolCallId, title: toolTitle, status: 'in_progress' });
-          } else {
-            const resolvedToolName = (typeof payload.toolName === 'string' && payload.toolName.trim())
-              ? payload.toolName.trim()
-              : (toolNamesByCallId.get(toolCallId) || '');
-            toolNamesByCallId.delete(toolCallId);
-            const wasTainted = taintedToolCalls.delete(toolCallId);
-            const hintedTarget = taintedToolTargets.get(toolCallId);
-            taintedToolTargets.delete(toolCallId);
-            const rawText = String(payload.outputPreview || payload.preview || payload.output || '');
-            const text = wasTainted
-              ? formatTaintedToolContentForAcp(resolvedToolName, rawText, hintedTarget)
-              : formatToolContentForAcp(resolvedToolName, rawText);
-            pushUpdate('tool_call_update', {
-              toolCallId, status: payload.isError || payload.ok === false ? 'failed' : 'completed',
-              content: [{ type: 'content', content: { type: 'text', text } }],
-            });
+          if (text) {
+            liveBuffer.appendThinking(sid, runState, text);
+            pushUpdate('agent_thought_chunk', { content: { type: 'text', text } });
           }
+        } else if (evType === 'tool_start') {
+          toolTracker.onToolStart(payload);
+        } else if (evType === 'tool_output_delta') {
+          toolTracker.onToolOutputDelta(payload);
+        } else if (evType === 'tool_end') {
+          toolTracker.onToolEnd(payload);
+        } else if (evType === 'usage_update') {
+          const usagePayload = buildBridgeUsageUpdatePayload(payload);
+          if (usagePayload) pushUpdate('usage_update', usagePayload);
         } else if (evType === 'approval_needed') {
           const approvalId = typeof payload?.approvalId === 'string' ? payload.approvalId.trim() : '';
           if (approvalId && !runState.cancelled && !ac.signal.aborted) {
@@ -542,8 +548,12 @@ async function handleRequest(req) {
             }
           }
         } else if (evType === 'run_done') {
+          liveBuffer.clear(sid, runState);
+          const usagePayload = buildBridgeUsageUpdatePayload(payload);
+          if (usagePayload) pushUpdate('usage_update', usagePayload);
           runDone = true;
         } else if (evType === 'run_error') {
+          liveBuffer.clear(sid, runState);
           if (payload?.aborted === true) {
             abortedExternally = true;
             runState.cancelled = true;
@@ -583,6 +593,7 @@ async function handleRequest(req) {
         closeOpenTools('Tool cancelled');
         sendRes(id, { stopReason: 'cancelled', sessionId: addPrefix(sid) });
       } else if (!runDone) {
+        await abortOwnedRun(runState.runId || runState.requestedRunId, runState);
         closeOpenTools('Tool interrupted: stream ended before run_done');
         sendErr(id, -32000, 'Osmat stream ended before run_done');
       } else {
@@ -608,6 +619,7 @@ async function handleRequest(req) {
         sendErr(id, -32000, msg);
       }
     } finally {
+      liveBuffer.clear(sid, runState);
       if (runState.headerAbortTimer) { clearTimeout(runState.headerAbortTimer); runState.headerAbortTimer = null; }
       if (activeRuns.get(sid) === runState) activeRuns.delete(sid);
     }

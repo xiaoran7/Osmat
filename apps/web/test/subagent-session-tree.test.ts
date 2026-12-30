@@ -740,6 +740,9 @@ describe('Subagent session tree nesting & swarm navigation', () => {
       showDeviceTagOnRow: false,
       isEn: true,
       filterPinnedLabel: 'Pinned',
+      pinned: false,
+      onTogglePin: () => {},
+      onStartBatch: () => {},
       localActions: {
         renameSession: async () => {},
         togglePinSession: async () => {},
@@ -756,9 +759,17 @@ describe('Subagent session tree nesting & swarm navigation', () => {
       onCloseRename: () => {},
     };
 
-    const candToggle = findToggleButton(rowFn({ ...baseRowProps, item: candItem }));
-    expect(candToggle).not.toBeNull();
-    candToggle!.props.onClick!({ stopPropagation: () => {} });
+    const openSubagents = (item: SidebarSessionRowProps['item']) => {
+      let toggle: ReturnType<typeof findToggleButton>;
+      renderToStaticMarkup(createElement(function RowProbe() {
+        const row = rowFn({ ...baseRowProps, item });
+        toggle = findToggleButton(row);
+        return row;
+      }));
+      expect(toggle!).not.toBeNull();
+      toggle!.props.onClick!({ stopPropagation: () => {} });
+    };
+    openSubagents(candItem);
     expect(opened).toEqual(['pc-1/antigravity_parent-bind']);
 
     // Transition candidate -> bound session (item.key changes from cand:... to bound:...)
@@ -777,9 +788,7 @@ describe('Subagent session tree nesting & swarm navigation', () => {
     });
     const boundItem = boundModel.items[0]!;
     expect(boundItem.key.startsWith('bound:')).toBe(true);
-    const boundToggle = findToggleButton(rowFn({ ...baseRowProps, item: boundItem }));
-    expect(boundToggle).not.toBeNull();
-    boundToggle!.props.onClick!({ stopPropagation: () => {} });
+    openSubagents(boundItem);
     expect(opened).toEqual(['pc-1/antigravity_parent-bind', 'pc-1/antigravity_parent-bind']);
   });
 });

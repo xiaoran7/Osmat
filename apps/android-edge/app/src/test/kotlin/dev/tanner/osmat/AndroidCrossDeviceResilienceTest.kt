@@ -270,7 +270,7 @@ class AndroidCrossDeviceResilienceTest {
                           "hello": {
                             "device_name": "Workstation-Rec",
                             "host_generation": "hg-rec-1",
-                            "workspaces": ["ws-rec-1"],
+                            "workspaces": ["ws-rec-0123456789abcdef"],
                             "available_agents": [
                               {"id": "disabled_cli", "available": false, "launchable": false},
                               {"id": "claude_code", "available": true, "launchable": true},
@@ -651,7 +651,7 @@ class AndroidCrossDeviceResilienceTest {
                 method == "GET" && target == "/v3/remote/sessions" -> 200 to """
                     {
                       "cursor": 9,
-                      "runners": [{"runner_id":"pc-eof","online":true,"hello":{"host_generation":"hg-eof","workspaces":["ws-1"]}}],
+                      "runners": [{"runner_id":"pc-eof","online":true,"hello":{"host_generation":"hg-eof","workspaces":["ws-eof-0123456789abcdef"]}}],
                       "sessions": []
                     }
                 """.trimIndent()

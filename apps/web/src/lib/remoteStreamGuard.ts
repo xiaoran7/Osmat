@@ -6,7 +6,7 @@
  * - Still reconciles over HTTP when a receipt or turn end carries no session ID, which upstream drops.
  * Author: Tanner
  */
-import { parseRetryAfterMs } from '@osmat/plugins';
+import { parseRetryAfterMs } from '@osmat/plugins/http-resilience';
 import { parseDirectSseBatch as parseCoreSseBatch, type DirectSseBatchResult, type StreamFrame } from '@xiaoran7/agenthub-remote-core/transport';
 import { dispatchPlatformAuthExpired, isPlatformGatewayBuild } from './platformGateway';
 import { computeHeaderlessRateLimitBackoffMs } from './rateLimitCooldown';
@@ -68,28 +68,41 @@ export function parseDirectSseBatch(
 
 export interface AuthPauseGuard {
   isPaused: () => boolean;
-  setPaused: (paused: boolean) => void;
+  setPaused: (paused: boolean, opts?: { silent?: boolean }) => void;
   subscribe: (listener: () => void) => () => void;
+  onUnpause: (listener: () => void) => () => void;
   bindTokenReady: (onResume: () => void) => () => void;
 }
 
 export function createAuthPauseGuard(): AuthPauseGuard {
   let paused = false;
   const listeners = new Set<() => void>();
+  const unpauseListeners = new Set<() => void>();
   const notify = () => {
     for (const listener of [...listeners]) listener();
   };
+  const notifyUnpause = () => {
+    for (const listener of [...unpauseListeners]) listener();
+  };
   return {
     isPaused: () => paused,
-    setPaused(next: boolean) {
+    setPaused(next: boolean, opts?: { silent?: boolean }) {
       if (paused === next) return;
+      const wasPaused = paused;
       paused = next;
+      if (wasPaused && !next && !opts?.silent) notifyUnpause();
       notify();
     },
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+    onUnpause(listener: () => void) {
+      unpauseListeners.add(listener);
+      return () => {
+        unpauseListeners.delete(listener);
       };
     },
     bindTokenReady(onResume: () => void) {
@@ -100,6 +113,7 @@ export function createAuthPauseGuard(): AuthPauseGuard {
         if (!paused) return;
         paused = false;
         onResume();
+        notifyUnpause();
         notify();
       };
       window.addEventListener(HUB_TOKEN_READY_EVENT, onTokenReady);
@@ -107,6 +121,15 @@ export function createAuthPauseGuard(): AuthPauseGuard {
         window.removeEventListener(HUB_TOKEN_READY_EVENT, onTokenReady);
       };
     },
+  };
+}
+
+export function subscribeAuthUnpause(guard: AuthPauseGuard, onResume: () => void): () => void {
+  const unsubUnpause = guard.onUnpause(onResume);
+  const unbindTokenReady = guard.bindTokenReady(() => {});
+  return () => {
+    unbindTokenReady();
+    unsubUnpause();
   };
 }
 
@@ -266,6 +289,7 @@ export function createGuardedStreamFetch(
       blockedAuthUntilMs = 0;
       onAuthStatus?.(false);
     }
+    let waitedAuthWindow = false;
     if (blockedAuthSig !== null && blockedAuthSig === sig) {
       const remainingMs = Math.max(0, blockedAuthUntilMs - Date.now());
       if (remainingMs > 0) {
@@ -283,46 +307,62 @@ export function createGuardedStreamFetch(
         blockedAuthSig = null;
         blockedAuthUntilMs = 0;
       }
-    }
-    while (isAuthPaused?.()) {
-      const outcome = await waitForAuthChangeOrAbort(init?.signal, AUTH_RETRY_WAIT_MS);
-      if (outcome === 'abort') {
-        throw createAbortError(init?.signal);
-      }
-      if (outcome === 'token-ready') {
-        blockedAuthSig = null;
-        blockedAuthUntilMs = 0;
-        onAuthStatus?.(false);
-        throw init?.signal?.aborted ? createAbortError(init.signal) : new DOMException('Stream auth refreshed', 'AbortError');
-      }
+      waitedAuthWindow = true;
     }
     if (rateLimitAuthSig !== null && rateLimitAuthSig !== sig) {
       rateLimitUntilMs = 0;
       rateLimitAuthSig = null;
       rateLimitBackoffAttempt = 0;
     }
-    const localRateLimitRemainingMs = rateLimitUntilMs > 0 ? Math.max(0, rateLimitUntilMs - Date.now()) : 0;
-    const rawExternalRateLimitRemainingMs = getRateLimitRemainingMs?.() ?? 0;
-    const externalRateLimitRemainingMs =
-      Number.isFinite(rawExternalRateLimitRemainingMs) && rawExternalRateLimitRemainingMs > 0
-        ? rawExternalRateLimitRemainingMs
-        : 0;
-    const rateLimitRemainingMs = Math.max(localRateLimitRemainingMs, externalRateLimitRemainingMs);
-    if (rateLimitRemainingMs > 0) {
+    while (true) {
+      if (init?.signal?.aborted) {
+        throw createAbortError(init.signal);
+      }
+      if (!waitedAuthWindow && isAuthPaused?.()) {
+        const outcome = await waitForAuthChangeOrAbort(init?.signal, AUTH_RETRY_WAIT_MS);
+        if (outcome === 'abort' || init?.signal?.aborted) {
+          throw createAbortError(init?.signal);
+        }
+        if (outcome === 'token-ready') {
+          blockedAuthSig = null;
+          blockedAuthUntilMs = 0;
+          rateLimitUntilMs = 0;
+          rateLimitAuthSig = null;
+          rateLimitBackoffAttempt = 0;
+          onAuthStatus?.(false);
+          throw new DOMException('Stream auth refreshed', 'AbortError');
+        }
+        waitedAuthWindow = true;
+        continue;
+      }
+      const nowMs = Date.now();
+      if (rateLimitUntilMs > 0 && nowMs >= rateLimitUntilMs) {
+        rateLimitUntilMs = 0;
+        rateLimitAuthSig = null;
+      }
+      const localRateLimitRemainingMs = rateLimitUntilMs > 0 ? Math.max(0, rateLimitUntilMs - nowMs) : 0;
+      const rawExternalRateLimitRemainingMs = getRateLimitRemainingMs?.() ?? 0;
+      const externalRateLimitRemainingMs =
+        Number.isFinite(rawExternalRateLimitRemainingMs) && rawExternalRateLimitRemainingMs > 0
+          ? rawExternalRateLimitRemainingMs
+          : 0;
+      const rateLimitRemainingMs = Math.max(localRateLimitRemainingMs, externalRateLimitRemainingMs);
+      if (rateLimitRemainingMs <= 0) {
+        break;
+      }
       const outcome = await waitForAuthChangeOrAbort(init?.signal, rateLimitRemainingMs);
-      if (outcome === 'abort') {
+      if (outcome === 'abort' || init?.signal?.aborted) {
         throw createAbortError(init?.signal);
       }
-      rateLimitUntilMs = 0;
-      rateLimitAuthSig = null;
       if (outcome === 'token-ready') {
+        blockedAuthSig = null;
+        blockedAuthUntilMs = 0;
+        rateLimitUntilMs = 0;
+        rateLimitAuthSig = null;
         rateLimitBackoffAttempt = 0;
         onAuthStatus?.(false);
-        throw init?.signal?.aborted ? createAbortError(init.signal) : new DOMException('Stream auth refreshed', 'AbortError');
+        throw new DOMException('Stream auth refreshed', 'AbortError');
       }
-    } else {
-      rateLimitUntilMs = 0;
-      rateLimitAuthSig = null;
     }
     if (init?.signal?.aborted) {
       throw createAbortError(init.signal);

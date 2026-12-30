@@ -11,6 +11,8 @@ export const STORE_TOAST_MESSAGES_ZH = {
   toastConnectionInterrupted: (detail: string) => `连接中断：${detail}`,
   toastDisconnectedBackgroundRunning: '连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接',
   toastSteerKeptInQueue: '未能立即发送，消息已保留在队列中',
+  toastPayloadTooLarge: '消息与附件合计超过 32 MiB 请求上限，请移除部分附件或精简内容后重试',
+  toastSteerConfigChangedQueued: '当前回复的配置已变更，消息已排入队列，将在下一轮按新配置发送',
   toastGenerationStopped: '已停止当前生成',
   toastGenerationStopUnconfirmed: '未能确认任务已停止，请刷新会话核对',
   toastRunAlreadyActive: '当前已有对话正在运行，请稍候或先中止',
@@ -48,6 +50,11 @@ export const STORE_TOAST_MESSAGES_ZH = {
   toastGatewayUrlReset: '已恢复默认本机自动连接',
   toastRollbackFailed: '回滚失败',
   toastCheckpointRestored: (filePath: string) => `已恢复文件 ${filePath}`,
+  turnRestoreRequiresServerHub: '连接本机服务后方可执行按轮次恢复。',
+  turnRestoreRequestFailed: '恢复请求失败',
+  toastTurnRestoredConversation: '已恢复对话到所选节点',
+  toastTurnRestoredFiles: (count: number) => `已恢复 ${count} 个文件变更`,
+  toastTurnRestoredBoth: (count: number) => `已恢复对话与 ${count} 个文件变更`,
   toastSettingsSaved: '设置已保存',
   toastSettingsSaveFailed: '保存设置失败，请检查服务连接',
 
@@ -79,6 +86,9 @@ export const STORE_TOAST_MESSAGES_ZH = {
   workspaceFilesReadFileFailed: '无法读取文件',
   workspaceFilesQuoteToChat: '引用到对话',
   toastFileQuoted: (filePath: string) => `已引用 ${filePath}`,
+
+  // Web Push & remote deep links
+  toastRemoteDeepLinkUnavailable: '该通知对应的工作站或会话在当前工作区不可用，请检查工作区切换或设备列表',
 } as const;
 
 export type StoreToastMessages = {

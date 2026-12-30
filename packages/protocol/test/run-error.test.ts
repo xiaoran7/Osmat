@@ -48,10 +48,16 @@ describe('@osmat/protocol classifyRunError', () => {
     expect(classifyRunError({ message: 'rate_limit_exceeded for model' })).toBe('rate_limit');
   });
 
-  it('classifies context_limit errors from HTTP 413 or token overflow messages', () => {
-    expect(classifyRunError({ statusCode: 413, message: 'Payload error' })).toBe('context_limit');
+  it('classifies context_limit errors from token overflow messages while classifying HTTP 413 payload errors as payload_too_large', () => {
     expect(classifyRunError({ message: 'context_length_exceeded: maximum context length is 128000' })).toBe('context_limit');
     expect(classifyRunError({ message: 'Prompt is too long for this model' })).toBe('context_limit');
+    expect(classifyRunError({ statusCode: 413, message: 'maximum context length is 128000' })).toBe('context_limit');
+
+    expect(classifyRunError({ code: 'payload_too_large', message: 'Request body exceeds 32 MiB limit.' })).toBe('payload_too_large');
+    expect(classifyRunError({ statusCode: 413, message: 'Payload error' })).toBe('payload_too_large');
+    expect(classifyRunError({ statusCode: 413 })).toBe('payload_too_large');
+    expect(classifyRunError({ message: 'Request body exceeds 32 MiB limit.' })).toBe('payload_too_large');
+    expect(classifyRunError({ message: 'HTTP 413 Payload Too Large' })).toBe('payload_too_large');
   });
 
   it('classifies timeout_network errors from gateway status or transport failures', () => {
@@ -73,6 +79,7 @@ describe('@osmat/protocol classifyRunError', () => {
     expect(isModelSettingsRecoverableError('rate_limit')).toBe(true);
     expect(isModelSettingsRecoverableError('timeout_network')).toBe(false);
     expect(isModelSettingsRecoverableError('context_limit')).toBe(false);
+    expect(isModelSettingsRecoverableError('payload_too_large')).toBe(false);
     expect(isModelSettingsRecoverableError('unknown')).toBe(false);
   });
 });

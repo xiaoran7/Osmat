@@ -24,14 +24,31 @@ import java.time.Instant
  * Author: Tanner
  */
 @Serializable
+data class StoredModelApiKey(
+    val id: String,
+    val label: String = "",
+    val key: String = "",
+    val enabled: Boolean = true,
+)
+
+@Serializable
 data class StoredModelProfile(
     val id: String,
     val name: String,
     val presetId: String = "custom",
     val baseUrl: String = "",
     val apiKey: String = "",
+    val apiKeys: List<StoredModelApiKey> = emptyList(),
     val defaultModelId: String = "",
     val updatedAt: String = "",
+)
+
+data class ModelApiKeyPatch(
+    val id: String,
+    val label: String? = null,
+    val key: String? = null,
+    val enabled: Boolean? = null,
+    val clearKey: Boolean = false,
 )
 
 data class ModelProfilePatch(
@@ -40,6 +57,7 @@ data class ModelProfilePatch(
     val presetId: String? = null,
     val baseUrl: String? = null,
     val apiKey: String? = null,
+    val apiKeys: List<ModelApiKeyPatch>? = null,
     val clearApiKey: Boolean = false,
     val copyKeyFromProfileId: String? = null,
     val defaultModelId: String? = null,
@@ -48,7 +66,9 @@ data class ModelProfilePatch(
 
 object GatewayModelProfiles {
     const val MIGRATED_PROFILE_ID = "profile_migrated_default"
+    const val MIGRATED_API_KEY_ID = "key_migrated_default"
     const val MAX_PROFILES = 32
+    const val MAX_API_KEYS = 32
     private val VALID_PRESETS = setOf(
         "openai", "anthropic", "gemini", "deepseek", "openrouter", "ollama", "lmstudio", "custom",
     )
@@ -130,6 +150,47 @@ object GatewayModelProfiles {
     fun encodeStoredProfiles(profiles: List<StoredModelProfile>): String =
         json.encodeToString(profiles.take(MAX_PROFILES))
 
+    private fun firstEnabledApiKey(apiKeys: List<StoredModelApiKey>): String =
+        apiKeys.firstOrNull { it.enabled && it.key.isNotBlank() }?.key?.trim().orEmpty()
+
+    private fun effectivePool(profile: StoredModelProfile?): List<StoredModelApiKey> {
+        if (profile == null) return emptyList()
+        if (profile.apiKeys.isNotEmpty()) return profile.apiKeys
+        val legacy = cleanLine(profile.apiKey)
+        return if (legacy.isNotEmpty()) listOf(StoredModelApiKey(id = MIGRATED_API_KEY_ID, key = legacy, enabled = true)) else emptyList()
+    }
+
+    private fun normalizeApiKeys(
+        rawKeys: List<StoredModelApiKey>,
+        legacyApiKey: String,
+        validOrigin: Boolean,
+    ): List<StoredModelApiKey> {
+        if (rawKeys.isNotEmpty()) {
+            val out = ArrayList<StoredModelApiKey>(rawKeys.size)
+            val seen = HashSet<String>()
+            for (entry in rawKeys) {
+                val id = cleanLine(entry.id)
+                if (id.isEmpty() || !seen.add(id)) continue
+                out.add(
+                    StoredModelApiKey(
+                        id = id,
+                        label = cleanLine(entry.label),
+                        key = if (validOrigin) cleanLine(entry.key) else "",
+                        enabled = entry.enabled,
+                    ),
+                )
+                if (out.size >= MAX_API_KEYS) break
+            }
+            return out
+        }
+        val cleanLegacy = if (validOrigin) cleanLine(legacyApiKey) else ""
+        return if (cleanLegacy.isNotEmpty()) {
+            listOf(StoredModelApiKey(id = MIGRATED_API_KEY_ID, key = cleanLegacy, enabled = true))
+        } else {
+            emptyList()
+        }
+    }
+
     fun normalizeProfiles(
         rawProfiles: List<StoredModelProfile>,
         activeId: String?,
@@ -143,8 +204,10 @@ object GatewayModelProfiles {
             val id = cleanLine(item.id)
             if (id.isEmpty() || !seen.add(id)) continue
             val baseUrl = cleanLine(item.baseUrl)
+            val validOrigin = hasValidOrigin(baseUrl)
             val presetId = normalizePresetId(item.presetId, baseUrl)
-            val apiKey = if (hasValidOrigin(baseUrl)) cleanLine(item.apiKey) else ""
+            val apiKeys = normalizeApiKeys(item.apiKeys, item.apiKey, validOrigin)
+            val apiKey = firstEnabledApiKey(apiKeys)
             list.add(
                 StoredModelProfile(
                     id = id,
@@ -152,6 +215,7 @@ object GatewayModelProfiles {
                     presetId = presetId,
                     baseUrl = baseUrl,
                     apiKey = apiKey,
+                    apiKeys = apiKeys,
                     defaultModelId = cleanLine(item.defaultModelId),
                     updatedAt = cleanLine(item.updatedAt),
                 ),
@@ -164,6 +228,11 @@ object GatewayModelProfiles {
         val cleanFallbackModel = cleanLine(fallbackModel)
         if (list.isEmpty() && (cleanFallbackBase.isNotBlank() || cleanFallbackKey.isNotBlank() || cleanFallbackModel.isNotBlank())) {
             val presetId = inferPresetId(cleanFallbackBase)
+            val migratedKeys = if (cleanFallbackKey.isNotEmpty()) {
+                listOf(StoredModelApiKey(id = MIGRATED_API_KEY_ID, key = cleanFallbackKey, enabled = true))
+            } else {
+                emptyList()
+            }
             list.add(
                 StoredModelProfile(
                     id = MIGRATED_PROFILE_ID,
@@ -171,6 +240,7 @@ object GatewayModelProfiles {
                     presetId = presetId,
                     baseUrl = cleanFallbackBase,
                     apiKey = cleanFallbackKey,
+                    apiKeys = migratedKeys,
                     defaultModelId = cleanFallbackModel,
                 ),
             )
@@ -205,24 +275,62 @@ object GatewayModelProfiles {
 
             val rawIncomingKey = cleanLine(item.apiKey)
             val hasExplicitNewKey = rawIncomingKey.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(rawIncomingKey)
-            val prevKey = prev?.apiKey.orEmpty()
-
             val hasValidTargetOrigin = hasValidOrigin(baseUrl)
-            val apiKey = when {
-                item.clearApiKey || !hasValidTargetOrigin -> ""
-                hasExplicitNewKey -> rawIncomingKey
-                prevKey.isNotEmpty() -> {
-                    val sameOrigin = prev != null && HttpOriginGuard.isSameOrigin(prev.baseUrl, baseUrl)
-                    if (sameOrigin) prevKey else ""
+            val samePrevOrigin = prev != null && HttpOriginGuard.isSameOrigin(prev.baseUrl, baseUrl)
+            val copySrc = if (!item.copyKeyFromProfileId.isNullOrBlank()) existingById[cleanLine(item.copyKeyFromProfileId)] else null
+            val sameCopyOrigin = copySrc != null && HttpOriginGuard.isSameOrigin(copySrc.baseUrl, baseUrl)
+            val prevPool = effectivePool(prev)
+            val prevPoolById = prevPool.associateBy { it.id }
+            val copyPool = if (sameCopyOrigin) effectivePool(copySrc) else emptyList()
+            val copyPoolById = copyPool.associateBy { it.id }
+
+            val apiKeys: List<StoredModelApiKey> = when {
+                item.clearApiKey || !hasValidTargetOrigin -> emptyList()
+                item.apiKeys != null -> {
+                    val mergedKeys = ArrayList<StoredModelApiKey>(item.apiKeys.size)
+                    val seenKeyIds = HashSet<String>()
+                    for (patch in item.apiKeys) {
+                        val kid = cleanLine(patch.id)
+                        if (kid.isEmpty() || !seenKeyIds.add(kid)) continue
+                        val prevEntry = prevPoolById[kid]
+                        val copyEntry = if (prevEntry == null) copyPoolById[kid] else null
+                        val rawEntryKey = cleanLine(patch.key)
+                        val hasExplicitEntryKey = rawEntryKey.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(rawEntryKey)
+                        val resolvedKey = when {
+                            patch.clearKey -> ""
+                            hasExplicitEntryKey -> rawEntryKey
+                            prevEntry != null && prevEntry.key.isNotEmpty() -> if (samePrevOrigin) prevEntry.key else ""
+                            copyEntry != null && copyEntry.key.isNotEmpty() -> if (sameCopyOrigin) copyEntry.key else ""
+                            else -> ""
+                        }
+                        mergedKeys.add(
+                            StoredModelApiKey(
+                                id = kid,
+                                label = patch.label?.let { cleanLine(it) } ?: prevEntry?.label ?: copyEntry?.label.orEmpty(),
+                                key = resolvedKey,
+                                enabled = patch.enabled ?: prevEntry?.enabled ?: copyEntry?.enabled ?: true,
+                            ),
+                        )
+                        if (mergedKeys.size >= MAX_API_KEYS) break
+                    }
+                    mergedKeys
                 }
-                !item.copyKeyFromProfileId.isNullOrBlank() -> {
-                    val src = existingById[cleanLine(item.copyKeyFromProfileId)]
-                    val srcKey = src?.apiKey.orEmpty()
-                    val sameOrigin = src != null && HttpOriginGuard.isSameOrigin(src.baseUrl, baseUrl)
-                    if (srcKey.isNotEmpty() && sameOrigin) srcKey else ""
+                hasExplicitNewKey -> {
+                    if (samePrevOrigin && prevPool.isNotEmpty()) {
+                        val updated = prevPool.toMutableList()
+                        val idx = updated.indexOfFirst { it.enabled }
+                        if (idx >= 0) updated[idx] = updated[idx].copy(key = rawIncomingKey)
+                        else updated.add(0, StoredModelApiKey(id = MIGRATED_API_KEY_ID, key = rawIncomingKey, enabled = true))
+                        updated
+                    } else {
+                        listOf(StoredModelApiKey(id = MIGRATED_API_KEY_ID, key = rawIncomingKey, enabled = true))
+                    }
                 }
-                else -> ""
+                prevPool.isNotEmpty() -> if (samePrevOrigin) prevPool else emptyList()
+                copyPool.isNotEmpty() -> if (sameCopyOrigin) copyPool else emptyList()
+                else -> emptyList()
             }
+            val apiKey = firstEnabledApiKey(apiKeys)
 
             next.add(
                 StoredModelProfile(
@@ -231,6 +339,7 @@ object GatewayModelProfiles {
                     presetId = presetId,
                     baseUrl = baseUrl,
                     apiKey = apiKey,
+                    apiKeys = apiKeys,
                     defaultModelId = defaultModelId,
                     updatedAt = cleanLine(item.updatedAt).ifEmpty { prev?.updatedAt.orEmpty().ifEmpty { nowIso } },
                 ),
@@ -254,9 +363,24 @@ object GatewayModelProfiles {
         val target = list[idx]
         val cleanBase = cleanLine(baseUrl)
         val cleanKey = if (hasValidOrigin(cleanBase)) cleanLine(apiKey) else ""
+        val sameOrigin = HttpOriginGuard.isSameOrigin(target.baseUrl, cleanBase)
+        val existingPool = effectivePool(target)
+        val nextKeys: List<StoredModelApiKey> = when {
+            cleanKey.isEmpty() -> emptyList()
+            sameOrigin && existingPool.isNotEmpty() && cleanKey == target.apiKey -> existingPool
+            sameOrigin && existingPool.isNotEmpty() -> {
+                val updated = existingPool.toMutableList()
+                val firstEnabled = updated.indexOfFirst { it.enabled }
+                if (firstEnabled >= 0) updated[firstEnabled] = updated[firstEnabled].copy(key = cleanKey)
+                else updated.add(0, StoredModelApiKey(id = MIGRATED_API_KEY_ID, key = cleanKey, enabled = true))
+                updated
+            }
+            else -> listOf(StoredModelApiKey(id = MIGRATED_API_KEY_ID, key = cleanKey, enabled = true))
+        }
         list[idx] = target.copy(
             baseUrl = cleanBase,
-            apiKey = cleanKey,
+            apiKey = firstEnabledApiKey(nextKeys),
+            apiKeys = nextKeys,
             defaultModelId = cleanLine(defaultModel),
             updatedAt = Instant.now().toString(),
         )
@@ -268,6 +392,8 @@ object GatewayModelProfiles {
         maskKey: (String) -> String,
     ): JsonArray = buildJsonArray {
         for (p in profiles) {
+            val pool = effectivePool(p)
+            val activeKey = firstEnabledApiKey(pool).ifEmpty { p.apiKey }
             add(
                 buildJsonObject {
                     put("id", p.id)
@@ -275,8 +401,24 @@ object GatewayModelProfiles {
                     put("presetId", p.presetId)
                     put("baseUrl", cleanBaseUrl(p.baseUrl))
                     put("apiKey", "")
-                    put("hasApiKey", p.apiKey.isNotBlank())
-                    put("apiKeyMasked", maskKey(p.apiKey))
+                    put("hasApiKey", activeKey.isNotBlank())
+                    put("apiKeyMasked", maskKey(activeKey))
+                    put(
+                        "apiKeys",
+                        buildJsonArray {
+                            for (entry in pool) {
+                                add(
+                                    buildJsonObject {
+                                        put("id", entry.id)
+                                        put("label", entry.label)
+                                        put("enabled", entry.enabled)
+                                        put("hasKey", entry.key.isNotBlank())
+                                        put("apiKeyMasked", maskKey(entry.key))
+                                    },
+                                )
+                            }
+                        },
+                    )
                     put("defaultModelId", p.defaultModelId)
                     if (p.updatedAt.isNotBlank()) put("updatedAt", p.updatedAt)
                 },
@@ -291,6 +433,18 @@ object GatewayModelProfiles {
             val obj = entry as? JsonObject ?: continue
             val id = cleanLine((obj["id"] as? JsonPrimitive)?.contentOrNull)
             if (id.isEmpty()) continue
+            val parsedApiKeys = (obj["apiKeys"] as? JsonArray)?.mapNotNull { kEl ->
+                val kObj = kEl as? JsonObject ?: return@mapNotNull null
+                val kid = cleanLine((kObj["id"] as? JsonPrimitive)?.contentOrNull)
+                if (kid.isEmpty()) return@mapNotNull null
+                ModelApiKeyPatch(
+                    id = kid,
+                    label = (kObj["label"] as? JsonPrimitive)?.contentOrNull,
+                    key = (kObj["key"] as? JsonPrimitive)?.contentOrNull,
+                    enabled = (kObj["enabled"] as? JsonPrimitive)?.booleanOrNull,
+                    clearKey = (kObj["clearKey"] as? JsonPrimitive)?.booleanOrNull == true,
+                )
+            }
             out.add(
                 ModelProfilePatch(
                     id = id,
@@ -298,6 +452,7 @@ object GatewayModelProfiles {
                     presetId = (obj["presetId"] as? JsonPrimitive)?.contentOrNull,
                     baseUrl = (obj["baseUrl"] as? JsonPrimitive)?.contentOrNull,
                     apiKey = (obj["apiKey"] as? JsonPrimitive)?.contentOrNull,
+                    apiKeys = parsedApiKeys,
                     clearApiKey = (obj["clearApiKey"] as? JsonPrimitive)?.booleanOrNull == true,
                     copyKeyFromProfileId = (obj["copyKeyFromProfileId"] as? JsonPrimitive)?.contentOrNull,
                     defaultModelId = (obj["defaultModelId"] as? JsonPrimitive)?.contentOrNull,
@@ -320,11 +475,12 @@ object GatewayModelProfiles {
         val id = cleanLine(profileId)
         if (id.isEmpty()) return null
         val profile = profiles.firstOrNull { it.id == id } ?: return ""
-        if (profile.apiKey.isBlank()) return ""
+        val effectiveKey = firstEnabledApiKey(effectivePool(profile))
+        if (effectiveKey.isBlank()) return ""
         if (!HttpOriginGuard.isSameOrigin(effectiveBase, profile.baseUrl)) {
             return ""
         }
-        return profile.apiKey
+        return effectiveKey
     }
 
     data class ResolvedProfileSave(

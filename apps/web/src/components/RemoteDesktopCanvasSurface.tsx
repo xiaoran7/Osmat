@@ -21,6 +21,7 @@ import {
   mapClientToContainNorm,
   mapDomButtonToRunner,
   normalizeWheelEventDeltas,
+  shouldForwardDesktopWheelEvent,
   type PendingDesktopWheel,
   type PendingTouchDispatch,
   type RunnerMouseButton,
@@ -374,6 +375,36 @@ export function RemoteDesktopCanvasSurface({
     resetPendingDesktopMove,
   ]);
 
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (!shouldForwardDesktopWheelEvent(e)) return;
+      const pt = mapClientToNorm(e.clientX, e.clientY);
+      if (!pt) return;
+      const { deltaX, deltaY } = normalizeWheelEventDeltas(e);
+      if (deltaX === 0 && deltaY === 0) return;
+      pendingDesktopWheelRef.current = coalesceDesktopWheel(
+        pendingDesktopWheelRef.current,
+        pt.x,
+        pt.y,
+        deltaX,
+        deltaY,
+      );
+      const elapsed = performance.now() - lastDesktopWheelSentAtRef.current;
+      if (elapsed >= touchGapMs) {
+        flushPendingDesktopWheel();
+      } else {
+        scheduleDesktopWheelFlush(touchGapMs - elapsed);
+      }
+    };
+    canvas.addEventListener('wheel', handleWheel, { passive: false });
+    return () => {
+      canvas.removeEventListener('wheel', handleWheel);
+    };
+  }, [canvasRef, flushPendingDesktopWheel, mapClientToNorm, scheduleDesktopWheelFlush, touchGapMs]);
+
   useImperativeHandle(
     surfaceControlRef,
     () => ({
@@ -550,24 +581,14 @@ export function RemoteDesktopCanvasSurface({
           onSendInput({ kind: 'mouseup', x: pt.x, y: pt.y, button: btn });
         }}
         onPointerCancel={releaseAllInputs}
-        onWheel={(e) => {
-          const pt = mapClientToNorm(e.clientX, e.clientY);
-          if (!pt) return;
-          const { deltaX, deltaY } = normalizeWheelEventDeltas(e);
-          if (deltaX === 0 && deltaY === 0) return;
-          pendingDesktopWheelRef.current = coalesceDesktopWheel(
-            pendingDesktopWheelRef.current,
-            pt.x,
-            pt.y,
-            deltaX,
-            deltaY,
-          );
-          const elapsed = performance.now() - lastDesktopWheelSentAtRef.current;
-          if (elapsed >= touchGapMs) {
-            flushPendingDesktopWheel();
-          } else {
-            scheduleDesktopWheelFlush(touchGapMs - elapsed);
+        onLostPointerCapture={(e) => {
+          if (e.pointerType === 'touch') return;
+          if (activePointerIdRef.current !== e.pointerId) return;
+          if (pressedButtonsRef.current.size > 0) {
+            releaseAllInputs();
+            return;
           }
+          activePointerIdRef.current = null;
         }}
         onKeyDown={(e) => {
           const keyEvent = {

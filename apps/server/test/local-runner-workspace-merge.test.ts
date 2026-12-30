@@ -126,7 +126,7 @@ describe('local-direct complete discovery & workspace merge', () => {
     });
   });
 
-  it('hydrates local catalog and maps ws-* IDs when another workstation exists in baseRunners', async () => {
+  it('hydrates local workspaces and maps ws-* IDs via fast status+snapshot without /api/discover when another workstation exists in baseRunners', async () => {
     let statusCalls = 0;
     let discoverCalls = 0;
     const expectedWsId = runnerWorkspaceId('/work/proj');
@@ -181,16 +181,15 @@ describe('local-direct complete discovery & workspace merge', () => {
       sessions: [],
     }, false);
 
-    expect(fetchLiveSpy).toHaveBeenCalledTimes(1);
+    expect(fetchLiveSpy).toHaveBeenCalledTimes(0);
     expect(statusCalls).toBe(1);
-    expect(discoverCalls).toBe(1);
+    expect(discoverCalls).toBe(0);
     const runners = res.body.runners as Array<Record<string, unknown>>;
     expect(runners).toHaveLength(2);
     expect(runners[0]?.runner_id).toBe('dev_local');
     const localHello = runners[0]?.hello as Record<string, unknown>;
     expect(localHello.workspaces).toEqual([expectedWsId]);
     expect(localHello.workspace_labels).toEqual({ [expectedWsId]: '/work/proj' });
-    expect(localHello.available_agents).toEqual([{ id: 'codex', label: 'Codex', available: true }]);
     const sessions = res.body.sessions as Array<Record<string, unknown>>;
     expect(sessions).toHaveLength(1);
     expect(sessions[0]?.workspace_path).toBe(expectedWsId);

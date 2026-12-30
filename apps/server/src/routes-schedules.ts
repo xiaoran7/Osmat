@@ -15,7 +15,7 @@ import type { OsmatHubStore } from './store.js';
 export function createScheduleService(store: OsmatHubStore, options: OsmatProductRouteOptions, dataDir: string | null): ScheduleService {
   const { productStore } = options;
   return new ScheduleService({
-    sessionExists: (sessionId) => Boolean(productStore.getSession(sessionId)),
+    sessionExists: (sessionId) => productStore.getSessionEntryCount(sessionId) !== undefined,
     isSessionBusy: (sessionId) => Boolean(productStore.getActiveRun(sessionId)),
     resolveWorkspace: (path) => resolveStrictRegisteredWorkspace(path, options),
     prepareSession: (task) => task.target === 'session'
@@ -23,7 +23,7 @@ export function createScheduleService(store: OsmatHubStore, options: OsmatProduc
       : productStore.createSession({ title: task.name, workspacePath: task.workspacePath, modelId: task.modelId }).sessionId,
     run: (task, runId, sessionId) => executeHeadlessRun(store, options, {
       runId, sessionId, prompt: task.prompt,
-      permissionPolicy: unattendedPolicy(productStore.getSession(sessionId)?.harnessMode),
+      permissionPolicy: unattendedPolicy(productStore.getSessionRunSettings(sessionId)?.harnessMode),
       ...(task.modelId ? { modelId: task.modelId } : {}),
       ...(task.workspacePath ? { workspacePath: task.workspacePath } : {}),
     }),

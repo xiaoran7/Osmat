@@ -531,12 +531,12 @@ describe('collectWorkspaceGitDiff', () => {
     expect(missingDirectDiff).toMatchObject({ ok: false, error: 'workspace_missing', isGitRepo: false, files: [] });
 
     const missingWsFiles = await fetch(`${missingUrl}/v1/workspaces/files`);
-    expect(missingWsFiles.status).toBe(403);
-    expect(await missingWsFiles.json()).toMatchObject({ ok: false, error: 'workspace_not_registered', files: [] });
+    expect(missingWsFiles.status).toBe(404);
+    expect(await missingWsFiles.json()).toMatchObject({ ok: false, error: 'workspace_missing', files: [] });
 
     const missingWsDiff = await fetch(`${missingUrl}/v1/workspaces/diff`);
-    expect(missingWsDiff.status).toBe(403);
-    expect(await missingWsDiff.json()).toMatchObject({ ok: false, error: 'workspace_not_registered', isGitRepo: false, files: [] });
+    expect(missingWsDiff.status).toBe(404);
+    expect(await missingWsDiff.json()).toMatchObject({ ok: false, error: 'workspace_missing', isGitRepo: false, files: [] });
 
     const srv = createOsmatServer({ dataDir, workspaceDir: wsDir, port: 0, skipAdbProbe: true });
     servers.push(srv);

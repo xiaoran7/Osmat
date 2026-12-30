@@ -26,6 +26,11 @@ import {
 import { getActiveCssZoom } from '../utils/tauriHostBridge';
 import { isImeComposingEvent } from '../utils/useAccessibleOverlay';
 import {
+  getPreferredTranslateLanguage,
+  TRANSLATE_LANGUAGES,
+  type TranslateLanguageOption,
+} from '../state/messageTranslationStore';
+import {
   IconArrowDown,
   IconBranch,
   IconCheck,
@@ -36,6 +41,7 @@ import {
   IconEdit,
   IconGlobe,
   IconImage,
+  IconLanguages,
   IconMoreHorizontal,
   IconQuote,
   IconRefresh,
@@ -83,7 +89,7 @@ export interface RetryModelOption {
 }
 
 export function MessageMoreMenu({
-  isEn, align, buttonClass, timestamp, timestampLabel, modelLabel, quote, quoteLabel, edit, editDisabled, branch, branchDisabled, branchLabel, restore, restoreDisabled, restoreLabel, retry, retryDisabled, retryModels, onRetryWithModel, exportPng, exportHtml, exportPngLabel, exportHtmlLabel, children,
+  isEn, align, buttonClass, timestamp, timestampLabel, modelLabel, quote, quoteLabel, edit, editDisabled, branch, branchDisabled, branchLabel, restore, restoreDisabled, restoreLabel, retry, retryDisabled, retryModels, onRetryWithModel, onTranslate, translateLanguages = TRANSLATE_LANGUAGES, exportPng, exportHtml, exportPngLabel, exportHtmlLabel, children,
 }: {
   isEn: boolean; align: 'start' | 'end'; buttonClass: string; timestamp?: string | number; timestampLabel?: string; modelLabel?: string;
   quote?: () => void; quoteLabel?: string;
@@ -93,6 +99,8 @@ export function MessageMoreMenu({
   retry?: () => void; retryDisabled?: boolean;
   retryModels?: ReadonlyArray<RetryModelOption>;
   onRetryWithModel?: (modelId: string) => void;
+  onTranslate?: (targetLanguage: string) => void;
+  translateLanguages?: ReadonlyArray<TranslateLanguageOption>;
   exportPng?: () => void;
   exportHtml?: () => void;
   exportPngLabel?: string;
@@ -101,13 +109,16 @@ export function MessageMoreMenu({
 }) {
   const [anchor, setAnchor] = useState<DOMRect | null>(null);
   const [showModelPicker, setShowModelPicker] = useState(false);
+  const [showTranslatePicker, setShowTranslatePicker] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const canRetryWithModel = Boolean(onRetryWithModel && retryModels && retryModels.length >= 2);
+  const preferredTranslateLang = anchor && onTranslate ? getPreferredTranslateLanguage() : '';
   const resolvedTimestampLabel = anchor ? (timestampLabel || (timestamp ? formatEntryTime(timestamp) : '')) : '';
   useEffect(() => {
     if (!anchor) {
       setShowModelPicker(false);
+      setShowTranslatePicker(false);
       return;
     }
     menu.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
@@ -185,6 +196,43 @@ export function MessageMoreMenu({
             <button type="button" className="msg-more-item" disabled={retryDisabled} onClick={() => { setAnchor(null); retry(); }}>
               <IconRefresh size={13} /><span>{isEn ? 'Retry' : '重试'}</span>
             </button>
+          ) : null}
+          {onTranslate ? (
+            <>
+              <button
+                type="button"
+                className={`msg-more-item msg-more-subtrigger${showTranslatePicker ? ' is-open' : ''}`}
+                aria-expanded={showTranslatePicker}
+                onClick={() => setShowTranslatePicker((open) => !open)}
+              >
+                <IconLanguages size={13} />
+                <span className="msg-more-item-label">{isEn ? 'Translate…' : '翻译…'}</span>
+                <span className="msg-more-chevron" aria-hidden="true">
+                  {showTranslatePicker ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+                </span>
+              </button>
+              {showTranslatePicker ? (
+                <div className="msg-more-model-list" role="group" aria-label={isEn ? 'Choose translation language' : '选择目标语言'}>
+                  {translateLanguages.map((lang) => (
+                    <button
+                      key={lang.code}
+                      type="button"
+                      className="msg-more-item msg-more-model-item"
+                      onClick={() => {
+                        setAnchor(null);
+                        setShowTranslatePicker(false);
+                        onTranslate(lang.code);
+                      }}
+                    >
+                      <span className="msg-more-item-label">{isEn ? lang.labelEn : lang.labelZh}</span>
+                      {preferredTranslateLang === lang.code ? (
+                        <span className="msg-more-lang-check" aria-hidden="true"><IconCheck size={12} /></span>
+                      ) : null}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </>
           ) : null}
           {exportPng ? (
             <button type="button" className="msg-more-item" onClick={() => { setAnchor(null); exportPng(); }}>
@@ -268,6 +316,7 @@ interface MessageActionRowProps {
   exportSource?: SessionExportSource;
   thinking?: string;
   onExportMessage?: (format: 'png' | 'html') => void | Promise<void>;
+  onTranslate?: (entryId: string, content: string, targetLanguage: string) => void;
 }
 
 function sameRenderedBranchInfo(a?: BranchSiblingInfo | null, b?: BranchSiblingInfo | null): boolean {
@@ -303,6 +352,7 @@ function areMessageActionRowPropsEqual(prev: MessageActionRowProps, next: Messag
     prev.exportSource === next.exportSource &&
     prev.thinking === next.thinking &&
     prev.onExportMessage === next.onExportMessage &&
+    prev.onTranslate === next.onTranslate &&
     sameRenderedBranchInfo(prev.branchSiblingInfo, next.branchSiblingInfo)
   );
 }
@@ -346,7 +396,7 @@ export const MessageActionRow = memo(function MessageActionRow({
   content, quoteLabel, entryId, onQuote, onBranchEntry, onRestoreEntry,
   onSendToDovet: _onSendToDovet, onRegenerate, onEditResend, onRetry, onRetryEntry, retryModels, onRetryWithModel,
   branchSiblingInfo, onSwitchBranch, align = 'start', timestamp, timestampLabel, modelLabel, retryDisabled = false, compact = false,
-  isEn: isEnProp, copyAriaLabel, exportSource = 'local', thinking, onExportMessage,
+  isEn: isEnProp, copyAriaLabel, exportSource = 'local', thinking, onExportMessage, onTranslate,
 }: MessageActionRowProps) {
   const { locale, t } = useI18n();
   const isEn = isEnProp ?? (locale === 'en');
@@ -443,9 +493,13 @@ export const MessageActionRow = memo(function MessageActionRow({
     () => (triggerSingleTurnExport ? () => triggerSingleTurnExport('html') : undefined),
     [triggerSingleTurnExport],
   );
+  const translateHandler = useMemo(
+    () => (onTranslate && hasContent ? (targetLanguage: string) => onTranslate(entryId, content, targetLanguage) : undefined),
+    [onTranslate, hasContent, entryId, content],
+  );
   const hasMeta = Boolean(timestampLabel || timestamp || modelLabel);
   const showMoreMenu = Boolean(
-    retryHandler || (retryWithModelHandler && retryModels && retryModels.length >= 2) || branchHandler || restoreHandler || (compact && editHandler) || exportPngHandler || exportHtmlHandler || hasMeta || compact,
+    retryHandler || (retryWithModelHandler && retryModels && retryModels.length >= 2) || branchHandler || restoreHandler || (compact && editHandler) || translateHandler || exportPngHandler || exportHtmlHandler || hasMeta || compact,
   );
   const actions = (
     <>
@@ -563,6 +617,7 @@ export const MessageActionRow = memo(function MessageActionRow({
           retryDisabled={retryDisabled}
           retryModels={retryModels}
           onRetryWithModel={retryWithModelHandler}
+          onTranslate={translateHandler}
           exportPng={exportPngHandler}
           exportHtml={exportHtmlHandler}
           exportPngLabel={exportPngText}
@@ -584,7 +639,8 @@ export function buildLiveToolSnapshots(
     id: tool.id,
     kind: 'tool',
     title: tool.name,
-    command: ((tool.status === 'running' ? toolSummaries?.[tool.id] : undefined) ?? tool.summary) || undefined,
+    command: tool.summary || undefined,
+    output: tool.status === 'running' ? toolSummaries?.[tool.id] : undefined,
     status: tool.status,
   }));
 }

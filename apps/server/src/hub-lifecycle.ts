@@ -55,7 +55,12 @@ export interface HubLifecycleDeps {
   sseCleanups: Set<() => void>;
   automation: { start(): void; dispose(): void };
   store: { flush(): Promise<void> };
-  productStore: { abortAllActiveRuns(): void; flush(): Promise<void>; close(): void };
+  productStore: {
+    abortAllActiveRuns(): void;
+    abortAndDrainActiveRuns?(timeoutMs?: number): Promise<unknown>;
+    flush(): Promise<void>;
+    close(): void;
+  };
   collab: { close(): void };
   runnerSidecar: {
     shutdown(): Promise<void>;

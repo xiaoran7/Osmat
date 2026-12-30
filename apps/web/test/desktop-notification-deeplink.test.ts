@@ -12,6 +12,7 @@ const harness = vi.hoisted(() => ({
   refIdx: 0,
   effects: [] as Array<{ deps?: unknown[]; cleanup?: () => void }>,
   effIdx: 0,
+  contextOverrides: new Map<unknown, unknown>(),
   rerender: () => {},
 }));
 
@@ -19,6 +20,10 @@ vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
     ...actual,
+    createContext: (def: unknown) => ({ _def: def }),
+    useContext: (ctx: { _def?: unknown }) =>
+      harness.contextOverrides.has(ctx) ? harness.contextOverrides.get(ctx) : ctx._def,
+    useSyncExternalStore: (_sub: unknown, getSnap: () => unknown) => getSnap(),
     useState: (init: unknown) => {
       const idx = harness.stateIdx++;
       if (!(idx in harness.states)) {
@@ -58,6 +63,7 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import { applyExplicitRemoteSelection } from '../src/state/agentHubNativeHandoff';
+import { setReviewedNativeApprovalKey } from '../src/state/nativeApprovalStore';
 import type { ActiveRemoteTarget } from '../src/state/useAgentHubActions';
 import {
   useDesktopNotificationDeepLink,
@@ -75,6 +81,7 @@ function unmountHarness() {
   harness.effects.length = 0;
   harness.states.length = 0;
   harness.refs.length = 0;
+  harness.contextOverrides.clear();
   harness.stateIdx = 0;
   harness.refIdx = 0;
   harness.effIdx = 0;
@@ -142,6 +149,7 @@ describe('desktop notification deep-link hydration guard', () => {
   afterEach(() => {
     resetHarness();
     clearPendingDesktopNotificationTargetCache();
+    setReviewedNativeApprovalKey(null);
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -169,7 +177,7 @@ describe('desktop notification deep-link hydration guard', () => {
     const baseParams: UseDesktopNotificationDeepLinkParams = {
       enabled: true,
       bootstrapped: false,
-      activeLocalSessionId: '',
+      localNavigationSeq: 0,
       activeRemoteTarget: null,
       agentHubConfigured: false,
       agentHubFromCache: false,
@@ -199,6 +207,7 @@ describe('desktop notification deep-link hydration guard', () => {
       agentHubConfigured: true,
       agentHubFromCache: false,
       agentHubLastSyncedAt: 1_700_000_000_000,
+      agentHubSessions: [{ runnerId: 'win-1', hubSessionId: 'hub-42' }],
     });
     expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(onOpenRemoteSession).toHaveBeenCalledWith('win-1', 'hub-42');
@@ -229,7 +238,7 @@ describe('desktop notification deep-link hydration guard', () => {
     const mounted = mountHook({
       enabled: true,
       bootstrapped: true,
-      activeLocalSessionId: 'local-1',
+      localNavigationSeq: 0,
       activeRemoteTarget: null,
       agentHubConfigured: true,
       agentHubFromCache: true,
@@ -245,6 +254,7 @@ describe('desktop notification deep-link hydration guard', () => {
     mounted.rerender({
       agentHubFromCache: false,
       agentHubLastSyncedAt: 2000,
+      agentHubSessions: [{ runnerId: 'win-new', hubSessionId: 'hub-new' }],
     });
     expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(onOpenRemoteSession).toHaveBeenCalledWith('win-new', 'hub-new');
@@ -282,6 +292,7 @@ describe('desktop notification deep-link hydration guard', () => {
             },
           ],
           fromCache,
+          verifiedLocalRunnerId: 'local-runner',
           activeTargetRef,
           onSelectNative,
           setActiveTarget: (updater) => {
@@ -294,7 +305,7 @@ describe('desktop notification deep-link hydration guard', () => {
     const mounted = mountHook({
       enabled: true,
       bootstrapped: false,
-      activeLocalSessionId: '',
+      localNavigationSeq: 0,
       activeRemoteTarget: activeTarget,
       agentHubConfigured: true,
       agentHubFromCache: true,
@@ -317,11 +328,12 @@ describe('desktop notification deep-link hydration guard', () => {
     });
     expect(onOpenRemoteSession).not.toHaveBeenCalled();
 
-    // Bootstrap finishes and restores persisted local session; AgentHub loads cached snapshot (fromCache: true)
+    // Bootstrap finishes and automatically restores persisted local session (localNavigationSeq unchanged);
+    // AgentHub loads cached snapshot (fromCache: true)
     fromCache = true;
     mounted.rerender({
       bootstrapped: true,
-      activeLocalSessionId: 'local-restored',
+      localNavigationSeq: 0,
       agentHubConfigured: true,
       agentHubFromCache: true,
       agentHubLastSyncedAt: 1500,
@@ -335,6 +347,7 @@ describe('desktop notification deep-link hydration guard', () => {
       agentHubConfigured: true,
       agentHubFromCache: false,
       agentHubLastSyncedAt: 2500,
+      agentHubSessions: [{ runnerId: 'local-runner', hubSessionId: 'hub-native-1' }],
     });
     expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
     expect(onOpenRemoteSession).toHaveBeenCalledWith('local-runner', 'hub-native-1');
@@ -354,7 +367,7 @@ describe('desktop notification deep-link hydration guard', () => {
     const mounted = mountHook({
       enabled: true,
       bootstrapped: false,
-      activeLocalSessionId: '',
+      localNavigationSeq: 0,
       activeRemoteTarget: null,
       agentHubConfigured: false,
       agentHubFromCache: false,
@@ -364,10 +377,10 @@ describe('desktop notification deep-link hydration guard', () => {
     });
     await flushMicrotasks();
 
-    // Bootstrap restores local-1
-    mounted.rerender({ bootstrapped: true, activeLocalSessionId: 'local-1' });
-    // User explicitly switches to local-2 before AgentHub hydrates
-    mounted.rerender({ activeLocalSessionId: 'local-2' });
+    // Bootstrap automatically restores local-1 (localNavigationSeq unchanged)
+    mounted.rerender({ bootstrapped: true, localNavigationSeq: 0 });
+    // User explicitly switches to local-2 before AgentHub hydrates (increments localNavigationSeq)
+    mounted.rerender({ localNavigationSeq: 1 });
     // AgentHub finishes live hydration -> must not hijack navigation
     mounted.rerender({
       agentHubConfigured: true,
@@ -384,7 +397,7 @@ describe('desktop notification deep-link hydration guard', () => {
     const mounted2 = mountHook({
       enabled: true,
       bootstrapped: true,
-      activeLocalSessionId: 'local-1',
+      localNavigationSeq: 1,
       activeRemoteTarget: null,
       agentHubConfigured: true,
       agentHubFromCache: true,
@@ -401,6 +414,113 @@ describe('desktop notification deep-link hydration guard', () => {
     expect(onOpenRemote2).not.toHaveBeenCalled();
   });
 
+  it('preserves queued remote target across automatic post-bootstrap local restores until AgentHub live-hydrates', async () => {
+    const invoke = vi.fn(async (cmd: string) =>
+      cmd === 'osmat_take_pending_notification_target'
+        ? { runnerId: 'win-1', hubSessionId: 'hub-async-restore' }
+        : null,
+    );
+    createFakeTauriWindow(invoke);
+
+    const onOpenRemoteSession = vi.fn();
+    const mounted = mountHook({
+      enabled: true,
+      bootstrapped: false,
+      localNavigationSeq: 0,
+      activeRemoteTarget: null,
+      agentHubConfigured: false,
+      agentHubFromCache: false,
+      agentHubLastSyncedAt: null,
+      onOpenRemoteSession,
+      onOpenLocalSession: vi.fn(),
+    });
+    await flushMicrotasks();
+
+    // Cold-start fallback sets bootstrapped=true in browser-local mode with no active local session yet
+    mounted.rerender({ bootstrapped: true, localNavigationSeq: 0 });
+    expect(onOpenRemoteSession).not.toHaveBeenCalled();
+
+    // Delayed wakeup retry (resolveBootstrapLocalSession) or fetchActiveProductRuns live-run restore
+    // updates activeSessionId with { automatic: true }, leaving localNavigationSeq unchanged
+    mounted.rerender({
+      bootstrapped: true,
+      localNavigationSeq: 0,
+      agentHubConfigured: true,
+      agentHubFromCache: true,
+      agentHubLastSyncedAt: 1_500,
+    });
+    expect(onOpenRemoteSession).not.toHaveBeenCalled();
+
+    // AgentHub finishes live hydration -> queued remote toast target still dispatches
+    mounted.rerender({
+      agentHubConfigured: true,
+      agentHubFromCache: false,
+      agentHubLastSyncedAt: 2_500,
+      agentHubSessions: [{ runnerId: 'win-1', hubSessionId: 'hub-async-restore' }],
+    });
+    expect(onOpenRemoteSession).toHaveBeenCalledTimes(1);
+    expect(onOpenRemoteSession).toHaveBeenCalledWith('win-1', 'hub-async-restore');
+  });
+
+  it('cancels queued remote target when explicit local navigation increments localNavigationSeq before or after bootstrap', async () => {
+    const invoke = vi.fn(async (cmd: string) =>
+      cmd === 'osmat_take_pending_notification_target'
+        ? { runnerId: 'win-1', hubSessionId: 'hub-cancel-explicit' }
+        : null,
+    );
+    createFakeTauriWindow(invoke);
+
+    // Pre-bootstrap explicit user navigation (e.g. clicking New Chat or a cached local session)
+    const onOpenRemoteBeforeBoot = vi.fn();
+    const mountedBefore = mountHook({
+      enabled: true,
+      bootstrapped: false,
+      localNavigationSeq: 0,
+      activeRemoteTarget: null,
+      agentHubConfigured: false,
+      agentHubFromCache: false,
+      agentHubLastSyncedAt: null,
+      onOpenRemoteSession: onOpenRemoteBeforeBoot,
+      onOpenLocalSession: vi.fn(),
+    });
+    await flushMicrotasks();
+
+    mountedBefore.rerender({ localNavigationSeq: 1 });
+    mountedBefore.rerender({
+      bootstrapped: true,
+      agentHubConfigured: true,
+      agentHubFromCache: false,
+      agentHubLastSyncedAt: 2_000,
+    });
+    expect(onOpenRemoteBeforeBoot).not.toHaveBeenCalled();
+
+    // Post-bootstrap explicit re-click on already-active session or gateway switch increments seq
+    resetHarness();
+    clearPendingDesktopNotificationTargetCache();
+    createFakeTauriWindow(invoke);
+    const onOpenRemoteAfterBoot = vi.fn();
+    const mountedAfter = mountHook({
+      enabled: true,
+      bootstrapped: true,
+      localNavigationSeq: 2,
+      activeRemoteTarget: null,
+      agentHubConfigured: true,
+      agentHubFromCache: true,
+      agentHubLastSyncedAt: 1_000,
+      onOpenRemoteSession: onOpenRemoteAfterBoot,
+      onOpenLocalSession: vi.fn(),
+    });
+    await flushMicrotasks();
+
+    mountedAfter.rerender({ localNavigationSeq: 3 });
+    mountedAfter.rerender({
+      agentHubConfigured: true,
+      agentHubFromCache: false,
+      agentHubLastSyncedAt: 3_000,
+    });
+    expect(onOpenRemoteAfterBoot).not.toHaveBeenCalled();
+  });
+
   it('dispatches local targets once bootstrapped even if AgentHub is unconfigured', async () => {
     const invoke = vi.fn(async (cmd: string) =>
       cmd === 'osmat_take_pending_notification_target' ? { sessionId: 'local-77' } : null,
@@ -412,7 +532,7 @@ describe('desktop notification deep-link hydration guard', () => {
     const mounted = mountHook({
       enabled: true,
       bootstrapped: false,
-      activeLocalSessionId: '',
+      localNavigationSeq: 0,
       activeRemoteTarget: null,
       agentHubConfigured: false,
       agentHubFromCache: false,
@@ -423,7 +543,7 @@ describe('desktop notification deep-link hydration guard', () => {
     await flushMicrotasks();
     expect(onOpenLocalSession).not.toHaveBeenCalled();
 
-    mounted.rerender({ bootstrapped: true, activeLocalSessionId: 'local-restored' });
+    mounted.rerender({ bootstrapped: true, localNavigationSeq: 0 });
     expect(onOpenLocalSession).toHaveBeenCalledTimes(1);
     expect(onOpenLocalSession).toHaveBeenCalledWith('local-77');
     expect(onOpenRemoteSession).not.toHaveBeenCalled();
@@ -442,7 +562,7 @@ describe('desktop notification deep-link hydration guard', () => {
     const mounted = mountHook({
       enabled: true,
       bootstrapped: false,
-      activeLocalSessionId: '',
+      localNavigationSeq: 0,
       activeRemoteTarget: null,
       agentHubConfigured: false,
       agentHubFromCache: false,
@@ -453,7 +573,7 @@ describe('desktop notification deep-link hydration guard', () => {
     });
     await flushMicrotasks();
 
-    mounted.rerender({ bootstrapped: true, activeLocalSessionId: 'local-1' });
+    mounted.rerender({ bootstrapped: true, localNavigationSeq: 0 });
     vi.advanceTimersByTime(5_000);
 
     // Later AgentHub becomes configured & live-hydrated -> stale target must not fire
@@ -474,11 +594,12 @@ describe('desktop notification deep-link hydration guard', () => {
     mountHook({
       enabled: true,
       bootstrapped: true,
-      activeLocalSessionId: 'local-1',
+      localNavigationSeq: 0,
       activeRemoteTarget: null,
       agentHubConfigured: true,
       agentHubFromCache: false,
       agentHubLastSyncedAt: 5_000,
+      agentHubSessions: [{ runnerId: 'win-live', hubSessionId: 'hub-live' }],
       onOpenRemoteSession,
       onOpenLocalSession,
     });
@@ -505,7 +626,7 @@ describe('desktop notification deep-link hydration guard', () => {
     mountHook({
       enabled: false,
       bootstrapped: true,
-      activeLocalSessionId: '',
+      localNavigationSeq: 0,
       activeRemoteTarget: null,
       agentHubConfigured: true,
       agentHubFromCache: false,

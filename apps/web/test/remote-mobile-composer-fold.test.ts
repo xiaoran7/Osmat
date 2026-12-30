@@ -1,7 +1,7 @@
 /**
  * Osmat — Shared Mobile Composer Fold & Remote Parity Tests (`remote-mobile-composer-fold.test.ts`).
- * Verifies useMobileComposerFold hysteresis/resets/focus guards, AgentHubComposer collapsed guards,
- * .ah-interventions visibility, intervention focus handoff to .remote-composer-folded, and
+ * Verifies useMobileComposerFold hysteresis/resets/focus guards, AgentHubComposer compact-floating guards,
+ * .ah-interventions visibility, intervention focus handoff, and
  * reading anchor stability across dock height changes.
  * Author: Tanner
  */
@@ -325,15 +325,23 @@ describe('useMobileComposerFold', () => {
   });
 });
 
-describe('AgentHubComposer folded pill and active-state guards', () => {
-  it('renders ComposerFoldedPill inside .composer-folded-row when folded on mobile and idle', () => {
+describe('AgentHubComposer floating compact real composer and non-floating full composer', () => {
+  it('renders a real single-row textarea and real + button inside .is-floating-compact when in compact floating mode', () => {
     const html = renderComposer({ folded: true, isMobile: true });
-    expect(html).toContain('class="composer-folded-row"');
-    expect(html).toContain('class="remote-composer-folded"');
-    expect(html).not.toContain('<textarea');
+    expect(html).toContain('is-floating-compact');
+    expect(html).toContain('<textarea');
+    expect(html).toContain('is-add-plus');
+    expect(html).toContain('composer-floating-actions');
+    expect(html).not.toContain('remote-composer-folded');
+    expect(html).not.toContain('remote-composer-toolbar');
   });
 
-  it('stays unfolded on desktop or when draft, quote, attachment, queue, conflict, running turn, transition, or voice is active', () => {
+  it('always renders full composer toolbar in non-floating mode and keeps real textarea across all active states', () => {
+    const regularMobileHtml = renderComposer({ folded: false, isMobile: true });
+    expect(regularMobileHtml).toContain('<textarea');
+    expect(regularMobileHtml).toContain('remote-composer-toolbar');
+    expect(regularMobileHtml).not.toContain('is-floating-compact');
+
     const cases: Array<[string, Partial<AgentHubComposerProps>, boolean | null]> = [
       ['desktop viewport', { isMobile: false }, null],
       ['active draft', { promptDraft: '继续修复' }, null],
@@ -351,12 +359,12 @@ describe('AgentHubComposer folded pill and active-state guards', () => {
     for (const [label, overrides, voiceActive] of cases) {
       mockedVoiceActive = voiceActive;
       const html = renderComposer({ folded: true, isMobile: true, ...overrides });
-      expect(html, `${label} should keep full composer expanded`).toContain('<textarea');
-      expect(html, `${label} should not render folded pill`).not.toContain('remote-composer-folded');
+      expect(html, `${label} should render a real textarea`).toContain('<textarea');
+      expect(html, `${label} should never render fake folded pill`).not.toContain('remote-composer-folded');
     }
   });
 
-  it('keeps .ah-interventions visible above folded ComposerFoldedPill inside .ah-composer-dock', () => {
+  it('keeps .ah-interventions visible above compact floating composer inside .ah-composer-dock', () => {
     const session = makeRemoteTestSession({ executionState: 'awaiting_approval' });
     const approval: RemoteApproval = {
       id: 'req-1',
@@ -413,7 +421,7 @@ describe('AgentHubComposer folded pill and active-state guards', () => {
     } as unknown as AgentHubGlobalStore;
 
     // Render AgentHubMainStage to confirm .ah-interventions is sibling above AgentHubComposerDock,
-    // and render AgentHubComposerDock with folded=true to confirm ComposerFoldedPill renders cleanly.
+    // and render AgentHubComposerDock with folded=true to confirm compact floating textarea renders cleanly.
     const stageHtml = renderToStaticMarkup(
       createElement(
         I18nProvider,
@@ -457,16 +465,18 @@ describe('AgentHubComposer folded pill and active-state guards', () => {
         }),
       ),
     );
-    expect(foldedDockHtml).toContain('class="composer-folded-row"');
-    expect(foldedDockHtml).toContain('class="remote-composer-folded"');
+    expect(foldedDockHtml).toContain('is-floating-compact');
+    expect(foldedDockHtml).toContain('<textarea');
+    expect(foldedDockHtml).toContain('is-add-plus');
+    expect(foldedDockHtml).not.toContain('remote-composer-folded');
   });
 });
 
-describe('useRemoteInterventionFocusHandoff with folded composer pill', () => {
-  it('hands focus to .remote-composer-folded when the last intervention resolves while folded', () => {
+describe('useRemoteInterventionFocusHandoff with live textarea composer', () => {
+  it('hands focus directly to textarea when the last intervention resolves', () => {
     const focusListeners: Array<(event: FocusEvent) => void> = [];
-    const pillFocus = vi.fn();
-    const foldedPill = { focus: pillFocus } as unknown as HTMLElement;
+    const inputFocus = vi.fn();
+    const textareaEl = { focus: inputFocus } as unknown as HTMLElement;
     const cardButton = {
       closest: (sel: string) => (sel === `[${INTERVENTION_ATTR}]` ? ({} as Element) : null),
     } as unknown as HTMLElement;
@@ -500,7 +510,7 @@ describe('useRemoteInterventionFocusHandoff with folded composer pill', () => {
       querySelector: () => null,
     };
     (hook.current.composerDockRef as { current: unknown }).current = {
-      querySelector: (selector: string) => (selector.includes('.remote-composer-folded') ? foldedPill : null),
+      querySelector: (selector: string) => (selector.includes('textarea') ? textareaEl : null),
     };
 
     // Simulate user focusing a control inside the approval card.
@@ -512,7 +522,7 @@ describe('useRemoteInterventionFocusHandoff with folded composer pill', () => {
     doc.activeElement = body;
     hook.rerender({ approvals: [] });
 
-    expect(pillFocus).toHaveBeenCalledWith({ preventScroll: true });
+    expect(inputFocus).toHaveBeenCalledWith({ preventScroll: true });
     hook.unmount();
   });
 });

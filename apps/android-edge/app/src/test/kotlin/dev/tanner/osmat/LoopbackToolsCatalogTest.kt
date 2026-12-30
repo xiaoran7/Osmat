@@ -152,6 +152,34 @@ class LoopbackToolsCatalogTest {
                 assertEquals("omo-guarded", omoObj["harnessMode"]?.jsonPrimitive?.content)
                 assertEquals(28, omoObj["activeToolNames"]!!.jsonArray.size)
                 assertEquals(0, omoObj["deferredToolNames"]!!.jsonArray.size)
+
+                // 6. GET /v1/tools?sessionId=... inherits stored session harnessMode when query omits harnessMode
+                store.upsertSession(
+                    SecureConfigStore.StoredSessionRecord(
+                        id = "sess-guarded",
+                        title = "Guarded session",
+                        harnessMode = "omo-guarded",
+                        updatedAt = now + 1_000,
+                    ),
+                )
+                val (inheritedStatus, inheritedBody) = rawGet(port, "/v1/tools?sessionId=sess-guarded", authHeaders)
+                assertEquals(200, inheritedStatus)
+                val inheritedObj = json.parseToJsonElement(inheritedBody).jsonObject
+                assertEquals("omo-guarded", inheritedObj["harnessMode"]?.jsonPrimitive?.content)
+                assertEquals(28, inheritedObj["activeToolNames"]!!.jsonArray.size)
+                assertEquals(0, inheritedObj["deferredToolNames"]!!.jsonArray.size)
+
+                // 7. Explicit harnessMode query parameter overrides stored session harnessMode
+                val (overrideStatus, overrideBody) = rawGet(
+                    port,
+                    "/v1/tools?sessionId=sess-guarded&harnessMode=pi-sovereign",
+                    authHeaders,
+                )
+                assertEquals(200, overrideStatus)
+                val overrideObj = json.parseToJsonElement(overrideBody).jsonObject
+                assertEquals("pi-sovereign", overrideObj["harnessMode"]?.jsonPrimitive?.content)
+                assertEquals(10, overrideObj["activeToolNames"]!!.jsonArray.size)
+                assertEquals(18, overrideObj["deferredToolNames"]!!.jsonArray.size)
             }
         } finally {
             tempRoot.deleteRecursively()

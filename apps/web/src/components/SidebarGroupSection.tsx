@@ -3,15 +3,16 @@
  * Uses project SVG icons only, font weights 400/500/600, `tabular-nums` counts, and keyboard-accessible overlays.
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import type { SessionGroup } from '@osmat/protocol';
 import type { SidebarGroupHeaderEntry } from '../lib/sidebarSessionGroups';
-import { useMenuPopoverKeyboard } from '../utils/useAccessibleOverlay';
+import { handleRovingTabKeyDown, useMenuPopoverKeyboard } from '../utils/useAccessibleOverlay';
+import { getActiveCssZoom } from '../utils/desktopZoom';
 import {
   IconArrowDown,
   IconArrowUp,
   IconCheck,
-  IconCheckSquare,
   IconChevronRight,
   IconEdit,
   IconFolder,
@@ -21,7 +22,71 @@ import {
   IconTrash,
 } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
-import { handleRovingTabKeyDown } from '../utils/useAccessibleOverlay';
+
+export function useSidebarMenu(open: boolean, onClose: () => void, ariaLabel: string) {
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const keyboard = useMenuPopoverKeyboard({ open, menuRef, triggerRef, onClose, ariaLabel });
+  useLayoutEffect(() => {
+    if (!open) return;
+    const trigger = triggerRef.current;
+    const popup = menuRef.current;
+    const tree = trigger?.closest('nav');
+    const sidebar = trigger?.closest<HTMLElement>('.remote-sidebar');
+    const outside = (event: PointerEvent) => {
+      if (!trigger?.contains(event.target as Node) && !popup?.contains(event.target as Node)) onClose();
+    };
+    const unregister = registerOverlayBackHandler(keyboard.closeAndRestoreFocus);
+    document.addEventListener('pointerdown', outside);
+    const place = () => {
+      if (!popup || !sidebar || !trigger) return;
+      const bounds = sidebar.getBoundingClientRect();
+      const list = tree?.getBoundingClientRect() ?? bounds;
+      const row = trigger.getBoundingClientRect();
+      const zoom = getActiveCssZoom();
+      const top = (row.top - bounds.top) / zoom - 4;
+      const bottom = (row.bottom - bounds.top) / zoom + 4;
+      let above = top - (list.top - bounds.top) / zoom;
+      let below = (list.bottom - bounds.top) / zoom - bottom;
+      if (!tree || Math.max(above, below) < 160 || list.top < bounds.top || list.bottom > bounds.bottom) {
+        const inset = getComputedStyle(sidebar);
+        above = top - parseFloat(inset.paddingTop);
+        below = sidebar.clientHeight - bottom - parseFloat(inset.paddingBottom);
+      }
+      const up = below < popup.scrollHeight && above > below;
+      const available = Math.max(0, Math.floor(up ? above : below));
+      popup.style.top = up ? 'auto' : `${sidebar.scrollTop + bottom}px`;
+      popup.style.bottom = up ? `${sidebar.clientHeight - sidebar.scrollTop - top}px` : 'auto';
+      popup.style.maxHeight = `${available}px`;
+    };
+    place();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place);
+    if (tree) observer?.observe(tree);
+    if (sidebar) observer?.observe(sidebar);
+    if (trigger) observer?.observe(trigger);
+    if (popup) observer?.observe(popup);
+    const mutationObserver = popup && typeof MutationObserver !== 'undefined'
+      ? new MutationObserver(place)
+      : null;
+    if (popup && mutationObserver) mutationObserver.observe(popup, { childList: true, subtree: true });
+    tree?.addEventListener('scroll', onClose);
+    sidebar?.addEventListener('scroll', onClose);
+    return () => {
+      unregister();
+      observer?.disconnect();
+      mutationObserver?.disconnect();
+      tree?.removeEventListener('scroll', onClose);
+      sidebar?.removeEventListener('scroll', onClose);
+      document.removeEventListener('pointerdown', outside);
+    };
+  }, [open, onClose, keyboard.closeAndRestoreFocus]);
+  const renderMenu = (children: ReactNode) => {
+    const sidebar = triggerRef.current?.closest('.remote-sidebar');
+    const menu = <div ref={menuRef} className="session-menu-popover" {...keyboard.menuProps} onClick={onClose}>{children}</div>;
+    return sidebar ? createPortal(menu, sidebar) : menu;
+  };
+  return { triggerRef, renderMenu, closeAndRestoreFocus: keyboard.closeAndRestoreFocus };
+}
 
 export interface SidebarTabActionBarProps {
   isEn: boolean;
@@ -29,16 +94,14 @@ export interface SidebarTabActionBarProps {
   activeCount: number;
   hasPinnedItems: boolean;
   showPinned: boolean;
-  showArchived: boolean;
   batchMode: boolean;
   batchDeleting?: boolean;
-  canBatch: boolean;
+  selectedCount: number;
   filterAllLabel: string;
   filterPinnedLabel: string;
   filterArchivedLabel: string;
   onSelectTab: (next: 'all' | 'pinned' | 'archived') => void;
-  onCreateGroup: () => void;
-  onToggleBatchMode: () => void;
+  onFinishBatch: () => void;
 }
 
 export function SidebarTabActionBar({
@@ -47,17 +110,23 @@ export function SidebarTabActionBar({
   activeCount,
   hasPinnedItems,
   showPinned,
-  showArchived,
   batchMode,
   batchDeleting = false,
-  canBatch,
+  selectedCount,
   filterAllLabel,
   filterPinnedLabel,
   filterArchivedLabel,
   onSelectTab,
-  onCreateGroup,
-  onToggleBatchMode,
+  onFinishBatch,
 }: SidebarTabActionBarProps) {
+  if (batchMode) return (
+    <div className="ah-sb-archive-bar">
+      <span role="status">{isEn ? `${selectedCount} selected` : `已选 ${selectedCount} 项`}</span>
+      <button type="button" className="ah-sb-batch-done" disabled={batchDeleting} onClick={onFinishBatch}>
+        {isEn ? 'Done' : '完成'}
+      </button>
+    </div>
+  );
   return (
     <div className="ah-sb-archive-bar">
       <div
@@ -105,31 +174,6 @@ export function SidebarTabActionBar({
           <span>{filterArchivedLabel}</span>
         </button>
       </div>
-
-      <div className="ah-sb-bar-actions">
-        {!showArchived ? (
-          <button
-            type="button"
-            className="ah-sb-new-group-btn"
-            aria-label={isEn ? 'New folder' : '新建分组'}
-            title={isEn ? 'New folder' : '新建分组'}
-            onClick={onCreateGroup}
-          >
-            <IconFolderPlus size={14} />
-          </button>
-        ) : null}
-        <button
-          type="button"
-          className={`ah-sb-batch-toggle${batchMode ? ' active' : ''}`}
-          aria-pressed={batchMode}
-          disabled={batchDeleting || (!canBatch && !batchMode)}
-          title={isEn ? 'Batch move, archive, restore, or delete local sessions' : '批量分组、归档、恢复或删除本地会话'}
-          onClick={onToggleBatchMode}
-        >
-          <IconCheckSquare size={12} />
-          <span>{batchMode ? (isEn ? 'Done' : '完成') : (isEn ? 'Batch' : '批量')}</span>
-        </button>
-      </div>
     </div>
   );
 }
@@ -151,9 +195,6 @@ export const SidebarGroupHeaderRow = memo(function SidebarGroupHeaderRow({
   onReorderGroup,
   onDeleteGroup,
 }: SidebarGroupHeaderRowProps) {
-  const menuWrapRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const popoverRef = useRef<HTMLDivElement>(null);
   const [menuOpen, setMenuOpen] = useState(false);
 
   const group = entry.group;
@@ -161,32 +202,7 @@ export const SidebarGroupHeaderRow = memo(function SidebarGroupHeaderRow({
     ? (isEn ? `Folder actions for ${group.name}` : `分组「${group.name}」的更多操作`)
     : (isEn ? 'Folder actions' : '分组操作');
   const closeMenu = useCallback(() => setMenuOpen(false), []);
-  const { closeAndRestoreFocus, menuProps } = useMenuPopoverKeyboard({
-    open: menuOpen,
-    menuRef: popoverRef,
-    triggerRef,
-    onClose: closeMenu,
-    ariaLabel: moreLabel,
-  });
-
-  useEffect(() => {
-    if (!menuOpen) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (!menuWrapRef.current?.contains(event.target as Node)) closeMenu();
-    };
-    const unregister = registerOverlayBackHandler(closeAndRestoreFocus);
-    document.addEventListener('pointerdown', onPointerDown);
-    const popup = popoverRef.current;
-    const tree = menuWrapRef.current?.closest('nav');
-    if (popup && tree && popup.getBoundingClientRect().bottom > tree.getBoundingClientRect().bottom) {
-      popup.style.top = 'auto';
-      popup.style.bottom = '100%';
-    }
-    return () => {
-      unregister();
-      document.removeEventListener('pointerdown', onPointerDown);
-    };
-  }, [menuOpen, closeMenu, closeAndRestoreFocus]);
+  const { triggerRef, renderMenu, closeAndRestoreFocus } = useSidebarMenu(menuOpen, closeMenu, moreLabel);
 
   const canMoveUp = Boolean(group && (entry.index ?? 0) > 0);
   const canMoveDown = Boolean(group && typeof entry.index === 'number' && typeof entry.totalGroups === 'number' && entry.index < entry.totalGroups - 1);
@@ -208,7 +224,7 @@ export const SidebarGroupHeaderRow = memo(function SidebarGroupHeaderRow({
       </button>
 
       {group ? (
-        <div ref={menuWrapRef} className="ah-sb-group-menu-wrap">
+        <div className="ah-sb-group-menu-wrap">
           <button
             ref={triggerRef}
             type="button"
@@ -223,13 +239,8 @@ export const SidebarGroupHeaderRow = memo(function SidebarGroupHeaderRow({
           >
             <IconMoreHorizontal size={14} />
           </button>
-          {menuOpen ? (
-            <div
-              ref={popoverRef}
-              className="session-menu-popover"
-              {...menuProps}
-              onClick={closeMenu}
-            >
+          {menuOpen ? renderMenu(
+            <>
               <button
                 type="button"
                 role="menuitem"
@@ -284,7 +295,7 @@ export const SidebarGroupHeaderRow = memo(function SidebarGroupHeaderRow({
                 <IconTrash size={13} />
                 <span>{isEn ? 'Delete folder' : '删除分组'}</span>
               </button>
-            </div>
+            </>
           ) : null}
         </div>
       ) : null}
@@ -319,7 +330,7 @@ export function SessionMoveToGroupMenu({
   const normalizedCurrent = typeof currentGroupId === 'string' && currentGroupId.trim() ? currentGroupId.trim() : null;
 
   return (
-    <div className="session-menu-group-block" role="none">
+    <div className="session-menu-group-block" role="none" onClick={(event) => event.stopPropagation()}>
       <div className="session-menu-divider" role="separator" />
       <button
         type="button"

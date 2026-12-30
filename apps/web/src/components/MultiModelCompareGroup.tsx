@@ -8,17 +8,30 @@
  *   promote button sets `activeLeafId` to that model's entry for follow-up turns.
  * Author: Tanner
  */
-import { memo, useId, useMemo, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { classifyRunError, type ModelDescriptor, type SessionTreeEntry, type WireTokenUsage } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { ActiveCompareRun, CompareTargetLiveState } from '../types/product';
+import { copyTextUniversal } from '../utils/clipboardCopy';
 import { handleRovingTabKeyDown } from '../utils/useAccessibleOverlay';
+import type { AnchorCaptureSpec } from '../utils/useChatViewportStage';
+import { createCopyFeedbackController } from './AgentHubMessageCard';
 import { IconAlertFence, IconCheck, IconCopy, IconLayers, IconRefresh, IconStop } from './Icons';
 import { MarkdownView } from './MarkdownView';
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { ThinkingBlock } from './TimelineToolGroupCard';
+import '../styles/compare-cards.css';
 
 export type CompareDesktopLayout = 'horizontal' | 'grid';
+
+export function getCompareShellAnchorId(
+  compareGroupId?: string | null,
+  userEntryId?: string | null,
+  fallbackKey?: string | null,
+): string | undefined {
+  const key = compareGroupId || userEntryId || fallbackKey;
+  return key ? `compare:${key}` : undefined;
+}
 
 export interface HistoricalCompareGroup {
   userEntryId: string;
@@ -152,10 +165,224 @@ function historicalEntryToCard(
     errorMessage: entry.isError ? (entry.content || undefined) : undefined,
     errorCode: entry.errorCode,
     durationMs,
-    ttftMs: null,
-    usage: null,
+    ttftMs: typeof entry.ttftMs === 'number' && Number.isFinite(entry.ttftMs) && entry.ttftMs > 0 ? entry.ttftMs : null,
+    usage: entry.usage ?? null,
   };
 }
+
+export interface CompareCardProps {
+  cardKey: string;
+  modelId: string;
+  displayName: string;
+  provider?: string;
+  status: 'streaming' | 'completed' | 'failed' | 'aborted';
+  runId?: string;
+  entryId?: string | null;
+  content: string;
+  thinking?: string;
+  errorMessage?: string;
+  errorCode?: SessionTreeEntry['errorCode'];
+  durationMs: number | null;
+  ttftMs: number | null;
+  usage: WireTokenUsage | null;
+  isPromoted: boolean;
+  showReasoning: boolean;
+  findQuery: string;
+  mode: 'live' | 'historical';
+  userEntryId: string;
+  compareGroupId?: string;
+  onStopTarget?: (runId: string) => void;
+  onRetryTarget?: (modelId: string, userEntryId: string, compareGroupId?: string) => void;
+  onPromoteEntry?: (entryId: string) => void;
+}
+
+export const CompareCard = memo(function CompareCard({
+  cardKey,
+  modelId,
+  displayName,
+  provider,
+  status,
+  runId,
+  entryId,
+  content,
+  thinking,
+  errorMessage,
+  errorCode,
+  durationMs,
+  ttftMs,
+  usage,
+  isPromoted,
+  showReasoning,
+  findQuery,
+  mode,
+  userEntryId,
+  compareGroupId,
+  onStopTarget,
+  onRetryTarget,
+  onPromoteEntry,
+}: CompareCardProps) {
+  const { locale, t } = useI18n();
+  const isEn = locale === 'en';
+  const [copied, setCopied] = useState(false);
+  const copyControllerRef = useRef<ReturnType<typeof createCopyFeedbackController> | null>(null);
+
+  useEffect(() => {
+    const ctrl = createCopyFeedbackController(setCopied, copyTextUniversal, 1500);
+    copyControllerRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (copyControllerRef.current === ctrl) copyControllerRef.current = null;
+    };
+  }, []);
+
+  const isFailed = status === 'failed';
+  const isAborted = status === 'aborted';
+  const isStreaming = status === 'streaming';
+  const resolvedErrCode = isFailed
+    ? classifyRunError({ code: errorCode, message: errorMessage || content })
+    : null;
+  const diagnosis = resolvedErrCode ? t.runErrorDiagnosis?.[resolvedErrCode] ?? null : null;
+  const durText = formatNullableMs(durationMs);
+  const ttftText = formatNullableMs(ttftMs);
+  const tokText = formatNullableTokens(usage);
+
+  const handleCopy = () => {
+    if (!content.trim()) return;
+    const ctrl = copyControllerRef.current;
+    if (ctrl) {
+      void ctrl.copy(content, displayName);
+    } else {
+      void copyTextUniversal(content, displayName);
+    }
+  };
+
+  return (
+    <article
+      className={`compare-card${isPromoted ? ' is-promoted' : ''}${isFailed ? ' is-failed' : ''}`}
+      data-message-id={entryId || undefined}
+      data-compare-model={modelId}
+      data-compare-entry-id={entryId ?? undefined}
+    >
+      <header className="compare-card-header">
+        <div className="compare-card-model">
+          <ModelVendorIcon modelId={modelId} provider={provider} size={15} />
+          <span className="compare-card-model-name" title={modelId}>{displayName}</span>
+          {isStreaming ? (
+            <span className="compare-status-pill is-streaming">
+              {isEn ? 'Streaming' : '输出中'}
+            </span>
+          ) : isAborted ? (
+            <span className="compare-status-pill is-aborted">
+              {isEn ? 'Stopped' : '已停止'}
+            </span>
+          ) : isFailed ? (
+            <span className="compare-status-pill is-failed">
+              {isEn ? 'Error' : '失败'}
+            </span>
+          ) : null}
+        </div>
+        <div className="compare-card-metrics tabular">
+          {ttftText ? <span title={isEn ? 'Time to first token' : '首字延迟'}>TTFT {ttftText}</span> : null}
+          {durText ? <span title={isEn ? 'Duration' : '耗时'}>{durText}</span> : null}
+          {tokText ? <span title={isEn ? 'Output tokens' : '输出 Token'}>{tokText}</span> : null}
+        </div>
+      </header>
+
+      <div className="compare-card-body">
+        {showReasoning && thinking?.trim() ? (
+          <ThinkingBlock
+            title={isEn ? 'Reasoning' : '思考过程'}
+            text={thinking}
+            findQuery={findQuery}
+          />
+        ) : null}
+
+        {content.trim() && !(isFailed && diagnosis && resolvedErrCode && errorMessage && content.trim() === errorMessage.trim()) ? (
+          <MarkdownView content={content} findQuery={findQuery} keyPrefix={cardKey} isStreaming={isStreaming} />
+        ) : isStreaming ? (
+          <div className="compare-card-waiting">
+            <span className="osmat-text-shimmer is-inline">
+              {isEn ? 'Waiting for response…' : '正在等待模型响应…'}
+            </span>
+          </div>
+        ) : null}
+
+        {isFailed && diagnosis && resolvedErrCode ? (
+          <div className="run-error-recovery compare-card-error" data-error-code={resolvedErrCode} role="status">
+            <div className="run-error-diagnosis">
+              <span className="run-error-title">
+                <IconAlertFence size={14} className="run-error-icon" />
+                <span>{diagnosis.label}</span>
+              </span>
+              <span className="run-error-hint">{errorMessage || diagnosis.hint}</span>
+            </div>
+          </div>
+        ) : isAborted && !content.trim() ? (
+          <div className="compare-card-aborted-note">
+            {isEn ? 'Stopped before producing a reply.' : '已在输出前停止。'}
+          </div>
+        ) : null}
+      </div>
+
+      <footer className="compare-card-footer">
+        <div className="compare-card-actions-left">
+          {isStreaming && runId && onStopTarget ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              onClick={() => onStopTarget(runId)}
+            >
+              <IconStop size={12} />
+              <span>{isEn ? 'Stop' : '停止'}</span>
+            </button>
+          ) : null}
+
+          {!isStreaming && onRetryTarget && userEntryId && (mode === 'historical' || Boolean(compareGroupId)) ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              onClick={() => onRetryTarget(modelId, userEntryId, compareGroupId)}
+            >
+              <IconRefresh size={12} />
+              <span>{isEn ? 'Retry' : '重试'}</span>
+            </button>
+          ) : null}
+
+          {content.trim() ? (
+            <button
+              type="button"
+              className="btn btn-compact btn-subtle"
+              onClick={handleCopy}
+              aria-label={isEn ? 'Copy reply' : '复制回复'}
+            >
+              {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+              <span>{copied ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
+            </button>
+          ) : null}
+        </div>
+
+        <div className="compare-card-actions-right">
+          {entryId && onPromoteEntry ? (
+            isPromoted ? (
+              <span className="compare-promoted-badge">
+                <IconCheck size={12} />
+                <span>{isEn ? 'Active branch' : '当前分支'}</span>
+              </span>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-compact btn-primary compare-promote-btn"
+                onClick={() => onPromoteEntry(entryId)}
+              >
+                <span>{isEn ? 'Use as active' : '设为当前分支'}</span>
+              </button>
+            )
+          ) : null}
+        </div>
+      </footer>
+    </article>
+  );
+});
 
 export interface MultiModelCompareGroupProps {
   mode: 'live' | 'historical';
@@ -172,6 +399,8 @@ export interface MultiModelCompareGroupProps {
   onStopAll?: (compareGroupId: string) => void;
   onRetryTarget?: (modelId: string, userEntryId: string, compareGroupId?: string) => void;
   onFoldToPager?: () => void;
+  onStreamingFrame?: () => void;
+  onKeepAnchorPosition?: (spec?: AnchorCaptureSpec) => void;
 }
 
 export const MultiModelCompareGroup = memo(function MultiModelCompareGroup({
@@ -189,8 +418,10 @@ export const MultiModelCompareGroup = memo(function MultiModelCompareGroup({
   onStopAll,
   onRetryTarget,
   onFoldToPager,
+  onStreamingFrame,
+  onKeepAnchorPosition,
 }: MultiModelCompareGroupProps) {
-  const { locale, t } = useI18n();
+  const { locale } = useI18n();
   const isEn = locale === 'en';
   const tabIdPrefix = useId();
 
@@ -213,7 +444,18 @@ export const MultiModelCompareGroup = memo(function MultiModelCompareGroup({
     const idx = cards.findIndex((c) => c.entryId === activeEntryId);
     return idx >= 0 ? idx : 0;
   });
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  useLayoutEffect(() => {
+    if (mode !== 'live' || !liveRun || findQuery) return;
+    onStreamingFrame?.();
+  }, [mode, liveRun, findQuery, onStreamingFrame]);
+
+  const prevDesktopLayoutRef = useRef(desktopLayout);
+  useLayoutEffect(() => {
+    if (prevDesktopLayoutRef.current === desktopLayout) return;
+    prevDesktopLayoutRef.current = desktopLayout;
+    onStreamingFrame?.();
+  }, [desktopLayout, onStreamingFrame]);
 
   if (cards.length === 0) return null;
 
@@ -224,159 +466,49 @@ export const MultiModelCompareGroup = memo(function MultiModelCompareGroup({
   const streamingCount = cards.filter((c) => c.status === 'streaming').length;
   const userEntryId = mode === 'live' ? (liveRun?.userEntryId ?? '') : (historicalGroup?.userEntryId ?? '');
   const compareGroupId = mode === 'live' ? liveRun?.compareGroupId : historicalGroup?.compareGroupId;
+  const shellAnchorId = getCompareShellAnchorId(compareGroupId, userEntryId, cards[0]?.key);
 
-  const handleCopy = (card: CompareCardItem) => {
-    if (!card.content.trim() || typeof navigator === 'undefined' || !navigator.clipboard) return;
-    void navigator.clipboard.writeText(card.content).then(() => {
-      setCopiedKey(card.key);
-      window.setTimeout(() => setCopiedKey((prev) => (prev === card.key ? null : prev)), 1500);
-    }).catch(() => {});
-  };
-
-  const renderCard = (card: CompareCardItem) => {
-    const isPromoted = Boolean(activeEntryId && card.entryId && card.entryId === activeEntryId);
-    const isFailed = card.status === 'failed';
-    const isAborted = card.status === 'aborted';
-    const isStreaming = card.status === 'streaming';
-    const resolvedErrCode = isFailed
-      ? classifyRunError({ code: card.errorCode, message: card.errorMessage || card.content })
-      : null;
-    const diagnosis = resolvedErrCode ? t.runErrorDiagnosis?.[resolvedErrCode] ?? null : null;
-    const durText = formatNullableMs(card.durationMs);
-    const ttftText = formatNullableMs(card.ttftMs);
-    const tokText = formatNullableTokens(card.usage);
-
-    return (
-      <article
-        key={card.key}
-        className={`compare-card${isPromoted ? ' is-promoted' : ''}${isFailed ? ' is-failed' : ''}`}
-        data-compare-model={card.modelId}
-        data-compare-entry-id={card.entryId ?? undefined}
-      >
-        <header className="compare-card-header">
-          <div className="compare-card-model">
-            <ModelVendorIcon modelId={card.modelId} provider={card.provider} size={15} />
-            <span className="compare-card-model-name" title={card.modelId}>{card.displayName}</span>
-            {isStreaming ? (
-              <span className="compare-status-pill is-streaming">
-                {isEn ? 'Streaming' : '输出中'}
-              </span>
-            ) : isAborted ? (
-              <span className="compare-status-pill is-aborted">
-                {isEn ? 'Stopped' : '已停止'}
-              </span>
-            ) : isFailed ? (
-              <span className="compare-status-pill is-failed">
-                {isEn ? 'Error' : '失败'}
-              </span>
-            ) : null}
-          </div>
-          <div className="compare-card-metrics tabular">
-            {ttftText ? <span title={isEn ? 'Time to first token' : '首字延迟'}>TTFT {ttftText}</span> : null}
-            {durText ? <span title={isEn ? 'Duration' : '耗时'}>{durText}</span> : null}
-            {tokText ? <span title={isEn ? 'Output tokens' : '输出 Token'}>{tokText}</span> : null}
-          </div>
-        </header>
-
-        <div className="compare-card-body">
-          {showReasoning && card.thinking?.trim() ? (
-            <ThinkingBlock
-              title={isEn ? 'Reasoning' : '思考过程'}
-              text={card.thinking}
-              findQuery={findQuery}
-            />
-          ) : null}
-
-          {card.content.trim() && !(isFailed && diagnosis && resolvedErrCode && card.errorMessage && card.content.trim() === card.errorMessage.trim()) ? (
-            <MarkdownView content={card.content} findQuery={findQuery} keyPrefix={card.key} />
-          ) : isStreaming ? (
-            <div className="compare-card-waiting">
-              <span className="osmat-text-shimmer is-inline">
-                {isEn ? 'Waiting for response…' : '正在等待模型响应…'}
-              </span>
-            </div>
-          ) : null}
-
-          {isFailed && diagnosis && resolvedErrCode ? (
-            <div className="run-error-recovery compare-card-error" data-error-code={resolvedErrCode} role="status">
-              <div className="run-error-diagnosis">
-                <span className="run-error-title">
-                  <IconAlertFence size={14} className="run-error-icon" />
-                  <span>{diagnosis.label}</span>
-                </span>
-                <span className="run-error-hint">{card.errorMessage || diagnosis.hint}</span>
-              </div>
-            </div>
-          ) : isAborted && !card.content.trim() ? (
-            <div className="compare-card-aborted-note">
-              {isEn ? 'Stopped before producing a reply.' : '已在输出前停止。'}
-            </div>
-          ) : null}
-        </div>
-
-        <footer className="compare-card-footer">
-          <div className="compare-card-actions-left">
-            {isStreaming && card.runId && onStopTarget ? (
-              <button
-                type="button"
-                className="btn btn-compact btn-subtle"
-                onClick={() => onStopTarget(card.runId!)}
-              >
-                <IconStop size={12} />
-                <span>{isEn ? 'Stop' : '停止'}</span>
-              </button>
-            ) : null}
-
-            {!isStreaming && onRetryTarget && userEntryId && (mode === 'historical' || Boolean(compareGroupId)) ? (
-              <button
-                type="button"
-                className="btn btn-compact btn-subtle"
-                onClick={() => onRetryTarget(card.modelId, userEntryId, compareGroupId)}
-              >
-                <IconRefresh size={12} />
-                <span>{isEn ? 'Retry' : '重试'}</span>
-              </button>
-            ) : null}
-
-            {card.content.trim() ? (
-              <button
-                type="button"
-                className="btn btn-compact btn-subtle"
-                onClick={() => handleCopy(card)}
-                aria-label={isEn ? 'Copy reply' : '复制回复'}
-              >
-                {copiedKey === card.key ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                <span>{copiedKey === card.key ? (isEn ? 'Copied' : '已复制') : (isEn ? 'Copy' : '复制')}</span>
-              </button>
-            ) : null}
-          </div>
-
-          <div className="compare-card-actions-right">
-            {card.entryId && onPromoteEntry ? (
-              isPromoted ? (
-                <span className="compare-promoted-badge">
-                  <IconCheck size={12} />
-                  <span>{isEn ? 'Active branch' : '当前分支'}</span>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-compact btn-primary compare-promote-btn"
-                  onClick={() => onPromoteEntry(card.entryId!)}
-                >
-                  <span>{isEn ? 'Use as active' : '设为当前分支'}</span>
-                </button>
-              )
-            ) : null}
-          </div>
-        </footer>
-      </article>
+  const handleDesktopLayoutChange = (nextLayout: CompareDesktopLayout) => {
+    if (nextLayout === desktopLayout) return;
+    onKeepAnchorPosition?.(
+      shellAnchorId ? { preferredId: shellAnchorId, sourceId: shellAnchorId, targetId: shellAnchorId } : undefined,
     );
+    setDesktopLayout(nextLayout);
   };
+
+  const renderCard = (card: CompareCardItem) => (
+    <CompareCard
+      key={card.key}
+      cardKey={card.key}
+      modelId={card.modelId}
+      displayName={card.displayName}
+      provider={card.provider}
+      status={card.status}
+      runId={card.runId}
+      entryId={card.entryId}
+      content={card.content}
+      thinking={card.thinking}
+      errorMessage={card.errorMessage}
+      errorCode={card.errorCode}
+      durationMs={card.durationMs}
+      ttftMs={card.ttftMs}
+      usage={card.usage}
+      isPromoted={Boolean(activeEntryId && card.entryId && card.entryId === activeEntryId)}
+      showReasoning={showReasoning}
+      findQuery={findQuery}
+      mode={mode}
+      userEntryId={userEntryId}
+      compareGroupId={compareGroupId}
+      onStopTarget={onStopTarget}
+      onRetryTarget={onRetryTarget}
+      onPromoteEntry={onPromoteEntry}
+    />
+  );
 
   return (
     <section
       className="compare-group-shell"
+      data-message-id={shellAnchorId}
       data-compare-layout={isMobile ? 'tabs' : desktopLayout}
       aria-label={isEn ? 'Parallel model comparison' : '多模型并行对比'}
     >
@@ -411,7 +543,7 @@ export const MultiModelCompareGroup = memo(function MultiModelCompareGroup({
                 type="button"
                 className={`compare-layout-btn${desktopLayout === 'horizontal' ? ' is-active' : ''}`}
                 aria-pressed={desktopLayout === 'horizontal'}
-                onClick={() => setDesktopLayout('horizontal')}
+                onClick={() => handleDesktopLayoutChange('horizontal')}
               >
                 {isEn ? 'Columns' : '横排'}
               </button>
@@ -419,7 +551,7 @@ export const MultiModelCompareGroup = memo(function MultiModelCompareGroup({
                 type="button"
                 className={`compare-layout-btn${desktopLayout === 'grid' ? ' is-active' : ''}`}
                 aria-pressed={desktopLayout === 'grid'}
-                onClick={() => setDesktopLayout('grid')}
+                onClick={() => handleDesktopLayoutChange('grid')}
               >
                 {isEn ? '2×2 Grid' : '网格'}
               </button>
@@ -429,7 +561,7 @@ export const MultiModelCompareGroup = memo(function MultiModelCompareGroup({
           {onFoldToPager && mode === 'historical' ? (
             <button
               type="button"
-              className="btn btn-compact btn-subtle"
+              className="btn btn-compact btn-subtle compare-fold-btn"
               onClick={onFoldToPager}
             >
               {isEn ? 'Fold (< 1/N >)' : '折叠为分页'}

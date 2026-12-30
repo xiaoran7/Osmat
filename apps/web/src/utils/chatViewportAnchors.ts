@@ -52,6 +52,66 @@ export function measureCardOffset(host: HTMLElement, card: HTMLElement, zoom = 1
   return (card.getBoundingClientRect().top - host.getBoundingClientRect().top) / safeZoom;
 }
 
+export function chatComposerDock(host: HTMLElement): HTMLElement | null {
+  const dock = host.parentElement?.nextElementSibling;
+  return dock?.classList.contains('remote-composer-dock') ? (dock as HTMLElement) : null;
+}
+
+const COMPOSER_STACK_BANNER_SELECTOR =
+  '.ah-interventions, .composer-approval-bar, .composer-quote-tray, .composer-queue-bar, .ah-queued-banner';
+
+/**
+ * Computes how far `.remote-scroll-area` may safely extend behind `.remote-composer-dock`:
+ * covers any top dock padding / workspace rail and the top rounded corners of `.remote-composer-card`,
+ * while terminating strictly above the card's bottom rounded corners and bottom safe-area strip
+ * so transcript lines can never peek beneath the composer card or between stacked banners.
+ */
+export function measureComposerOverlap(dock: HTMLElement | null, zoom = 1): number {
+  if (!dock) return 0;
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const card = typeof dock.querySelector === 'function'
+    ? dock.querySelector<HTMLElement>('.remote-composer-card')
+    : null;
+  if (!card) return 0;
+  const padTop = typeof getComputedStyle === 'function'
+    ? parseFloat(getComputedStyle(dock).paddingTop) || 0
+    : 0;
+  const hasStackedBanner = typeof dock.querySelectorAll === 'function' && Array.from(
+    dock.querySelectorAll<HTMLElement>(COMPOSER_STACK_BANNER_SELECTOR),
+  ).some((el) => {
+    const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    return (rect && rect.height > 0) || (el.offsetHeight ?? 0) > 0;
+  });
+  if (hasStackedBanner) {
+    return Math.max(0, Math.round(padTop));
+  }
+  const dockRect = dock.getBoundingClientRect();
+  const cardRect = card.getBoundingClientRect();
+  if (dockRect.height > 0 && cardRect.height > 0) {
+    const topOffset = Math.max(0, (cardRect.top - dockRect.top) / safeZoom);
+    const cardHeight = cardRect.height / safeZoom;
+    const cornerInset = Math.min(18, Math.floor(cardHeight / 3));
+    const maxSafe = Math.max(0, (cardRect.bottom - dockRect.top) / safeZoom - Math.min(24, Math.ceil(cardHeight / 2)));
+    return Math.max(0, Math.round(Math.min(topOffset + cornerInset, maxSafe)));
+  }
+  const dockHeight = dock.offsetHeight || 0;
+  const cardHeight = card.offsetHeight || 0;
+  if (dockHeight <= 0 || cardHeight <= 0) return 0;
+  const cornerInset = Math.min(18, Math.floor(cardHeight / 3));
+  const maxSafe = Math.max(0, cardHeight - Math.min(24, Math.ceil(cardHeight / 2)));
+  return Math.max(0, Math.round(padTop + Math.min(cornerInset, maxSafe)));
+}
+
+export function chatComposerOverlap(host: HTMLElement, zoom = 1): number {
+  const cssVal = parseFloat(host.style?.getPropertyValue?.('--composer-overlap') ?? '');
+  if (Number.isFinite(cssVal) && cssVal > 0) return cssVal;
+  return measureComposerOverlap(chatComposerDock(host), zoom);
+}
+
+export function chatReadingHeight(host: HTMLElement, zoom = 1): number {
+  return Math.max(0, host.clientHeight - chatComposerOverlap(host, zoom));
+}
+
 /**
  * Captures an ordered list of visible `[data-message-id]` anchors from the scroll host:
  * 1. Primary: the first visible card intersecting the viewport.
@@ -65,7 +125,8 @@ export function captureVisibleAnchors(
   maxCandidates = 8,
 ): ViewportAnchorCandidate[] {
   const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
-  const { top, bottom } = host.getBoundingClientRect();
+  const { top, bottom: viewportBottom } = host.getBoundingClientRect();
+  const bottom = viewportBottom - chatComposerOverlap(host, safeZoom) * safeZoom;
   let primary: ViewportAnchorCandidate | null = null;
   let lastAboveStable: ViewportAnchorCandidate | null = null;
   const visibleStable: ViewportAnchorCandidate[] = [];

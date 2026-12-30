@@ -493,8 +493,6 @@ describe('WCAG 2.2 SC 1.4.13 composer hover tooltip primitive', () => {
           value: 'high',
           supported: ['low', 'high', 'persistent'],
           isEn: true,
-          modelLabel: 'GPT-5.4',
-          onOpenModel: () => {},
           onSelect: () => {},
         }),
       );

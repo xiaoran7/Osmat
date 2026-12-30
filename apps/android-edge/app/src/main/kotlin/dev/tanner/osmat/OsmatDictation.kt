@@ -35,6 +35,9 @@ internal interface MandarinSessionHandle {
     fun stop()
 }
 
+internal fun shouldFlushOnAudioFocusChange(change: Int): Boolean =
+    change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+
 internal class AndroidDictationAudioFocus(
     private val context: Context,
     private val mainHandler: Handler,
@@ -48,13 +51,13 @@ internal class AndroidDictationAudioFocus(
             .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
+        // Keep AUDIOFOCUS_GAIN_TRANSIENT (instead of AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE, which
+        // suppresses system notification chimes to reduce acoustic bleed but can mute urgent alerts
+        // such as osmat_alerts_v3 on some Android ROMs) and ignore duckable focus loss.
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
             .setAudioAttributes(attributes)
             .setOnAudioFocusChangeListener({ change ->
-                if (change == AudioManager.AUDIOFOCUS_LOSS ||
-                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT ||
-                    change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK
-                ) {
+                if (shouldFlushOnAudioFocusChange(change)) {
                     onLoss()
                 }
             }, mainHandler)
@@ -159,8 +162,12 @@ internal class MandarinDictationCoordinator(
     private fun beginMandarin(id: String) {
         flushing = false
         abortIfEmpty = false
-        audioFocus.request {
+        val focusGranted = audioFocus.request {
             if (requestId == id && mandarin != null) flushMandarin(abortOnEmpty = true)
+        }
+        if (!focusGranted) {
+            complete("error", "busy")
+            return
         }
         replaceTimer(initTimeoutMs) {
             if (requestId == id) complete("error", "timeout")

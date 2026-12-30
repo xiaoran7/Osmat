@@ -415,6 +415,8 @@ export function extractMcpRpcError(rawError: unknown, fallback: string): string 
  * when the upstream endpoint returns series buckets for usage telemetry.
  */
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_UTC_PLUS_OFFSET_MS = 14 * 60 * 60 * 1000;
+const CLOCK_SKEW_TOLERANCE_MS = 5 * 60 * 1000;
 const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function summarizeUsageWindowFromSeries(
@@ -450,8 +452,10 @@ export function summarizeUsageWindowFromSeries(
     if (!Number.isFinite(ts)) return false;
     parseableCount += 1;
     if (isAll) return true;
-    if (ts > nowMs) return false;
-    return DATE_ONLY_RE.test(rawTime) ? ts + DAY_MS > cutoffMs : ts >= cutoffMs;
+    const isDateOnly = DATE_ONLY_RE.test(rawTime);
+    const maxAllowedTs = nowMs + (isDateOnly ? MAX_UTC_PLUS_OFFSET_MS : CLOCK_SKEW_TOLERANCE_MS);
+    if (ts > maxAllowedTs) return false;
+    return isDateOnly ? ts + DAY_MS > cutoffMs : ts >= cutoffMs;
   });
   if (parseableCount === 0) return null;
   if (selected.length === 0) {

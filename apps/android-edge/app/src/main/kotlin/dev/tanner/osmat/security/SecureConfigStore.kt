@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.LoopbackHttpSupport
+import dev.tanner.osmat.keepalive.WireGenerationParams
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -37,10 +38,10 @@ class SecureConfigStore private constructor(
     private constructor(appContext: Context, prefs: SharedPreferences) : this(
         keyProvider = AndroidMasterKeySupport::getOrCreateMasterKey,
         reader = { k -> prefs.getString(k, null) },
-        batchWriter = { entries -> AndroidMasterKeySupport.commitSharedPreferencesBatch(prefs, entries) },
+        batchWriter = { entries -> AndroidMasterKeySupport.commitPreferencesBatch(prefs, entries) },
         storageDir = File(appContext.filesDir, "osmat-store"),
         keyResetter = AndroidMasterKeySupport::resetAndRegenerateMasterKey,
-        clearStore = { AndroidMasterKeySupport.clearSharedPreferences(prefs) },
+        clearStore = { AndroidMasterKeySupport.clearPreferences(prefs) },
     )
 
     constructor(context: Context) : this(
@@ -79,11 +80,11 @@ class SecureConfigStore private constructor(
         keyResetter: (() -> SecretKey)?,
         backingMap: MutableMap<String, String> = LinkedHashMap(),
         storageDir: File = Files.createTempDirectory("osmat-jvm-store").toFile(),
-        batchWriter: (Map<String, String?>) -> Unit = { entries -> applyMapBatch(backingMap, entries) },
+        batchWriter: ((Map<String, String?>) -> Unit)? = null,
     ) : this(
         keyProvider = keyProvider,
         reader = { k -> backingMap[k] },
-        batchWriter = batchWriter,
+        batchWriter = batchWriter ?: { entries -> applyMapBatch(backingMap, entries) },
         storageDir = storageDir,
         keyResetter = keyResetter,
         clearStore = { backingMap.clear() },
@@ -165,7 +166,14 @@ class SecureConfigStore private constructor(
     )
 
     @Serializable
-    data class StoredThinkingBlock(val thinking: String = "", val signature: String = "", val redactedData: String = "")
+    data class StoredThinkingBlock(
+        val thinking: String = "",
+        val signature: String = "",
+        val redactedData: String = "",
+        val thoughtSignature: String = "",
+        val reasoningDetail: JsonObject? = null,
+        val reasoningDetailOrigin: String = "",
+    )
 
     @Serializable
     data class StoredTodoItem(val id: String, val title: String, val status: String = "pending")
@@ -211,12 +219,14 @@ class SecureConfigStore private constructor(
         val messages: List<StoredSessionMessage> = emptyList(),
         val pinned: Boolean = false,
         val archived: Boolean = false,
+        val groupId: String = "",
         val harnessMode: String = "auto",
         val executionPlane: String = "phone-direct-api",
         val strengthProfile: String = "",
         val todos: List<StoredTodoItem> = emptyList(),
         val effort: String = "",
         val allowedTools: List<String> = emptyList(),
+        val generationParams: WireGenerationParams? = null,
     ) {
         internal fun toJson(
             includeEntries: Boolean = true,
@@ -266,15 +276,6 @@ class SecureConfigStore private constructor(
 
     private fun unmaskedSecret(raw: String?): String? = raw?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
 
-    private fun hasOriginChanged(prevUrlKey: String, nextUrl: String?): Boolean {
-        val prev = getSecret(prevUrlKey)?.trim().orEmpty()
-        return nextUrl != null && prev.isNotEmpty() && !HttpOriginGuard.isSameOrigin(prev, nextUrl.trim())
-    }
-
-    private fun updateSecretField(key: String, candidate: String?, forceClear: Boolean) {
-        if (forceClear) removeSecret(key) else if (!candidate.isNullOrBlank()) putSecret(key, candidate.trim())
-    }
-
     fun getGatewayConfig(): StandaloneGatewayConfig = synchronized(configLock) {
         if (getSecret(KEY_LEGACY_DEFAULT_CLEANED) != "true") {
             val readableForLegacyCleanup = runCatching {
@@ -287,25 +288,26 @@ class SecureConfigStore private constructor(
                 val isLegacyResidue = legacyKey.isBlank() && legacyUrl == "http://127.0.0.1:3425" &&
                     (legacyModel.isEmpty() || legacyModel == "anthropic/claude-sonnet-4-5")
                 try {
-                    secrets.commitBatch {
+                    secrets.commitBatch { batch ->
                         if (isLegacyResidue) {
-                            remove(KEY_API_BASE_URL); remove(KEY_DEFAULT_MODEL)
+                            batch.remove(KEY_API_BASE_URL)
+                            batch.remove(KEY_DEFAULT_MODEL)
                         }
-                        put(KEY_LEGACY_DEFAULT_CLEANED, "true")
+                        batch.put(KEY_LEGACY_DEFAULT_CLEANED, "true")
                     }
                 } catch (error: Exception) {
                     if (AndroidMasterKeySupport.isRecoverableKeystoreException(error)) throw error
                 }
             }
         }
-        readGatewayConfigUnlocked()
+        readGatewayConfigUnlocked(::getSecret)
     }
 
-    private fun readGatewayConfigUnlocked(): StandaloneGatewayConfig {
+    private fun readGatewayConfigUnlocked(getSecret: (String) -> String?): StandaloneGatewayConfig {
         val rawUrl = getSecret(KEY_API_BASE_URL)?.trim().orEmpty()
         val rawKey = getSecret(KEY_API_KEY).orEmpty()
         val rawModel = getSecret(KEY_DEFAULT_MODEL)?.trim().orEmpty()
-        val hub = getAgentHubConfig()
+        val hub = AgentHubConfigSupport.read(getSecret)
         val unified = GatewayModelProfiles.normalizeUnifiedGatewayEndpoint(
             GatewayModelProfiles.decodeStoredProfiles(getSecret(KEY_MODEL_PROFILES)),
             getSecret(KEY_ACTIVE_MODEL_PROFILE_ID), rawUrl, rawKey, rawModel,
@@ -342,9 +344,9 @@ class SecureConfigStore private constructor(
         clearCfSecret: Boolean = false,
     ): AgentHubGatewayConfig = synchronized(configLock) {
         secrets.requireReadable(*AgentHubConfigSupport.ALL_KEYS)
-        secrets.commitBatch {
+        secrets.commitBatch { batch ->
             AgentHubConfigSupport.save(
-                ::get, ::put, ::remove,
+                batch::get, batch::put, batch::remove,
                 baseUrl, token, cookie, cfClientId, cfClientSecret, clearAuth, clearCfSecret,
             )
         }
@@ -384,9 +386,9 @@ class SecureConfigStore private constructor(
         pinnedAccountExplicit: Boolean = false,
     ): MagpiePluginConfig = synchronized(configLock) {
         secrets.requireReadable(*magpieKeys.allKeys())
-        secrets.commitBatch {
+        secrets.commitBatch { batch ->
             MagpiePluginConfigSupport.saveConfig(
-                ::get, ::put, ::remove, ::unmaskedSecret, magpieKeys,
+                batch::get, batch::put, batch::remove, ::unmaskedSecret, magpieKeys,
                 enabled, reusePrimaryEndpoint, baseUrl, apiKey, clearApiKey,
                 cfClientId, cfClientSecret, clearCfSecret, pinnedAccount, enabledMcpServers, pinnedAccountExplicit,
             )
@@ -402,17 +404,17 @@ class SecureConfigStore private constructor(
             KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY, KEY_DEFAULT_MODEL,
             KEY_MAGPIE_REUSE_PRIMARY, KEY_MAGPIE_BASE_URL, KEY_MAGPIE_API_KEY, KEY_MAGPIE_CF_ID, KEY_MAGPIE_CF_SECRET, KEY_MAGPIE_PINNED_ACCOUNT, KEY_MAGPIE_CREDENTIAL_ORIGIN,
         )
-        val current = readGatewayConfigUnlocked()
-        val prevPrimaryBase = current.apiBaseUrl
-        secrets.commitBatch {
-            put(KEY_LEGACY_DEFAULT_CLEANED, "true")
+        secrets.commitBatch { batch ->
+            val current = readGatewayConfigUnlocked(batch::get)
+            batch.put(KEY_LEGACY_DEFAULT_CLEANED, "true")
+            val prevPrimaryBase = current.apiBaseUrl
             fun handleOriginChange(nextBase: String): Boolean = MagpiePluginConfigSupport.handlePrimaryOriginChange(
-                ::get, ::put, ::remove, magpieKeys, prevPrimaryBase, nextBase,
+                batch::get, batch::put, batch::remove, magpieKeys, prevPrimaryBase, nextBase,
             )
             if (modelProfiles != null || activeModelProfileId != null) {
                 GatewayModelProfiles.applyProfileGatewaySave(
                     current, modelProfiles, activeModelProfileId, wireProtocol, startInstruction,
-                    DEFAULT_WIRE_PROTOCOL, DEFAULT_MODEL_ID, ::put, ::remove, ::handleOriginChange,
+                    DEFAULT_WIRE_PROTOCOL, DEFAULT_MODEL_ID, batch::put, batch::remove, ::handleOriginChange,
                     KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY,
                     KEY_WIRE_PROTOCOL, KEY_DEFAULT_MODEL, KEY_START_INSTRUCTION,
                 )
@@ -420,13 +422,13 @@ class SecureConfigStore private constructor(
                 GatewayModelProfiles.applyLegacyGatewaySave(
                     current,
                     apiBaseUrl, apiKey != null, unmaskedSecret(apiKey), clearApiKey, wireProtocol, defaultModel, startInstruction,
-                    DEFAULT_WIRE_PROTOCOL, DEFAULT_MODEL_ID, ::put, ::remove, ::handleOriginChange,
+                    DEFAULT_WIRE_PROTOCOL, DEFAULT_MODEL_ID, batch::put, batch::remove, ::handleOriginChange,
                     KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY,
                     KEY_WIRE_PROTOCOL, KEY_DEFAULT_MODEL, KEY_START_INSTRUCTION,
                 )
             }
+            readGatewayConfigUnlocked(batch::get)
         }
-        readGatewayConfigUnlocked()
     }
 
     private fun fileStamp(f: File): Long = if (f.isFile) (f.lastModified() shl 20) xor f.length() else -1L
@@ -538,6 +540,9 @@ class SecureConfigStore private constructor(
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
         expectedEpoch: Long? = null,
         allowedTools: List<String>? = null,
+        generationParams: WireGenerationParams? = null,
+        updateGenerationParams: Boolean = false,
+        harnessMode: String? = null,
     ): SessionAppendResult = synchronized(sessionIoLock) {
         if (expectedEpoch != null && !sessionEpochs.matches(sessionId, expectedEpoch)) {
             return@synchronized SessionAppendResult.Fenced(expectedEpoch, sessionEpochs.current(sessionId))
@@ -545,6 +550,7 @@ class SecureConfigStore private constructor(
         val previous = ensureSessionsLoaded()
         val (updated, all) = SessionStoreSupport.appendStructuredMessagesToList(
             previous, sessionId, modelId, newMessages, todos, titleHint, activeAccount, allowedTools,
+            generationParams, updateGenerationParams, harnessMode,
         )
         commitSessionUpdate(updated, previous, all)
         SessionAppendResult.Appended(updated)
@@ -574,6 +580,7 @@ class SecureConfigStore private constructor(
         title: String? = null,
         pinned: Boolean? = null,
         archived: Boolean? = null,
+        groupId: String? = null,
         modelId: String? = null,
         harnessMode: String? = null,
         executionPlane: String? = null,
@@ -581,14 +588,17 @@ class SecureConfigStore private constructor(
         todos: List<StoredTodoItem>? = null,
         effort: String? = null,
         allowedTools: List<String>? = null,
+        generationParams: WireGenerationParams? = null,
+        updateGenerationParams: Boolean = false,
     ): StoredSessionRecord? = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()
         val (updated, all) = SessionStoreSupport.patchMetadataInList(
             previous, sessionId,
-            title = title, pinned = pinned, archived = archived, modelId = modelId,
+            title = title, pinned = pinned, archived = archived, groupId = groupId, modelId = modelId,
             harnessMode = harnessMode, executionPlane = executionPlane,
             strengthProfile = strengthProfile, todos = todos, effort = effort,
-            allowedTools = allowedTools,
+            allowedTools = allowedTools, generationParams = generationParams,
+            updateGenerationParams = updateGenerationParams,
         ) ?: return@synchronized null
         commitSessionUpdate(updated, previous, all)
         updated
@@ -749,9 +759,7 @@ class SecureConfigStore private constructor(
         private const val KEY_MAGPIE_CREDENTIAL_ORIGIN = "magpie_plugin_credential_origin"
 
         private fun applyMapBatch(backingMap: MutableMap<String, String>, entries: Map<String, String?>) {
-            for ((k, v) in entries) {
-                if (v == null) backingMap.remove(k) else backingMap[k] = v
-            }
+            for ((k, v) in entries) if (v == null) backingMap.remove(k) else backingMap[k] = v
         }
 
         private fun maskApiKey(key: String): String = SecureConfigCrypto.maskApiKey(key)

@@ -38,7 +38,7 @@ export async function requestTurnRestore(
       checkpointIds: [],
       conflicts: [],
       error: 'unsupported_mode',
-      message: '连接本机服务后方可执行按轮次恢复。',
+      message: getActiveStoreMessages().turnRestoreRequiresServerHub,
     };
   }
   const url = resolveHubApiUrl(`/v1/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/restore`);
@@ -67,7 +67,7 @@ export async function requestTurnRestore(
       checkpointIds: [],
       conflicts: [],
       error: `http_${res.status}`,
-      message: res.statusText || '恢复请求失败',
+      message: res.statusText || getActiveStoreMessages().turnRestoreRequestFailed,
     };
   } catch (err) {
     return {
@@ -165,12 +165,13 @@ export function useTurnRestoreActions(deps: TurnRestoreActionsDeps) {
           void refreshCompiledPromptRef?.current(false, res.session.activeLeafId);
         }
       }
+      const messages = getActiveStoreMessages();
       const count = res.rolledBackIds?.length ?? 0;
       const summary = mode === 'conversation'
-        ? '已恢复对话到所选节点'
+        ? messages.toastTurnRestoredConversation
         : mode === 'files'
-          ? `已恢复 ${count} 个文件变更`
-          : `已恢复对话与 ${count} 个文件变更`;
+          ? messages.toastTurnRestoredFiles(count)
+          : messages.toastTurnRestoredBoth(count);
       pushToast(summary);
       return res;
     },

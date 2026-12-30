@@ -9,8 +9,16 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DesktopActivityTracker } from '../src/desktop-activity-tracker.js';
+import type { DeviceSystemSnapshot } from '@osmat/protocol';
+import {
+  DesktopActivityTracker,
+  createDesktopPcActivityProvider,
+  resolveEffectiveDesktopActivity,
+} from '../src/desktop-activity-tracker.js';
+import type { DesktopSystemTelemetryService } from '../src/desktop-system-telemetry.js';
+import { FcmPushService } from '../src/fcm-push.js';
 import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
+import { ProductStore } from '../src/product-store.js';
 
 describe('DesktopActivityTracker monotonic seq ordering & FCM push integration', () => {
   const servers: OsmatServerHandle[] = [];
@@ -232,5 +240,122 @@ describe('DesktopActivityTracker monotonic seq ordering & FCM push integration',
     expect(mutedRes.sent).toBe(0);
     expect(mutedRes.suppressedByPcActive).toBe(true);
     expect(mutedRes.skippedReason).toBe('pc_active');
+  });
+
+  it('delivers approval, reply, and error pushes when native Windows telemetry reports idle at 15s and suppresses all 3 when active', async () => {
+    const dataDir = makeTemp('osmat-win-lock-data-');
+    const secDir = makeTemp('osmat-win-lock-sec-');
+    const saPath = writeMockServiceAccount(secDir, 'osmat-lock-proj', 'key-lock-1');
+
+    const store = new ProductStore(dataDir);
+    let suppressWhenPcActive: boolean;
+    try {
+      const defaultSettings = store.getSettings();
+      expect(defaultSettings.smartPcActiveMute).toBe(true);
+      suppressWhenPcActive = defaultSettings.smartPcActiveMute !== false;
+    } finally {
+      store.close();
+    }
+
+    const sentPayloads: Array<{ message: { data: Record<string, string> } }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (u === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'ya29.lock-tok', expires_in: 3600 }), { status: 200 });
+      }
+      if (u === 'https://fcm.googleapis.com/v1/projects/osmat-lock-proj/messages:send') {
+        sentPayloads.push(JSON.parse(String(init?.body ?? '{}')) as { message: { data: Record<string, string> } });
+        return new Response(JSON.stringify({ name: `projects/osmat-lock-proj/messages/l-${sentPayloads.length}` }), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    let nativeActivityState: 'idle' | 'active' = 'idle';
+    const nativeTelemetry = {
+      getSnapshot: async (): Promise<DeviceSystemSnapshot> => ({
+        ok: true,
+        source: 'osmat-win-driver',
+        hostname: 'WIN-WORKSTATION',
+        osName: 'Windows',
+        osVersion: '10.0.22631',
+        arch: 'x64',
+        activityState: nativeActivityState,
+        idleSeconds: 15,
+        power: { source: 'ac', batteryPct: null, charging: null },
+        cpu: { model: 'Test CPU', logicalCores: 8, usagePct: 12 },
+        memory: { totalBytes: 16_000_000_000, availableBytes: 8_000_000_000, usedBytes: 8_000_000_000, usedPct: 50 },
+        disk: { mount: 'C:\\', totalBytes: 500_000_000_000, freeBytes: 250_000_000_000, usedBytes: 250_000_000_000, usedPct: 50 },
+        version: { component: 'osmat-desktop', currentVersion: '2.11.7', latestVersion: null, upToDate: null },
+        remoteDesktop: {
+          openuu: { detected: false, running: false, deviceCode: null, coordUrl: null, relayUrl: null, localApiPort: null, binaryPath: null, note: null },
+          sunshine: { detected: false, running: false, ports: [], note: null },
+          rdp: { enabled: false, listening: false, port: null },
+        },
+        sampledAt: '2026-12-28T00:00:00.000Z',
+        cached: false,
+        staleAfterMs: 15_000,
+      }),
+    } as unknown as DesktopSystemTelemetryService;
+
+    const tracker = new DesktopActivityTracker({ ttlMs: 90_000 });
+    const fcm = new FcmPushService({
+      dataDir,
+      serviceAccountPath: saPath,
+      fetchImpl: mockFetch,
+      pcActivityProvider: createDesktopPcActivityProvider(nativeTelemetry, tracker),
+    });
+    fcm.registerDevice({ token: 'valid-android-fcm-device-token-win-lock-1234567890' });
+
+    const pushCases = [
+      { type: 'approval' as const, title: 'Osmat · 审批请求', body: '需要确认执行命令', approvalId: 'appr_lock_1', runId: 'run_lock_1' },
+      { type: 'reply' as const, title: 'Osmat · 回复完成', body: '任务已完成', runId: 'run_lock_2' },
+      { type: 'error' as const, title: 'Osmat · 执行异常', body: '命令执行失败', runId: 'run_lock_3' },
+    ];
+
+    // 1. Locked/disconnected Windows session reports native idle with real idleSeconds: 15 -> delivers 3/3
+    nativeActivityState = 'idle';
+    const idleResolved = await resolveEffectiveDesktopActivity(nativeTelemetry, tracker);
+    expect(idleResolved).toMatchObject({
+      ok: true,
+      activityState: 'idle',
+      idleSeconds: 15,
+      activitySource: 'native',
+    });
+
+    for (const item of pushCases) {
+      const res = await fcm.sendNotification({
+        ...item,
+        sessionId: 'sess_win_lock',
+        suppressWhenPcActive,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.sent).toBe(1);
+      expect(res.suppressedByPcActive).toBeUndefined();
+      expect(res.skippedReason).toBeUndefined();
+    }
+    expect(sentPayloads.map((p) => p.message.data.type)).toEqual(['approval', 'reply', 'error']);
+
+    // 2. Unlocked active Windows session reports native active with idleSeconds: 15 -> suppresses 3/3 with pc_active
+    nativeActivityState = 'active';
+    const activeResolved = await resolveEffectiveDesktopActivity(nativeTelemetry, tracker);
+    expect(activeResolved).toMatchObject({
+      ok: true,
+      activityState: 'active',
+      idleSeconds: 15,
+      activitySource: 'native',
+    });
+
+    for (const item of pushCases) {
+      const res = await fcm.sendNotification({
+        ...item,
+        sessionId: 'sess_win_active',
+        suppressWhenPcActive,
+      });
+      expect(res.ok).toBe(true);
+      expect(res.sent).toBe(0);
+      expect(res.suppressedByPcActive).toBe(true);
+      expect(res.skippedReason).toBe('pc_active');
+    }
+    expect(sentPayloads).toHaveLength(3);
   });
 });

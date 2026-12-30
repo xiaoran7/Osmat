@@ -124,11 +124,20 @@ export function buildSignedGoogleJwtAssertion(sa: {
   return `${signingInput}.${signature}`;
 }
 
-type FcmPushType = 'reply' | 'approval' | 'cancel_approval' | 'error' | 'test' | 'alert';
+type FcmPushType =
+  | 'reply'
+  | 'approval'
+  | 'cancel_approval'
+  | 'question'
+  | 'cancel_question'
+  | 'error'
+  | 'test'
+  | 'alert';
 
 function buildDeterministicEventId(params: {
   type: Exclude<FcmPushType, 'test'>;
   approvalId: string;
+  questionId: string;
   runId: string;
   sessionId: string;
   title: string;
@@ -136,6 +145,9 @@ function buildDeterministicEventId(params: {
 }): string {
   if (params.approvalId) {
     return `osmat:${params.type}:${params.approvalId}`;
+  }
+  if (params.questionId) {
+    return `osmat:${params.type}:${params.questionId}`;
   }
   if (params.runId) {
     const scope = params.sessionId ? `${params.sessionId}:${params.runId}` : params.runId;
@@ -393,18 +405,23 @@ export class FcmPushService {
     type?: FcmPushType;
     sessionId?: string;
     runId?: string;
+    turnId?: string;
     approvalId?: string;
+    questionId?: string;
     deviceId?: string;
     suppressWhenPcActive?: boolean;
   }): Promise<FcmPushSendResult> {
     const pushType: FcmPushType = input.type ?? 'alert';
     const isCancelApproval = pushType === 'cancel_approval';
+    const isCancelQuestion = pushType === 'cancel_question';
+    const isCancel = isCancelApproval || isCancelQuestion;
     const cleanSessionId = input.sessionId?.trim() || '';
-    const cleanRunId = input.runId?.trim() || '';
+    const cleanTurnId = input.turnId?.trim() || input.runId?.trim() || '';
     const cleanApprovalId = input.approvalId?.trim() || '';
+    const cleanQuestionId = input.questionId?.trim() || '';
     const cleanDeviceId = input.deviceId?.trim() || '';
 
-    if (input.suppressWhenPcActive && pushType !== 'test' && !isCancelApproval && this.pcActivityProvider) {
+    if (input.suppressWhenPcActive && pushType !== 'test' && !isCancel && this.pcActivityProvider) {
       try {
         const state = await this.pcActivityProvider();
         if (state === 'active') {
@@ -427,7 +444,10 @@ export class FcmPushService {
     if (isCancelApproval && !cleanApprovalId) {
       return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'MISSING_APPROVAL_ID', message: '取消审批推送缺少 approvalId。' };
     }
-    if (!cleanBody && !isCancelApproval) {
+    if (isCancelQuestion && !cleanQuestionId) {
+      return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'MISSING_QUESTION_ID', message: '取消提问推送缺少 questionId。' };
+    }
+    if (!cleanBody && !isCancel) {
       return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'EMPTY_BODY', message: '推送内容不能为空。' };
     }
     let dedupKey: string | null = null;
@@ -435,7 +455,9 @@ export class FcmPushService {
       const normalizedBody = cleanBody.replace(/\s+/g, ' ').trim();
       dedupKey = isCancelApproval
         ? `cancel_approval|${cleanApprovalId}|${cleanDeviceId}`
-        : `${pushType}|${cleanSessionId}|${cleanRunId}|${cleanApprovalId}|${cleanTitle}|${normalizedBody}|${cleanDeviceId}`;
+        : isCancelQuestion
+          ? `cancel_question|${cleanQuestionId}|${cleanDeviceId}`
+          : `${pushType}|${cleanSessionId}|${cleanTurnId}|${cleanApprovalId}|${cleanQuestionId}|${cleanTitle}|${normalizedBody}|${cleanDeviceId}`;
       if (this.hasRecentDispatch(dedupKey)) {
         return {
           ok: true,
@@ -507,7 +529,8 @@ export class FcmPushService {
             ? buildDeterministicEventId({
                 type: pushType,
                 approvalId: cleanApprovalId,
-                runId: cleanRunId,
+                questionId: cleanQuestionId,
+                runId: cleanTurnId,
                 sessionId: cleanSessionId,
                 title: cleanTitle,
                 body: cleanBody,
@@ -522,18 +545,29 @@ export class FcmPushService {
               approval_id: cleanApprovalId,
               event_id: eventId,
               ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
-              ...(cleanRunId ? { turn_id: cleanRunId } : {}),
+              ...(cleanTurnId ? { turn_id: cleanTurnId } : {}),
             }
-          : {
-              title: cleanTitle,
-              body: cleanBody,
-              type: pushType,
-              channelId: OSMAT_FCM_CHANNEL_ID,
-              ...(eventId ? { event_id: eventId } : {}),
-              ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
-              ...(cleanRunId ? { turn_id: cleanRunId } : {}),
-              ...(cleanApprovalId ? { approvalId: cleanApprovalId, approval_id: cleanApprovalId } : {}),
-            };
+          : isCancelQuestion
+            ? {
+                type: 'cancel_question',
+                channelId: OSMAT_FCM_CHANNEL_ID,
+                questionId: cleanQuestionId,
+                question_id: cleanQuestionId,
+                event_id: eventId,
+                ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+                ...(cleanTurnId ? { turn_id: cleanTurnId } : {}),
+              }
+            : {
+                title: cleanTitle,
+                body: cleanBody,
+                type: pushType,
+                channelId: OSMAT_FCM_CHANNEL_ID,
+                ...(eventId ? { event_id: eventId } : {}),
+                ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+                ...(cleanTurnId ? { turn_id: cleanTurnId } : {}),
+                ...(cleanApprovalId ? { approvalId: cleanApprovalId, approval_id: cleanApprovalId } : {}),
+                ...(cleanQuestionId ? { questionId: cleanQuestionId, question_id: cleanQuestionId } : {}),
+              };
 
         const sendFcmRequest = (bodyJson: string) =>
           this.fetchImpl(endpoint, {

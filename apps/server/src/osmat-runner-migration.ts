@@ -12,6 +12,7 @@ import { readJsonFileSafe, writeAtomicUtf8Sync } from './product-store-io.js';
 import {
   extractBoundGatewayFromBinding,
   isValidRunnerIdentityFile,
+  normalizeRunnerBindGatewayUrl,
   readPlainJsonFile,
   type DesktopRunnerPublicMeta,
 } from './runner-status-probe.js';
@@ -101,12 +102,32 @@ export function isLegacyRunnerFileCompatible(
   legacyData: Record<string, unknown>,
 ): boolean {
   const osmatId = extractRunnerDeviceId(readValidRunnerJson(join(osmatDir, 'identity.json'), true)?.data);
-  if (!osmatId) return true;
+  if (!osmatId) return false;
   const fileId = extractRunnerDeviceId(legacyData);
   if (fileId && fileId !== osmatId) return false;
   const legacyId = extractRunnerDeviceId(readValidRunnerJson(join(legacyDir, 'identity.json'), true)?.data);
   if (legacyId && legacyId !== osmatId) return false;
   return fileId === osmatId || legacyId === osmatId;
+}
+
+export function isLegacyRuntimeStateCompatible(osmatDir: string, legacyDir: string): boolean {
+  const osmatId = extractRunnerDeviceId(readValidRunnerJson(join(osmatDir, 'identity.json'), true)?.data);
+  if (!osmatId) return false;
+  const legacyId = extractRunnerDeviceId(readValidRunnerJson(join(legacyDir, 'identity.json'), true)?.data);
+  return legacyId === osmatId;
+}
+
+function isReadableLegacyMetadata(
+  osmatDir: string,
+  legacyDir: string,
+  legacyData: Record<string, unknown>,
+): boolean {
+  if (isLegacyRunnerFileCompatible(osmatDir, legacyDir, legacyData)) return true;
+  if (readValidRunnerJson(join(osmatDir, 'identity.json'), true)) return false;
+  const legacyId = extractRunnerDeviceId(readValidRunnerJson(join(legacyDir, 'identity.json'), true)?.data);
+  if (!legacyId) return false;
+  const fileId = extractRunnerDeviceId(legacyData);
+  return !fileId || fileId === legacyId;
 }
 
 export function migrateLegacyRunnerConfigToDir(
@@ -209,7 +230,7 @@ function readFreshestRunnerJson(
   }
   const rawLegacy = readPlainJsonFile(legacyPath);
   const legacyData =
-    rawLegacy && isLegacyRunnerFileCompatible(osmatRunnerDir, legacyAgentHubDir, rawLegacy) ? rawLegacy : null;
+    rawLegacy && isReadableLegacyMetadata(osmatRunnerDir, legacyAgentHubDir, rawLegacy) ? rawLegacy : null;
   if (osmatData && legacyData && isFileStrictlyNewer(legacyPath, osmatPath)) return legacyData;
   return osmatData ?? legacyData;
 }
@@ -299,7 +320,7 @@ export function hasConfirmedRunnerBindingFor(
   gatewayUrl: string,
   expectedAuthFingerprint?: string,
 ) {
-  const target = gatewayUrl.trim().replace(/\/+$/, '').toLowerCase();
+  const target = normalizeRunnerBindGatewayUrl(gatewayUrl);
   if (!target) return { bound: false, deviceId: null, boundGateway: null, routes: [] };
   const identity = readFreshestRunnerJson(osmatRunnerDir, legacyAgentHubDir, 'identity.json');
   const binding = readFreshestRunnerJson(osmatRunnerDir, legacyAgentHubDir, 'binding.json');
@@ -312,7 +333,7 @@ export function hasConfirmedRunnerBindingFor(
       binding?.registered === true &&
       deviceId &&
       boundGateway &&
-      boundGateway.replace(/\/+$/, '').toLowerCase() === target &&
+      normalizeRunnerBindGatewayUrl(boundGateway) === target &&
       (!binding?.device_id || binding.device_id === deviceId),
   );
   const routes = matched && binding?.device_id === deviceId ? [

@@ -107,16 +107,20 @@ function removeJournalEntry(kind: 'queue' | 'direct', key: string, id?: string):
   }
 }
 
+function entryKeyStartsWith(key: string, expected: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(key);
+    return Array.isArray(parsed) && parsed[0] === expected;
+  } catch {
+    return false;
+  }
+}
+
 export function readQueueRetryJournalEntries(endpoint?: string): PersistedInFlightCmdEntry[] {
   return readJournalEntries().filter((item) => {
     if (item.kind !== 'queue') return false;
     if (endpoint === undefined) return true;
-    try {
-      const parsed: unknown = JSON.parse(item.key);
-      return Array.isArray(parsed) && parsed[0] === endpoint;
-    } catch {
-      return false;
-    }
+    return entryKeyStartsWith(item.key, endpoint);
   });
 }
 
@@ -154,6 +158,28 @@ export function acquireDirectPromptCmdId(
 
 export function clearDirectPromptCmdId(runnerId: string, hubSessionId: string, clientCmdId?: string): void {
   removeJournalEntry('direct', directPromptJournalKey(runnerId, hubSessionId), clientCmdId);
+}
+
+export function clearDirectPromptCmdIdById(runnerId: string, clientCmdId: string): void {
+  if (!runnerId || !clientCmdId) return;
+  const existing = readJournalEntries();
+  if (existing.length === 0) return;
+  const next = existing.filter(
+    (item) => !(item.kind === 'direct' && item.id === clientCmdId && entryKeyStartsWith(item.key, runnerId)),
+  );
+  if (next.length !== existing.length) {
+    writeJournalEntries(next);
+  }
+}
+
+export function clearDirectPromptFromList<
+  T extends { id: string; runnerId: string; hubSessionId: string; clientCmdId?: string },
+>(prompts: readonly T[], optimisticId: string): T[] {
+  const found = prompts.find((item) => item.id === optimisticId);
+  if (found?.clientCmdId) {
+    clearDirectPromptCmdId(found.runnerId, found.hubSessionId, found.clientCmdId);
+  }
+  return prompts.filter((item) => item.id !== optimisticId);
 }
 
 export function hasDirectPromptCmdId(runnerId: string, hubSessionId: string): boolean {

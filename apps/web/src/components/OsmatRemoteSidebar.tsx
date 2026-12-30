@@ -26,6 +26,7 @@ export interface OsmatRemoteSidebarProps {
   primaryStage?: PrimaryStageId;
   onSwitchStage?: (next: PrimaryStageId, opts?: { clearRemote?: boolean }) => void;
   onOpenRemoteSession?: (runnerId: string, hubSessionId: string) => void;
+  onOpenAuthSettings?: () => void;
   onForkSession?: (sessionId: string) => void;
   isMobile: boolean;
 }
@@ -33,7 +34,7 @@ export interface OsmatRemoteSidebarProps {
 const clampWidth = (width: number) => Math.max(248, Math.min(400, Math.round(width)));
 
 export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
-  store, agentHub, primaryStage = 'local', onSwitchStage, onOpenRemoteSession, onForkSession, isMobile,
+  store, agentHub, primaryStage = 'local', onSwitchStage, onOpenRemoteSession, onOpenAuthSettings, onForkSession, isMobile,
 }: OsmatRemoteSidebarProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
@@ -98,8 +99,16 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
     : approvals.length;
   const viewingRemoteOrOtherStage = primaryStage !== 'local' || Boolean(agentHub.activeTarget);
   const { productSlice, agentHubSlice } = useSidebarStoreSlice(store, agentHub);
-  const navDepsRef = useRef({ store, agentHub, onSwitchStage, isMobile });
-  navDepsRef.current = { store, agentHub, onSwitchStage, isMobile };
+  const navDepsRef = useRef({ store, agentHub, onSwitchStage, onOpenAuthSettings, onOpenRemoteSession, isMobile });
+  navDepsRef.current = { store, agentHub, onSwitchStage, onOpenAuthSettings, onOpenRemoteSession, isMobile };
+
+  const openRemote = useCallback((runnerId: string, hubSessionId: string) => {
+    navDepsRef.current.onOpenRemoteSession?.(runnerId, hubSessionId);
+  }, []);
+
+  const openAuthSettings = useCallback(() => {
+    navDepsRef.current.onOpenAuthSettings?.();
+  }, []);
 
   const openLocal = useCallback((sessionId?: string) => {
     const { store: s, agentHub: ah, onSwitchStage: switchStage, isMobile: mobile } = navDepsRef.current;
@@ -227,9 +236,11 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
           openContextSidebar={store.openContextSidebar}
           onSearch={store.setCommandPaletteOpen}
           isMobile={isMobile}
+          hidden={hidden}
           onOpenLocalSession={openLocal}
           onOpenLocalSessionEntry={openLocalEntry}
-          onOpenRemoteSession={onOpenRemoteSession}
+          onOpenRemoteSession={onOpenRemoteSession ? openRemote : undefined}
+          onOpenAuthSettings={onOpenAuthSettings ? openAuthSettings : undefined}
           onForkSession={onForkSession}
         />
         <div className="remote-sidebar-footer">

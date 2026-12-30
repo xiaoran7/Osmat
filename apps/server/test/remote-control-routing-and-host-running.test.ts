@@ -391,7 +391,35 @@ describe('Remote control local routing, error propagation, and tri-state host_ru
     );
 
     const desktopBridge = {
-      systemStatus: vi.fn(async () => null),
+      systemStatus: vi.fn(async () => ({
+        ok: true,
+        source: 'osmat-win-driver' as const,
+        hostname: 'WIN-LOCAL',
+        osName: 'Windows',
+        osVersion: '10.0.26100',
+        arch: 'x64',
+        activityState: 'active' as const,
+        idleSeconds: 1,
+        power: { source: 'ac' as const, batteryPct: null, charging: null },
+        cpu: { model: 'Test CPU', logicalCores: 8, usagePct: 12 },
+        memory: { totalBytes: 1024, availableBytes: 512, usedBytes: 512, usedPct: 50 },
+        disk: { mount: 'C:\\', totalBytes: 1024, freeBytes: 512, usedBytes: 512, usedPct: 50 },
+        version: { component: 'osmat-desktop' as const, currentVersion: '2.11.7' },
+        remoteDesktop: {
+          openuu: {
+            installed: true,
+            running: false,
+            serviceInstalled: false,
+            deviceCode: '246813579',
+            coordUrl: 'http://100.64.0.42:8787',
+            relayUrl: 'ws://100.64.0.42:8788',
+            binaryPath: null,
+          },
+          sunshineDetected: false,
+          rdpEnabled: false,
+        },
+        sampledAt: new Date().toISOString(),
+      })),
     } as unknown as DesktopNativeBridge;
     const telemetry = new DesktopSystemTelemetryService({
       desktopBridge,
@@ -412,33 +440,39 @@ describe('Remote control local routing, error propagation, and tri-state host_ru
     const bridge = new CrossDeviceBridge(agentHubClient, telemetry, undefined, null);
     bridge.updateConfig({ allowRemoteDeviceControl: true, reuseRunnerForRemoteControl: true });
 
-    // 1. Cold cache -> running is null, host_running omitted, zero subprocess spawns
-    expect(telemetry.getRemoteControlHostInfo().running).toBeNull();
-    expect(await bridge.announceLocalRemoteControl('dev-local-1')).toBe(true);
-    expect(announcePayloads[0]).toEqual({
-      device_code: '246813579',
-      tailnet_coord_url: 'http://100.64.0.42:8787',
-      tailnet_relay_url: 'ws://100.64.0.42:8788',
-      public_coord_url: '',
-      public_relay_url: '',
-    });
-    expect(Object.prototype.hasOwnProperty.call(announcePayloads[0], 'host_running')).toBe(false);
-    expect(desktopBridge.systemStatus).not.toHaveBeenCalled();
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      // 1. Cold cache -> running is null, host_running omitted, zero subprocess spawns
+      expect(telemetry.getRemoteControlHostInfo().running).toBeNull();
+      expect(await bridge.announceLocalRemoteControl('dev-local-1')).toBe(true);
+      expect(announcePayloads[0]).toEqual({
+        device_code: '246813579',
+        tailnet_coord_url: 'http://100.64.0.42:8787',
+        tailnet_relay_url: 'ws://100.64.0.42:8788',
+        public_coord_url: '',
+        public_relay_url: '',
+      });
+      expect(Object.prototype.hasOwnProperty.call(announcePayloads[0], 'host_running')).toBe(false);
+      expect(desktopBridge.systemStatus).not.toHaveBeenCalled();
 
-    // 2. Fresh cached snapshot -> running is boolean, host_running included
-    await telemetry.getSnapshot(false);
-    expect(typeof telemetry.getRemoteControlHostInfo().running).toBe('boolean');
-    expect(await bridge.announceLocalRemoteControl('dev-local-1')).toBe(true);
-    expect(announcePayloads[1]).toMatchObject({
-      device_code: '246813579',
-      host_running: false,
-    });
+      // 2. Fresh cached native snapshot -> running is boolean, host_running included
+      await telemetry.getSnapshot(false);
+      expect(typeof telemetry.getRemoteControlHostInfo().running).toBe('boolean');
+      expect(await bridge.announceLocalRemoteControl('dev-local-1')).toBe(true);
+      expect(announcePayloads[1]).toMatchObject({
+        device_code: '246813579',
+        host_running: false,
+      });
 
-    // 3. After 2.5s TTL expires -> running reverts to null and host_running is omitted again
-    vi.advanceTimersByTime(3_000);
-    expect(telemetry.getRemoteControlHostInfo().running).toBeNull();
-    expect(await bridge.announceLocalRemoteControl('dev-local-1')).toBe(true);
-    expect(Object.prototype.hasOwnProperty.call(announcePayloads[2], 'host_running')).toBe(false);
+      // 3. After 2.5s TTL expires -> running reverts to null and host_running is omitted again
+      vi.advanceTimersByTime(3_000);
+      expect(telemetry.getRemoteControlHostInfo().running).toBeNull();
+      expect(await bridge.announceLocalRemoteControl('dev-local-1')).toBe(true);
+      expect(Object.prototype.hasOwnProperty.call(announcePayloads[2], 'host_running')).toBe(false);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+    }
   });
 
   it('preserves tri-state nullable hostRunning across /remote-control/session, pc_control, and POST /v1/remote-control/session', async () => {

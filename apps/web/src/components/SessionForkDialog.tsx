@@ -343,10 +343,7 @@ export function SessionForkDialog({
             return (
               <button
                 key={opt.id}
-                id={combobox.getOptionId(idx)}
-                type="button"
-                role="option"
-                aria-selected={isActive}
+                {...combobox.getOptionProps(idx, { selected: isActive })}
                 data-fork-idx={idx}
                 data-active={isActive ? 'true' : 'false'}
                 className="cmdk-item cmdk-item-with-snippet session-fork-option"

@@ -6,6 +6,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import java.io.IOException
+import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
@@ -45,6 +46,23 @@ internal object AndroidMasterKeySupport {
         }
     }
 
+    internal class SecretBatch internal constructor(
+        private val readBase: (String) -> String?,
+    ) {
+        internal val staged = LinkedHashMap<String, String?>()
+
+        fun get(key: String): String? =
+            if (staged.containsKey(key)) staged[key] else readBase(key)
+
+        fun put(key: String, plaintext: String) {
+            staged[key] = plaintext
+        }
+
+        fun remove(key: String) {
+            staged[key] = null
+        }
+    }
+
     internal class SecretStorage(
         private val keyProvider: () -> SecretKey,
         private val keyResetter: (() -> SecretKey)?,
@@ -54,39 +72,42 @@ internal object AndroidMasterKeySupport {
         private val encrypt: (String, String, SecretKey) -> String,
         private val decrypt: (String, String, SecretKey) -> String,
     ) {
-        internal class BatchScope internal constructor(
-            private val backingGet: (String) -> String?,
-        ) {
-            internal val staged = LinkedHashMap<String, String?>()
-
-            fun get(key: String): String? =
-                if (staged.containsKey(key)) staged[key] else backingGet(key)
-
-            fun put(key: String, plaintext: String) {
-                staged[key] = plaintext
-            }
-
-            fun remove(key: String) {
-                staged[key] = null
-            }
-        }
-
         private val lock = Any()
         // Maps secret key -> (raw AES-GCM ciphertext envelope, decrypted plaintext) for zero-IPC cache hits.
         private val cache = HashMap<String, Pair<String, String>>(16)
         private var recoveryEpoch: Long = 0L
 
         fun put(key: String, plaintext: String) {
-            flushBatch(mapOf(key to plaintext))
+            commitStaged(mapOf(key to plaintext))
         }
 
-        fun <T> commitBatch(block: BatchScope.() -> T): T {
-            val scope = BatchScope(::get)
-            val result = scope.block()
-            if (scope.staged.isNotEmpty()) {
-                flushBatch(scope.staged)
+        fun <T> commitBatch(block: (SecretBatch) -> T): T {
+            val batch = SecretBatch(::get)
+            val result = block(batch)
+            if (batch.staged.isNotEmpty()) {
+                commitStaged(batch.staged)
             }
             return result
+        }
+
+        private fun commitStaged(staged: Map<String, String?>) {
+            val attemptEpoch = synchronized(lock) { recoveryEpoch }
+            val firstSealed = try {
+                sealBatch(staged)
+            } catch (error: Throwable) {
+                if (keyResetter == null || !isRecoverableKeystoreException(error)) throw error
+                recoverAndWriteBatch(staged, attemptEpoch)
+                return
+            }
+            synchronized(lock) {
+                val sealed = if (recoveryEpoch == attemptEpoch) {
+                    firstSealed
+                } else {
+                    sealBatch(staged)
+                }
+                batchWriter(sealed)
+                applyToCacheLocked(staged, sealed)
+            }
         }
 
         fun get(key: String): String? {
@@ -105,6 +126,9 @@ internal object AndroidMasterKeySupport {
                 evictIfUnchanged(key, raw)
                 return null
             } catch (_: IllegalArgumentException) {
+                evictIfUnchanged(key, raw)
+                return null
+            } catch (_: InvalidAlgorithmParameterException) {
                 evictIfUnchanged(key, raw)
                 return null
             } catch (error: Exception) {
@@ -133,68 +157,36 @@ internal object AndroidMasterKeySupport {
         }
 
         fun remove(key: String) {
-            flushBatch(mapOf(key to null))
-        }
-
-        private fun flushBatch(entries: Map<String, String?>) {
-            if (entries.isEmpty()) return
-            if (entries.values.none { it != null }) {
-                synchronized(lock) {
-                    writeAndCacheLocked(entries, entries)
-                }
-                return
-            }
-            val attemptEpoch = synchronized(lock) { recoveryEpoch }
-            val firstSealed = try {
-                encryptBatch(entries, keyProvider)
-            } catch (error: Throwable) {
-                if (keyResetter == null || !isRecoverableKeystoreException(error)) throw error
-                recoverAndWriteBatch(entries, attemptEpoch)
-                return
-            }
             synchronized(lock) {
-                val sealed = if (recoveryEpoch == attemptEpoch) {
-                    firstSealed
-                } else {
-                    val activeKey = keyProvider()
-                    encryptBatch(entries) { activeKey }
-                }
-                writeAndCacheLocked(entries, sealed)
-            }
-        }
-
-        private fun encryptBatch(
-            entries: Map<String, String?>,
-            provideKey: () -> SecretKey,
-        ): LinkedHashMap<String, String?> {
-            val sealed = LinkedHashMap<String, String?>(entries.size)
-            for ((k, plain) in entries) {
-                sealed[k] = if (plain == null) null else encrypt(k, plain, provideKey())
-            }
-            return sealed
-        }
-
-        private fun writeAndCacheLocked(
-            entries: Map<String, String?>,
-            sealed: Map<String, String?>,
-        ) {
-            batchWriter(sealed)
-            for ((k, raw) in sealed) {
-                if (raw == null) {
-                    cache.remove(k)
-                } else {
-                    cache[k] = raw to entries.getValue(k)!!
-                }
+                batchWriter(mapOf(key to null))
+                cache.remove(key)
             }
         }
 
         private fun evictIfUnchanged(key: String, failedRaw: String) {
             synchronized(lock) {
                 if (reader(key) == failedRaw) {
-                    runCatching {
-                        batchWriter(mapOf(key to null))
-                        cache.remove(key)
-                    }
+                    batchWriter(mapOf(key to null))
+                    cache.remove(key)
+                }
+            }
+        }
+
+        private fun sealBatch(staged: Map<String, String?>, overrideKey: SecretKey? = null): LinkedHashMap<String, String?> {
+            val sealed = LinkedHashMap<String, String?>(staged.size)
+            for ((key, plaintext) in staged) {
+                sealed[key] = plaintext?.let { encrypt(key, it, overrideKey ?: keyProvider()) }
+            }
+            return sealed
+        }
+
+        private fun applyToCacheLocked(staged: Map<String, String?>, sealed: Map<String, String?>) {
+            for ((key, plaintext) in staged) {
+                val ciphertext = sealed[key]
+                if (plaintext == null || ciphertext == null) {
+                    cache.remove(key)
+                } else {
+                    cache[key] = ciphertext to plaintext
                 }
             }
         }
@@ -202,22 +194,23 @@ internal object AndroidMasterKeySupport {
         private fun recoverKeyLocked(failedEpoch: Long): SecretKey? {
             if (recoveryEpoch != failedEpoch) return null
             val freshKey = keyResetter!!.invoke()
-            cache.clear()
             clearStore()
+            cache.clear()
             recoveryEpoch += 1
             return freshKey
         }
 
-        private fun recoverAndWriteBatch(entries: Map<String, String?>, failedEpoch: Long) {
+        private fun recoverAndWriteBatch(staged: Map<String, String?>, failedEpoch: Long) {
             synchronized(lock) {
                 val activeKey = recoverKeyLocked(failedEpoch) ?: keyProvider()
-                val sealed = encryptBatch(entries) { activeKey }
-                writeAndCacheLocked(entries, sealed)
+                val sealed = sealBatch(staged, overrideKey = activeKey)
+                batchWriter(sealed)
+                applyToCacheLocked(staged, sealed)
             }
         }
     }
 
-    fun commitSharedPreferencesBatch(prefs: SharedPreferences, entries: Map<String, String?>) {
+    fun commitPreferencesBatch(prefs: SharedPreferences, entries: Map<String, String?>) {
         if (entries.isEmpty()) return
         fun write(values: Map<String, String?>): Boolean {
             val editor = prefs.edit()
@@ -231,10 +224,10 @@ internal object AndroidMasterKeySupport {
         if (!write(previous)) {
             throw IOException("Secure preference write failed and rollback could not be confirmed")
         }
-        throw IOException("Failed to commit ${entries.size} secure preference entries")
+        throw IOException("Failed to commit secure preferences batch (${entries.size} keys)")
     }
 
-    fun clearSharedPreferences(prefs: SharedPreferences) {
+    fun clearPreferences(prefs: SharedPreferences) {
         if (!prefs.edit().clear().commit()) {
             throw IOException("Failed to clear secure preferences")
         }

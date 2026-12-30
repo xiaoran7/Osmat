@@ -191,4 +191,136 @@ class MagpiePayloadNormalizerParityTest {
             0.0001,
         )
     }
+
+    @Test
+    fun acceptsUtcPlusDateOnlyBucketsUpTo14hAndIsoClockSkewUpTo5mWhileRejectingFarFutureEntries() {
+        val utc8MorningNowMs = Instant.parse("2026-12-28T17:00:00Z").toEpochMilli()
+
+        // 1. UTC+8 gateway local morning date-only bucket (2026-12-29 is +7h ahead of 2026-12-28T17:00:00Z)
+        val utc8Payload = buildJsonObject {
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-29")
+                            put("calls", 10)
+                            put("input", 1000)
+                            put("output", 200)
+                            put("cost", 0.5)
+                        },
+                    )
+                },
+            )
+        }
+        val utc8Summary = MagpiePayloadNormalizer.normalizeUsageSummary(utc8Payload, window = "24h", nowMs = utc8MorningNowMs)
+        assertEquals(10L, utc8Summary["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1200L, utc8Summary["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0.5, utc8Summary["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+
+        // 2. UTC+14 exact boundary (+14h accepted, +14h00m01s rejected)
+        val utc14BoundaryNowMs = Instant.parse("2026-12-28T10:00:00Z").toEpochMilli()
+        val utc14Payload = buildJsonObject {
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-29")
+                            put("calls", 4)
+                            put("input", 400)
+                            put("output", 100)
+                            put("cost", 0.2)
+                        },
+                    )
+                },
+            )
+        }
+        val utc14Accepted = MagpiePayloadNormalizer.normalizeUsageSummary(utc14Payload, window = "24h", nowMs = utc14BoundaryNowMs)
+        assertEquals(4L, utc14Accepted["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(500L, utc14Accepted["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0.2, utc14Accepted["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+
+        val utc14Exceeded = MagpiePayloadNormalizer.normalizeUsageSummary(utc14Payload, window = "24h", nowMs = utc14BoundaryNowMs - 1000L)
+        assertEquals(0L, utc14Exceeded["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0L, utc14Exceeded["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0.0, utc14Exceeded["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+
+        // 3. ISO timestamp minor clock lead (+5s and exact +5m accepted, >+5m rejected)
+        val isoClockLeadPayload = buildJsonObject {
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-28T17:00:05Z")
+                            put("calls", 3)
+                            put("input", 300)
+                            put("output", 100)
+                            put("cost", 0.25)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-28T17:05:00Z")
+                            put("calls", 2)
+                            put("input", 200)
+                            put("output", 50)
+                            put("cost", 0.125)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-28T17:05:01Z")
+                            put("calls", 9)
+                            put("input", 900)
+                            put("output", 100)
+                            put("cost", 0.9)
+                        },
+                    )
+                    add(
+                        buildJsonObject {
+                            put("time", "2026-12-28T17:06:00Z")
+                            put("calls", 11)
+                            put("input", 1100)
+                            put("output", 100)
+                            put("cost", 1.1)
+                        },
+                    )
+                },
+            )
+        }
+        val isoSummary = MagpiePayloadNormalizer.normalizeUsageSummary(isoClockLeadPayload, window = "24h", nowMs = utc8MorningNowMs)
+        assertEquals(5L, isoSummary["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(650L, isoSummary["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(0.375, isoSummary["costUsd"]!!.jsonPrimitive.doubleOrNull!!, 0.0001)
+
+        // 4. Unparseable-only series still falls back to top-level totals (parseableCount == 0 -> null)
+        val unparseableFallbackPayload = buildJsonObject {
+            put(
+                "totals",
+                buildJsonObject {
+                    put("requests", 7)
+                    put("input_tokens", 500)
+                    put("output_tokens", 100)
+                },
+            )
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", "not-a-date")
+                            put("calls", 2)
+                            put("input", 100)
+                            put("output", 20)
+                        },
+                    )
+                },
+            )
+        }
+        val fallbackSummary = MagpiePayloadNormalizer.normalizeUsageSummary(unparseableFallbackPayload, window = "24h", nowMs = utc8MorningNowMs)
+        assertEquals(7L, fallbackSummary["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(600L, fallbackSummary["totalTokens"]!!.jsonPrimitive.longOrNull)
+    }
 }

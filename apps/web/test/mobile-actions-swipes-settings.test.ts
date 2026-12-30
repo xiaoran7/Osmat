@@ -251,15 +251,25 @@ describe('@osmat/web mobile remote actions, swipe guards & landscape Settings pa
     }
   });
 
-  it('aligns settings-page.css mobile media query with MOBILE_LAYOUT_QUERY for landscape phones', () => {
-    const cssPath = resolve(import.meta.dirname, '../src/styles/settings-page.css');
-    const css = readFileSync(cssPath, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
-    const mediaMatch = Array.from(css.matchAll(/@media\s+([^{]+)\{([\s\S]*?\n\})/g)).find((m) =>
-      m[2].includes('.settings-md-detail') && m[2].includes('.settings-two-col'),
-    );
-    expect(mediaMatch).toBeDefined();
-    expect(mediaMatch![1].trim().replace(/\s+/g, ' ')).toBe(MOBILE_LAYOUT_QUERY);
-    expect(mediaMatch![2]).toContain('grid-template-columns: 1fr');
-    expect(mediaMatch![2]).not.toMatch(/!\s*important/i);
+  it('aligns settings mobile media queries with MOBILE_LAYOUT_QUERY for landscape phones', () => {
+    const readMediaBlock = (relPath: string, selector: string) => {
+      const cssPath = resolve(import.meta.dirname, relPath);
+      const css = readFileSync(cssPath, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+      return Array.from(css.matchAll(/@media\s+([^{]+)\{([\s\S]*?\n\})/g)).find((m) =>
+        m[2].includes(selector),
+      );
+    };
+
+    const detailMedia = readMediaBlock('../src/styles/remote-modals.css', '.settings-md-detail');
+    expect(detailMedia).toBeDefined();
+    expect(detailMedia![1].trim().replace(/\s+/g, ' ')).toBe(MOBILE_LAYOUT_QUERY);
+    expect(detailMedia![2]).toContain('padding:');
+    expect(detailMedia![2]).not.toMatch(/!\s*important/i);
+
+    const twoColMedia = readMediaBlock('../src/styles/settings-page.css', '.settings-two-col');
+    expect(twoColMedia).toBeDefined();
+    expect(twoColMedia![1].trim().replace(/\s+/g, ' ')).toBe(MOBILE_LAYOUT_QUERY);
+    expect(twoColMedia![2]).toContain('grid-template-columns: 1fr');
+    expect(twoColMedia![2]).not.toMatch(/!\s*important/i);
   });
 });

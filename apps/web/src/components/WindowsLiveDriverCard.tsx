@@ -69,6 +69,8 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
   const windowActionSeqRef = useRef<number>(0);
   const windowActionAbortRef = useRef<AbortController | null>(null);
   const activeHwndsRef = useRef<Set<number>>(new Set());
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
 
   const refreshSnapshot = useCallback(async () => {
     snapshotAbortRef.current?.abort();
@@ -77,7 +79,7 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
     const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
-      const bundle = await fetchDesktopSnapshot(ctrl.signal);
+      const bundle = await fetchDesktopSnapshot(ctrl.signal, localeRef.current);
       if (!mountedRef.current || ctrl.signal.aborted || bundle.aborted || seq !== reqSeqRef.current) {
         return;
       }
@@ -87,6 +89,14 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
       setSource(bundle.source);
       setDriverUnavailable(unavailable);
       if (disconnected) {
+        windowActionSeqRef.current += 1;
+        windowActionAbortRef.current?.abort();
+        windowActionAbortRef.current = null;
+        floorSeqRef.current += 1;
+        floorAbortRef.current?.abort();
+        floorAbortRef.current = null;
+        setBusyHwnd(null);
+        setFloorBusy(false);
         const customReason = unavailable
           && bundle.hostStatus?.error
           && !/crates\/win-driver|osmat-win-driver/i.test(bundle.hostStatus.error)
@@ -161,7 +171,7 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
     const seq = ++floorSeqRef.current;
     setFloorBusy(true);
     try {
-      const outcome = await verifyDesktopFloorJob(ctrl.signal);
+      const outcome = await verifyDesktopFloorJob(ctrl.signal, locale);
       if (!mountedRef.current || ctrl.signal.aborted || seq !== floorSeqRef.current) return;
       setFloorReceipt(outcome.result);
     } finally {
@@ -178,7 +188,7 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
     const seq = ++windowActionSeqRef.current;
     setBusyHwnd(win.hwnd);
     try {
-      const data = await inspectDesktopWindowUia(win, ctrl.signal);
+      const data = await inspectDesktopWindowUia(win, ctrl.signal, locale);
       if (
         !mountedRef.current ||
         ctrl.signal.aborted ||
@@ -202,7 +212,7 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
     const seq = ++windowActionSeqRef.current;
     setBusyHwnd(win.hwnd);
     try {
-      const data = await captureDesktopWindowPrint(win, ctrl.signal);
+      const data = await captureDesktopWindowPrint(win, ctrl.signal, locale);
       if (
         !mountedRef.current ||
         ctrl.signal.aborted ||
@@ -224,9 +234,9 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
     refreshError === null
       ? ''
       : (refreshError || (driverUnavailable ? m.winDriverNotReadyCached : m.winDisconnectedCached));
+  const isDriverDisconnected = source === 'disconnected' || driverUnavailable;
   const isStatusError =
-    source === 'disconnected' ||
-    driverUnavailable ||
+    isDriverDisconnected ||
     hostStatus?.driverAvailable === false ||
     Boolean(windowsErrorText);
   const hasCachedDiagnostics = sampledAt !== null || windows.length > 0 || receipt !== null || floorReceipt !== null;
@@ -373,11 +383,11 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
                     <td>
                       {win.gateAllowed ? (
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                          <button type="button" className="btn btn-compact btn-subtle" disabled={rowBusy} onClick={() => void handleInspectUia(win)}>
+                          <button type="button" className="btn btn-compact btn-subtle" disabled={rowBusy || isDriverDisconnected} onClick={() => void handleInspectUia(win)}>
                             <IconLayers size={13} />
                             <span>{m.winInspectBtn}</span>
                           </button>
-                          <button type="button" className="btn btn-compact btn-subtle" disabled={rowBusy} onClick={() => void handleCaptureWindow(win)}>
+                          <button type="button" className="btn btn-compact btn-subtle" disabled={rowBusy || isDriverDisconnected} onClick={() => void handleCaptureWindow(win)}>
                             <IconMonitor size={13} />
                             <span>{m.winCaptureBtn}</span>
                           </button>
@@ -464,11 +474,11 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
           <div className="workspace-body">
             <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                <span className="pill pill-ok">{hostStatus.dpiAwareness}</span>
+                <span className={`pill ${isDriverDisconnected ? 'pill-warn' : 'pill-ok'}`}>{hostStatus.dpiAwareness}</span>
                 <span className="pill tabular">{m.winSelfSetPids(hostStatus.selfSetPids.length)}</span>
                 {floorReceipt ? (
                   floorReceipt.ok === true ? (
-                    <span className={`pill tabular ${floorReceipt.survivingProcessesAfterClose === 0 ? 'pill-ok' : 'pill-danger'}`}>
+                    <span className={`pill tabular ${floorReceipt.survivingProcessesAfterClose === 0 ? (isDriverDisconnected ? 'pill-warn' : 'pill-ok') : 'pill-danger'}`}>
                       {m.winSurvivingProcs(floorReceipt.survivingProcessesAfterClose)}
                     </span>
                   ) : (
@@ -479,7 +489,7 @@ export function WindowsLiveDriverCard({ hostPlatform, open = true }: { hostPlatf
                   )
                 ) : null}
               </div>
-              <button type="button" className="btn btn-compact btn-subtle" disabled={floorBusy} onClick={() => void handleFloorJobVerify()}>
+              <button type="button" className="btn btn-compact btn-subtle" disabled={floorBusy || isDriverDisconnected} onClick={() => void handleFloorJobVerify()}>
                 <IconPlay size={13} />
                 <span>{floorBusy ? m.winVerifying : m.winVerifyZeroOrphan}</span>
               </button>

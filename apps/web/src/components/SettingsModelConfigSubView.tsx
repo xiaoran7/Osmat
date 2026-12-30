@@ -25,6 +25,14 @@ import {
   type ModelProviderProfile,
 } from '../state/modelProviderProfiles';
 import {
+  buildApiKeyEntryPatches,
+  createEmptyDraftApiKeyEntry,
+  inspectDraftKeyPoolPresence,
+  resolveFirstEnabledDraftKey,
+  toDraftApiKeyEntries,
+  type DraftApiKeyEntry,
+} from '../state/modelProviderKeyPool';
+import {
   createModelProbeGuard,
   isMaskedApiKeyPlaceholder,
   probeEndpointModels,
@@ -32,11 +40,12 @@ import {
 import type { OsmatProductStore } from '../types/product';
 import { CdsSelect, type CdsSelectOption } from './CdsSelect';
 import { GenerationParamsFields } from './GenerationParamsFields';
-import { IconAlertFence, IconCheck, IconEye, IconEyeOff, IconPlug, IconRefresh } from './Icons';
+import { IconAlertFence, IconCheck, IconPlug, IconRefresh } from './Icons';
 import { DetailTitle } from './DetailTitle';
 import { ModelProviderProfileBar } from './ModelProviderProfileBar';
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { ModalDialog, SettingsSection } from './Primitives';
+import { SettingsProviderApiKeyPool } from './SettingsProviderApiKeyPool';
 
 export function SettingsModelConfigSubView({
   store,
@@ -77,12 +86,14 @@ export function SettingsModelConfigSubView({
     initialActiveProfile?.baseUrl ?? store.settings.upstreamBaseUrl,
   );
   const [upstreamUrlDirty, setUpstreamUrlDirty] = useState<boolean>(false);
-  const [upstreamKeyDraft, setUpstreamKeyDraft] = useState<string>(
-    initialActiveProfile?.apiKey ?? store.settings.upstreamApiKey ?? '',
+  const [apiKeysDraft, setApiKeysDraft] = useState<DraftApiKeyEntry[]>(() =>
+    toDraftApiKeyEntries(initialActiveProfile ?? {
+      apiKey: store.settings.upstreamApiKey ?? '',
+      hasApiKey: store.settings.hasUpstreamApiKey,
+      apiKeyMasked: store.settings.upstreamApiKeyMasked,
+    }),
   );
-  const [apiKeyDirty, setApiKeyDirty] = useState<boolean>(false);
-  const [clearStoredKey, setClearStoredKey] = useState<boolean>(false);
-  const [showDraftKey, setShowDraftKey] = useState<boolean>(false);
+  const [apiKeysDirty, setApiKeysDirty] = useState<boolean>(false);
   const [probedModels, setProbedModels] = useState<ModelDescriptor[] | null>(null);
   const [probingModels, setProbingModels] = useState<boolean>(false);
   const [testingConn, setTestingConn] = useState<boolean>(false);
@@ -126,10 +137,8 @@ export function SettingsModelConfigSubView({
     setProfileNameDirty(false);
     setUpstreamUrlDraft(profile?.baseUrl ?? '');
     setUpstreamUrlDirty(false);
-    setUpstreamKeyDraft(profile?.apiKey ?? '');
-    setApiKeyDirty(false);
-    setClearStoredKey(false);
-    setShowDraftKey(false);
+    setApiKeysDraft(toDraftApiKeyEntries(asNew ? null : profile));
+    setApiKeysDirty(false);
     setDefaultModelDraft(profile?.defaultModelId ?? '');
     setDefaultModelDirty(false);
     setGenerationParamsDraft(profile?.generationParams);
@@ -159,7 +168,7 @@ export function SettingsModelConfigSubView({
     }
     if (!profileNameDirty) setProfileNameDraft(target.name);
     if (!upstreamUrlDirty) setUpstreamUrlDraft(target.baseUrl);
-    if (!apiKeyDirty && !clearStoredKey) setUpstreamKeyDraft(target.apiKey || '');
+    if (!apiKeysDirty) setApiKeysDraft(toDraftApiKeyEntries(target));
     if (!defaultModelDirty) setDefaultModelDraft(target.defaultModelId);
     if (!generationParamsDirty) setGenerationParamsDraft(target.generationParams);
   }, [
@@ -169,15 +178,14 @@ export function SettingsModelConfigSubView({
     activeProfileId,
     profileNameDirty,
     upstreamUrlDirty,
-    apiKeyDirty,
-    clearStoredKey,
+    apiKeysDirty,
     defaultModelDirty,
     generationParamsDirty,
   ]);
 
   const effectiveHasStoredKey = isNewDraft
     ? false
-    : (editingSavedProfile?.hasApiKey ?? store.settings.hasUpstreamApiKey ?? false);
+    : Boolean(editingSavedProfile?.hasApiKey || editingSavedProfile?.apiKeys?.some((k) => k.hasKey) || store.settings.hasUpstreamApiKey);
   const effectiveMaskedKey = isNewDraft
     ? ''
     : (editingSavedProfile?.apiKeyMasked ?? store.settings.upstreamApiKeyMasked ?? '');
@@ -322,9 +330,8 @@ export function SettingsModelConfigSubView({
     const nextPreset = getModelProviderPreset(nextPresetId);
     invalidateProbe();
     setPresetId(nextPresetId);
-    setUpstreamKeyDraft('');
-    setApiKeyDirty(true);
-    setShowDraftKey(false);
+    setApiKeysDraft([createEmptyDraftApiKeyEntry()]);
+    setApiKeysDirty(true);
     setDefaultModelDraft('');
     setDefaultModelDirty(true);
     if (nextPreset.defaultBaseUrl) {
@@ -342,10 +349,12 @@ export function SettingsModelConfigSubView({
     setProbingModels(true);
     setTestingConn(false);
     try {
+      const firstDraftKey = resolveFirstEnabledDraftKey(apiKeysDraft);
+      const { allCleared } = inspectDraftKeyPoolPresence(apiKeysDraft, isMaskedApiKeyPlaceholder);
       const outcome = await probeEndpointModels({
         baseUrl: upstreamUrlDraft.trim(),
-        apiKey: clearStoredKey ? '' : upstreamKeyDraft.trim(),
-        clearApiKey: clearStoredKey || (isNewDraft && !upstreamKeyDraft.trim()),
+        apiKey: allCleared ? '' : firstDraftKey,
+        clearApiKey: allCleared || (isNewDraft && !firstDraftKey),
         savedMaskedKey: effectiveMaskedKey,
         profileId: !isNewDraft ? editingProfileId : undefined,
         signal,
@@ -379,10 +388,12 @@ export function SettingsModelConfigSubView({
     setProbingModels(false);
     setConnTestResult(null);
     try {
+      const firstDraftKey = resolveFirstEnabledDraftKey(apiKeysDraft);
+      const { allCleared } = inspectDraftKeyPoolPresence(apiKeysDraft, isMaskedApiKeyPlaceholder);
       const result = await testModelProviderConnection({
         baseUrl: upstreamUrlDraft.trim(),
-        apiKey: clearStoredKey ? '' : upstreamKeyDraft.trim(),
-        clearApiKey: clearStoredKey || (isNewDraft && !upstreamKeyDraft.trim()),
+        apiKey: allCleared ? '' : firstDraftKey,
+        clearApiKey: allCleared || (isNewDraft && !firstDraftKey),
         savedMaskedKey: effectiveMaskedKey,
         profileId: !isNewDraft ? editingProfileId : undefined,
         apiKeyOptional: currentPreset.apiKeyOptional,
@@ -408,18 +419,19 @@ export function SettingsModelConfigSubView({
     e.preventDefault();
     if (busyRef.current) return;
     const trimmedUrl = upstreamUrlDraft.trim();
-    const trimmedKey = upstreamKeyDraft.trim();
     const trimmedModel = defaultModelDraft.trim();
     const trimmedName = profileNameDraft.trim() || getPresetDisplayName(currentPreset, isEn);
-    const shouldSaveKey =
-      apiKeyDirty && trimmedKey.length > 0 && !isMaskedApiKeyPlaceholder(trimmedKey, effectiveMaskedKey);
+    const keyPresence = inspectDraftKeyPoolPresence(apiKeysDraft, isMaskedApiKeyPlaceholder);
+    const apiKeyPatches = buildApiKeyEntryPatches(apiKeysDraft, isMaskedApiKeyPlaceholder);
+    const firstExplicitKey = resolveFirstEnabledDraftKey(apiKeysDraft);
+    const clearAllKeys = keyPresence.allCleared;
 
     const originIssue = checkProfileSaveOriginBinding({
       baseUrl: trimmedUrl,
       previousBaseUrl: editingSavedProfile?.baseUrl,
-      hasExplicitNewKey: shouldSaveKey,
-      hasStoredKey: effectiveHasStoredKey,
-      clearStoredKey,
+      hasExplicitNewKey: keyPresence.hasExplicitNewKey,
+      hasStoredKey: keyPresence.hasStoredKey || effectiveHasStoredKey,
+      clearStoredKey: clearAllKeys,
     });
     if (originIssue === 'missing_origin_for_key') {
       pushUniqueToast(
@@ -440,15 +452,15 @@ export function SettingsModelConfigSubView({
     busyRef.current = true;
     setBusy(true);
     try {
-      const keepStoredKey = !clearStoredKey && !shouldSaveKey && originIssue !== 'origin_changed_key_not_reused';
+      const keepStoredKey = !clearAllKeys && originIssue !== 'origin_changed_key_not_reused';
       const updatedEntry: ModelProviderProfile = {
         id: targetId,
         name: trimmedName,
         presetId,
         baseUrl: trimmedUrl,
-        apiKey: clearStoredKey ? '' : shouldSaveKey ? trimmedKey : keepStoredKey ? (editingSavedProfile?.apiKey ?? '') : '',
-        hasApiKey: clearStoredKey ? false : shouldSaveKey ? true : keepStoredKey ? effectiveHasStoredKey : false,
-        apiKeyMasked: clearStoredKey ? '' : keepStoredKey ? effectiveMaskedKey : '',
+        apiKey: clearAllKeys ? '' : firstExplicitKey || (keepStoredKey ? (editingSavedProfile?.apiKey ?? '') : ''),
+        hasApiKey: clearAllKeys ? false : Boolean(firstExplicitKey || (keepStoredKey && effectiveHasStoredKey)),
+        apiKeyMasked: clearAllKeys ? '' : keepStoredKey ? effectiveMaskedKey : '',
         defaultModelId: trimmedModel,
         ...(generationParamsDraft ? { generationParams: generationParamsDraft } : {}),
       };
@@ -457,18 +469,21 @@ export function SettingsModelConfigSubView({
         ? savedProfiles.map((p) => (p.id === targetId ? updatedEntry : p))
         : [...savedProfiles, updatedEntry];
 
-      const keyOverrides = new Map<string, { apiKey?: string; clearApiKey?: boolean }>();
-      if (clearStoredKey) keyOverrides.set(targetId, { clearApiKey: true });
-      else if (shouldSaveKey) keyOverrides.set(targetId, { apiKey: trimmedKey });
+      const keyOverrides = new Map<string, { apiKey?: string; apiKeys?: typeof apiKeyPatches; clearApiKey?: boolean }>();
+      if (clearAllKeys) {
+        keyOverrides.set(targetId, { clearApiKey: true, apiKeys: [] });
+      } else {
+        keyOverrides.set(targetId, { apiKeys: apiKeyPatches });
+      }
 
       const saved = await store.updateSettings({
         modelProfiles: toProfilePatches(nextList, keyOverrides),
         activeModelProfileId: targetId,
         upstreamBaseUrl: trimmedUrl,
-        ...(clearStoredKey
+        ...(clearAllKeys
           ? { clearUpstreamApiKey: true }
-          : shouldSaveKey
-            ? { upstreamApiKey: trimmedKey }
+          : firstExplicitKey
+            ? { upstreamApiKey: firstExplicitKey }
             : {}),
         defaultModelId: trimmedModel,
       });
@@ -477,16 +492,14 @@ export function SettingsModelConfigSubView({
       setEditingProfileId(targetId);
       setProfileNameDirty(false);
       setUpstreamUrlDirty(false);
-      setApiKeyDirty(false);
-      setClearStoredKey(false);
-      setShowDraftKey(false);
+      setApiKeysDirty(false);
       setDefaultModelDirty(false);
       setGenerationParamsDirty(false);
       await syncAfterSettingsSave(trimmedModel);
       if (originIssue === 'origin_changed_key_not_reused') {
         pushUniqueToast(
           isEn
-            ? 'Endpoint origin changed; previous API key was not reused. Re-enter credentials if required.'
+            ? 'Endpoint origin changed; previous API keys were not reused. Re-enter credentials if required.'
             : '接口地址来源已变更或无法校验，原已存密钥未自动复用；如需鉴权请重新提供凭据。',
         );
       }
@@ -557,72 +570,19 @@ export function SettingsModelConfigSubView({
             </div>
           </div>
 
-          <div className="settings-form-field">
-            <div className="settings-field-row-head">
-              <label htmlFor={`${baseId}-up-key`}>
-                {currentPreset.apiKeyOptional
-                  ? (isEn ? 'API Key (Optional)' : '访问密钥 (可选)')
-                  : (isEn ? 'API Key' : '访问密钥 (API Key)')}
-              </label>
-              <div className="model-profile-actions">
-                {upstreamKeyDraft.length > 0 ? (
-                  <button
-                    type="button"
-                    className="remote-card-mini-copy"
-                    aria-label={showDraftKey ? (isEn ? 'Hide API key' : '隐藏密钥') : (isEn ? 'Show API key' : '显示密钥')}
-                    onClick={() => setShowDraftKey((prev) => !prev)}
-                  >
-                    {showDraftKey ? <IconEyeOff size={12} /> : <IconEye size={12} />}
-                    <span>{showDraftKey ? (isEn ? 'Hide' : '隐藏') : (isEn ? 'Show' : '显示')}</span>
-                  </button>
-                ) : null}
-                {effectiveHasStoredKey && !clearStoredKey ? (
-                  <button
-                    type="button"
-                    className="remote-card-mini-copy"
-                    onClick={() => {
-                      invalidateProbe();
-                      setClearStoredKey(true);
-                      setUpstreamKeyDraft('');
-                      setApiKeyDirty(false);
-                    }}
-                  >
-                    <span>{isEn ? 'Clear Saved Key' : '清除已存密钥'}</span>
-                  </button>
-                ) : null}
-              </div>
-            </div>
-            <div className="field-shell">
-              <input
-                id={`${baseId}-up-key`}
-                type={showDraftKey ? 'text' : 'password'}
-                className="field-input mono"
-                placeholder={
-                  clearStoredKey
-                    ? (isEn ? 'Will clear stored key on save' : '保存后将清除已存密钥')
-                    : effectiveHasStoredKey
-                      ? (editingSavedProfile && !hasSameProfileOrigin(editingSavedProfile.baseUrl, upstreamUrlDraft)
-                        ? (isEn
-                          ? 'Endpoint origin changed or invalid; re-enter API key if required'
-                          : '接口来源已变更或地址无效，原密钥不会复用，如需鉴权请重新输入')
-                        : (isEn
-                          ? `Saved (${effectiveMaskedKey || '\u2022\u2022\u2022\u2022'}); leave blank to keep`
-                          : `已保存（${effectiveMaskedKey || '\u2022\u2022\u2022\u2022'}），留空保持不变`))
-                      : currentPreset.apiKeyOptional
-                        ? (isEn ? 'Optional for local provider; leave blank if not required' : '本地服务通常无需密钥，可留空')
-                        : (isEn ? 'Stored locally; masked by default' : '本地加密保存，默认掩码显示')
-                }
-                autoComplete="off"
-                value={upstreamKeyDraft}
-                onChange={(e) => {
-                  invalidateProbe();
-                  setUpstreamKeyDraft(e.target.value);
-                  setApiKeyDirty(true);
-                  if (e.target.value.trim()) setClearStoredKey(false);
-                }}
-              />
-            </div>
-          </div>
+          <SettingsProviderApiKeyPool
+            baseId={`${baseId}-pool`}
+            entries={apiKeysDraft}
+            apiKeyOptional={Boolean(currentPreset.apiKeyOptional)}
+            originChanged={Boolean(editingSavedProfile && !hasSameProfileOrigin(editingSavedProfile.baseUrl, upstreamUrlDraft))}
+            busy={busy}
+            isEn={isEn}
+            onChange={(nextEntries) => {
+              invalidateProbe();
+              setApiKeysDraft(nextEntries);
+              setApiKeysDirty(true);
+            }}
+          />
 
           <div className="settings-form-field">
             <div className="settings-field-row-head">

@@ -24,6 +24,7 @@ import {
 } from './gateway-adapter-resolver.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { createServerHostToolHandlers } from './production-executors.js';
+import { createServerHookRunner } from './hooks-runner.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, readJsonBody, sendJson } from './routes-v2.js';
 import { normalizeCreateRunInput, type OsmatHubStore } from './store.js';
@@ -105,148 +106,194 @@ export async function handleLiveRunBody(
       ? body.apiKey.replace(/[\r\n]+/g, '').trim()
       : (allowStoredLiveKey ? effectiveDiy.liveApiKey.replace(/[\r\n]+/g, '').trim() : '');
 
-  let model = builtinCatalog.find((m) => m.id === input.requestedModelId);
-  if (!model && endpointBase) {
-    const discovery = await discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl, {
-      skipEnvFallback: !allowFallbackMagpie,
-    });
-    model = discovery.models.find((m) => m.id === input.requestedModelId);
-  }
-  if (!model) {
-    model = classifyModel(
-      { id: input.requestedModelId },
-      effectiveDiy.tierOverrides[input.requestedModelId],
-    );
-  }
-
-  const baseProfile = analyzeTaskPrompt(input.prompt, input.targetSurface);
-  const taskProfile = input.hasVisualInput ? { ...baseProfile, hasVisualInput: true } : baseProfile;
-  const decision = routeTaskAndModel(model, taskProfile, effectiveDiy, input.harnessMode);
-
-  const priorEntries =
-    body.continueSession === true
-      ? store
-          .listRuns()
-          .filter((r) => r.sessionId === input.sessionId)
-          .flatMap((r) => r.entries)
-      : undefined;
-
-  const runId = store.createRunId();
-  const createdAt = new Date().toISOString();
-  const maxTurns =
-    typeof body.maxTurns === 'number' && Number.isFinite(body.maxTurns)
-      ? Math.max(1, Math.min(20, Math.floor(body.maxTurns)))
-      : undefined;
-
-  const hostHandlers =
-    'listFilePaths' in options.workspace
-      ? createServerHostToolHandlers({
-          workspace: options.workspace as NodeWorkspaceOperations,
-          desktopBridge: options.desktopBridge,
-          sessionId: input.sessionId,
-          skipAdbProbe: options.skipAdbProbe,
-          adbBinPath: options.adbBinPath,
-          adbRunner: options.adbRunner,
-          fetchImpl: options.fetchImpl,
-        })
-      : undefined;
-
-  const loopRes = await runAdaptiveAgentLoop({
-    prompt: input.prompt,
-    sessionId: input.sessionId,
-    runId,
-    model,
-    decision,
-    diy: effectiveDiy,
-    streamTurn: options.streamTurnOverride ?? streamWireModelTurn,
-    workspace: options.workspace,
-    hostHandlers,
-    codemodeRunner: (code, cmOpts) =>
-      executeQuickJsWasiCodemode(code, { ...cmOpts, workspace: options.workspace }),
-    endpointBase,
-    apiKey,
-    maxTurns,
-    priorEntries,
-    onEntry: (entry) => store.publishEvent('run.entry', { runId, sessionId: input.sessionId, entry }),
-    onStreamDelta: (delta) =>
-      store.publishTransientEvent('run.delta', { runId, sessionId: input.sessionId, ...delta }),
-  });
-
-  let liveRouteProvider = loopRes.resolvedProvider || model.provider;
-  let liveRouteModel = loopRes.resolvedModel || model.id;
-  let liveRouteHops: Array<{ candidate: string; status: 'selected'; latencyMs: number }> = [];
-  if (loopRes.usedLiveWire && endpointBase) {
-    try {
-      const probeClient = new MagpieCloudClient({
-        baseUrl: endpointBase,
-        apiKey,
-        timeoutMs: 1_200,
-        maxRetries: 0,
-        fetchImpl: createProxyAwareServerFetch(options.fetchImpl),
-      });
-      const realRoute = await probeClient.getSessionRoute(input.sessionId);
-      if (realRoute.provider) liveRouteProvider = realRoute.provider;
-      if (realRoute.model) liveRouteModel = realRoute.model;
-      if (realRoute.provider || realRoute.account) {
-        liveRouteHops = [
-          {
-            candidate: `${realRoute.provider || liveRouteProvider}${realRoute.account ? `/${realRoute.account}` : ''}`,
-            status: 'selected',
-            latencyMs: loopRes.ttftMs > 0 ? loopRes.ttftMs : 0,
-          },
-        ];
-      }
-    } catch {
-      // Non-Magpie OpenAI/Anthropic upstream or unreachable route probe — record honest empty hops + wire model/provider.
-    }
-  }
-  const magpieRoute = {
-    sessionId: input.sessionId.trim() || 'osmat_sess_default',
-    askedModel: model.id,
-    resolvedModel: liveRouteModel,
-    resolvedProvider: liveRouteProvider,
-    hops: liveRouteHops,
-    ttftMs: loopRes.ttftMs > 0 ? loopRes.ttftMs : 0,
-    cacheAffinityHit: loopRes.totalUsage.cacheReadTokens > 0,
-    mountedMcpRelays: [] as string[],
+  const controller = new AbortController();
+  const isDisconnected = (): boolean =>
+    controller.signal.aborted || res.destroyed || res.writableEnded;
+  const onClose = (): void => {
+    if (!res.writableEnded) controller.abort();
   };
+  if (res.destroyed && !res.writableEnded) controller.abort();
+  else res.once('close', onClose);
 
-  const stored = store.saveRun({
-    runId,
-    sessionId: input.sessionId,
-    clientId: input.clientId,
-    clientRunId: input.clientRunId,
-    payloadSha256: idem.payloadSha256,
-    status: loopRes.ok ? 'completed' : 'failed',
-    createdAt,
-    updatedAt: new Date().toISOString(),
-    prompt: input.prompt,
-    modelId: model.id,
-    taskProfile,
-    decision,
-    magpieRoute,
-    entries: loopRes.entries,
-  });
+  try {
+    let model = builtinCatalog.find((m) => m.id === input.requestedModelId);
+    if (!model && endpointBase) {
+      const discovery = await discoverMagpieModelsReadOnly(store, endpointBase, apiKey, options.fetchImpl, {
+        skipEnvFallback: !allowFallbackMagpie,
+      });
+      if (isDisconnected()) return;
+      model = discovery.models.find((m) => m.id === input.requestedModelId);
+    }
+    if (isDisconnected()) return;
+    if (!model) {
+      model = classifyModel(
+        { id: input.requestedModelId },
+        effectiveDiy.tierOverrides[input.requestedModelId],
+      );
+    }
 
-  const workspaceFiles = await options.workspace.listFiles('', { includeLineCounts: false });
-  sendJson(
-    res,
-    200,
-    {
-      ...loopRes,
-      ...stored,
-      ok: loopRes.ok,
-      idempotentReplay: false,
-      usedLiveApi: loopRes.usedLiveWire,
-      usedLiveWire: loopRes.usedLiveWire,
-      loop: loopRes,
-      result: loopRes,
-      liveResult: loopRes,
-      run: stored,
-      workspaceFiles,
-    },
-    { 'X-Osmat-Idempotent-Replay': 'false' },
-  );
+    const baseProfile = analyzeTaskPrompt(input.prompt, input.targetSurface);
+    const taskProfile = input.hasVisualInput ? { ...baseProfile, hasVisualInput: true } : baseProfile;
+    const decision = routeTaskAndModel(model, taskProfile, effectiveDiy, input.harnessMode);
+
+    const priorEntries =
+      body.continueSession === true
+        ? store
+            .listRuns()
+            .filter((r) => r.sessionId === input.sessionId)
+            .flatMap((r) => r.entries)
+        : undefined;
+
+    const runId = store.createRunId();
+    const createdAt = new Date().toISOString();
+    const maxTurns =
+      typeof body.maxTurns === 'number' && Number.isFinite(body.maxTurns)
+        ? Math.max(1, Math.min(20, Math.floor(body.maxTurns)))
+        : undefined;
+
+    const hostHandlers =
+      'listFilePaths' in options.workspace
+        ? createServerHostToolHandlers({
+            workspace: options.workspace as NodeWorkspaceOperations,
+            desktopBridge: options.desktopBridge,
+            sessionId: input.sessionId,
+            skipAdbProbe: options.skipAdbProbe,
+            adbBinPath: options.adbBinPath,
+            adbRunner: options.adbRunner,
+            fetchImpl: options.fetchImpl,
+          })
+        : undefined;
+
+    let loopRes: Awaited<ReturnType<typeof runAdaptiveAgentLoop>>;
+    try {
+      loopRes = await runAdaptiveAgentLoop({
+        prompt: input.prompt,
+        sessionId: input.sessionId,
+        runId,
+        model,
+        decision,
+        diy: effectiveDiy,
+        streamTurn: options.streamTurnOverride ?? streamWireModelTurn,
+        workspace: options.workspace,
+        hostHandlers,
+        hookRunner: createServerHookRunner({ workspaceRoot: options.workspace.rootDir }),
+        codemodeRunner: (code, cmOpts) =>
+          executeQuickJsWasiCodemode(code, {
+            ...cmOpts,
+            workspace: options.workspace,
+            productionOnly: true,
+            signal: cmOpts?.signal ?? controller.signal,
+            hostHandlers: cmOpts?.hostHandlers ?? hostHandlers,
+            sessionId: cmOpts?.sessionId ?? input.sessionId,
+          }),
+        endpointBase,
+        apiKey,
+        maxTurns,
+        priorEntries,
+        signal: controller.signal,
+        onEntry: (entry) => store.publishEvent('run.entry', { runId, sessionId: input.sessionId, entry }),
+        onStreamDelta: (delta) =>
+          store.publishTransientEvent('run.delta', { runId, sessionId: input.sessionId, ...delta }),
+      });
+    } catch (err) {
+      if (isDisconnected()) return;
+      throw err;
+    }
+
+    if (isDisconnected()) return;
+
+    let liveRouteProvider = loopRes.resolvedProvider || model.provider;
+    let liveRouteModel = loopRes.resolvedModel || model.id;
+    let liveRouteHops: Array<{ candidate: string; status: 'selected'; latencyMs: number }> = [];
+    const activeMagpieConnection =
+      loopRes.usedLiveWire && endpointBase && options.magpieLifecycle?.isEnabled()
+        ? options.magpieLifecycle.getAdapterIfInstalled()?.resolveEffectiveConnection()
+        : undefined;
+    const shouldProbeMagpieRoute = Boolean(
+      activeMagpieConnection?.originBound &&
+        activeMagpieConnection.baseUrl &&
+        hasSameUrlOrigin(endpointBase, activeMagpieConnection.baseUrl),
+    );
+    if (shouldProbeMagpieRoute) {
+      try {
+        const probeClient = new MagpieCloudClient({
+          baseUrl: endpointBase,
+          apiKey,
+          timeoutMs: 1_200,
+          maxRetries: 0,
+          fetchImpl: createProxyAwareServerFetch(options.fetchImpl),
+        });
+        const realRoute = await probeClient.getSessionRoute(input.sessionId);
+        if (realRoute.provider) liveRouteProvider = realRoute.provider;
+        if (realRoute.model) liveRouteModel = realRoute.model;
+        if (realRoute.provider || realRoute.account) {
+          liveRouteHops = [
+            {
+              candidate: `${realRoute.provider || liveRouteProvider}${realRoute.account ? `/${realRoute.account}` : ''}`,
+              status: 'selected',
+              latencyMs: loopRes.ttftMs > 0 ? loopRes.ttftMs : 0,
+            },
+          ];
+        }
+      } catch {
+        // Non-Magpie OpenAI/Anthropic upstream or unreachable route probe — record honest empty hops + wire model/provider.
+      }
+    }
+
+    if (isDisconnected()) return;
+
+    const magpieRoute = {
+      sessionId: input.sessionId.trim() || 'osmat_sess_default',
+      askedModel: model.id,
+      resolvedModel: liveRouteModel,
+      resolvedProvider: liveRouteProvider,
+      hops: liveRouteHops,
+      ttftMs: loopRes.ttftMs > 0 ? loopRes.ttftMs : 0,
+      cacheAffinityHit: loopRes.totalUsage.cacheReadTokens > 0,
+      mountedMcpRelays: [] as string[],
+    };
+
+    const stored = store.saveRun({
+      runId,
+      sessionId: input.sessionId,
+      clientId: input.clientId,
+      clientRunId: input.clientRunId,
+      payloadSha256: idem.payloadSha256,
+      status: loopRes.ok ? 'completed' : 'failed',
+      createdAt,
+      updatedAt: new Date().toISOString(),
+      prompt: input.prompt,
+      modelId: model.id,
+      taskProfile,
+      decision,
+      magpieRoute,
+      entries: loopRes.entries,
+    });
+
+    const workspaceFiles = await options.workspace.listFiles('', { includeLineCounts: false });
+    if (isDisconnected()) return;
+
+    sendJson(
+      res,
+      200,
+      {
+        ...loopRes,
+        ...stored,
+        ok: loopRes.ok,
+        idempotentReplay: false,
+        usedLiveApi: loopRes.usedLiveWire,
+        usedLiveWire: loopRes.usedLiveWire,
+        loop: loopRes,
+        result: loopRes,
+        liveResult: loopRes,
+        run: stored,
+        workspaceFiles,
+      },
+      { 'X-Osmat-Idempotent-Replay': 'false' },
+    );
+  } finally {
+    res.off('close', onClose);
+  }
 }
 
 export async function handleOsmatM1Route(

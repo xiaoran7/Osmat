@@ -11,9 +11,12 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.net.SocketTimeoutException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Callable
 import java.util.concurrent.ExecutionException
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -28,12 +31,39 @@ import java.util.concurrent.atomic.AtomicReference
  */
 internal object AgentHubStatusProbe {
     const val STATUS_PROBE_TIMEOUT_MS = 2_500
+    internal const val MAX_CONCURRENT_PROBES = 4
+    private const val MAX_QUEUED_PROBES = 8
     private const val STATUS_PROBE_PATH = "/v3/remote/sessions"
     private val ERROR_CODE_REGEX = Regex("^\\w{1,64}$")
 
     private val workerSeq = AtomicInteger(0)
-    private val probeExecutor = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "osmat-status-probe-${workerSeq.incrementAndGet()}").apply { isDaemon = true }
+    private val abortWorkerSeq = AtomicInteger(0)
+
+    private fun daemonThreadFactory(prefix: String, seq: AtomicInteger): ThreadFactory = ThreadFactory { runnable ->
+        Thread(runnable, "$prefix-${seq.incrementAndGet()}").apply { isDaemon = true }
+    }
+
+    private val probeExecutor = ThreadPoolExecutor(
+        MAX_CONCURRENT_PROBES,
+        MAX_CONCURRENT_PROBES,
+        30L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(MAX_QUEUED_PROBES),
+        daemonThreadFactory("osmat-status-probe", workerSeq),
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
+
+    private val abortExecutor = ThreadPoolExecutor(
+        1,
+        2,
+        15L,
+        TimeUnit.SECONDS,
+        ArrayBlockingQueue(16),
+        daemonThreadFactory("osmat-status-abort", abortWorkerSeq),
+        ThreadPoolExecutor.CallerRunsPolicy(),
+    ).apply {
+        allowCoreThreadTimeOut(true)
     }
 
     data class StatusProbeResult(
@@ -46,6 +76,7 @@ internal object AgentHubStatusProbe {
         json: Json,
         nowEpochMs: Long = System.currentTimeMillis(),
         totalTimeoutMs: Long = STATUS_PROBE_TIMEOUT_MS.toLong(),
+        accountGenerationProvider: (() -> Long)? = null,
         executeProbe: (
             path: String,
             readTimeoutMs: Int,
@@ -53,18 +84,10 @@ internal object AgentHubStatusProbe {
             onAbortableConnection: (((() -> Unit)?) -> Unit),
         ) -> AgentHubGatewayClient.GatewayCallResult,
     ): StatusProbeResult {
+        val startGen = accountGenerationProvider?.invoke()
         val cfg = configStore.getAgentHubConfig()
         if (cfg.baseUrl.isBlank()) {
-            return StatusProbeResult(
-                body = buildJsonObject {
-                    put("ok", true)
-                    put("configured", false)
-                    put("connected", false)
-                    put("baseUrl", "")
-                    put("hasAuth", false)
-                    put("code", "AGENTHUB_NOT_CONFIGURED")
-                },
-            )
+            return unconfiguredResult()
         }
 
         val effectiveTotalTimeoutMs = totalTimeoutMs.coerceAtLeast(1L)
@@ -74,7 +97,7 @@ internal object AgentHubStatusProbe {
         val timedOut = AtomicBoolean(false)
         val abortRef = AtomicReference<(() -> Unit)?>(null)
         val triggerAbort: (() -> Unit) -> Unit = { hook ->
-            probeExecutor.execute { runCatching { hook.invoke() } }
+            abortExecutor.execute { runCatching { hook.invoke() } }
         }
         val onAbortable: ((() -> Unit)?) -> Unit = { hook ->
             abortRef.set(hook)
@@ -84,11 +107,15 @@ internal object AgentHubStatusProbe {
             }
         }
 
-        val future = probeExecutor.submit(
-            Callable {
-                executeProbe(STATUS_PROBE_PATH, effectiveSocketTimeoutMs, { timedOut.get() }, onAbortable)
-            },
-        )
+        val future = try {
+            probeExecutor.submit(
+                Callable {
+                    executeProbe(STATUS_PROBE_PATH, effectiveSocketTimeoutMs, { timedOut.get() }, onAbortable)
+                },
+            )
+        } catch (_: RejectedExecutionException) {
+            return normalize(cfg = cfg, probe = busyCallResult(), json = json, nowEpochMs = nowEpochMs)
+        }
         val probe = try {
             future.get(effectiveTotalTimeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
@@ -109,6 +136,11 @@ internal object AgentHubStatusProbe {
         } finally {
             abortRef.set(null)
         }
+        val endGen = accountGenerationProvider?.invoke()
+        val latestCfg = configStore.getAgentHubConfig()
+        if ((startGen != null && endGen != startGen) || cfg != latestCfg) {
+            return staleAccountResult(latestCfg)
+        }
         return normalize(
             cfg = cfg,
             probe = probe,
@@ -116,6 +148,41 @@ internal object AgentHubStatusProbe {
             nowEpochMs = nowEpochMs,
         )
     }
+
+    private fun unconfiguredResult(): StatusProbeResult = StatusProbeResult(
+        body = buildJsonObject {
+            put("ok", true)
+            put("configured", false)
+            put("connected", false)
+            put("baseUrl", "")
+            put("hasAuth", false)
+            put("code", "AGENTHUB_NOT_CONFIGURED")
+        },
+    )
+
+    private fun staleAccountResult(latestCfg: SecureConfigStore.AgentHubGatewayConfig): StatusProbeResult {
+        if (latestCfg.baseUrl.isBlank()) return unconfiguredResult()
+        return StatusProbeResult(
+            body = buildJsonObject {
+                put("ok", true)
+                put("configured", true)
+                put("connected", false)
+                put("baseUrl", HttpOriginGuard.stripEmbeddedUrlCredentials(latestCfg.baseUrl))
+                put("hasAuth", latestCfg.token.isNotBlank() || latestCfg.cookie.isNotBlank())
+                put("statusCode", 499)
+                put("code", "CLIENT_ABORTED")
+                put("message", "AgentHub account or configuration changed during status probe.")
+                put("runnersCount", 0)
+                put("sessionsCount", 0)
+            },
+        )
+    }
+
+    private fun busyCallResult(): AgentHubGatewayClient.GatewayCallResult = AgentHubGatewayClient.GatewayCallResult(
+        ok = false,
+        status = 503,
+        bodyJson = """{"ok":false,"error":"STATUS_PROBE_BUSY","code":"STATUS_PROBE_BUSY","message":"Too many concurrent AgentHub status probes."}""",
+    )
 
     private fun timeoutCallResult(baseUrl: String, deadlineMs: Long): AgentHubGatewayClient.GatewayCallResult {
         val safeBaseUrl = HttpOriginGuard.stripEmbeddedUrlCredentials(baseUrl)

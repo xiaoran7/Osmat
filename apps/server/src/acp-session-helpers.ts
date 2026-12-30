@@ -723,3 +723,65 @@ function readHubEndpoint() {
   return { url: 'http://127.0.0.1:4390', token: envToken };
 }`;
 }
+
+/**
+ * Generates the zero-dependency JS helper embedded into the standalone ACP plugin bridge
+ * (`index.mjs`) to abort active Hub runs for a session when local `activeRuns` misses.
+ */
+export function buildAcpBridgeExternalCancelSnippet(): string {
+  return `async function cancelExternalHubRuns(sid) {
+  const cleanSid = typeof sid === 'string' ? sid.trim() : '';
+  if (!cleanSid) return { ok: true, aborted: 0 };
+  let activeRes;
+  try {
+    activeRes = await hubFetch('/v1/runs/active?sessionId=' + encodeURIComponent(cleanSid), { method: 'GET' }, 3000);
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+  const activeData = await activeRes.json().catch(() => null);
+  if (!activeRes.ok || !activeData || typeof activeData !== 'object') {
+    const msg = typeof activeData?.message === 'string' && activeData.message.trim()
+      ? activeData.message.trim()
+      : 'Failed to query active Hub runs (HTTP ' + activeRes.status + ')';
+    return { ok: false, message: msg };
+  }
+  const rawRuns = Array.isArray(activeData.runs) ? activeData.runs : (activeData.active ? [activeData.active] : []);
+  const runIds = new Set();
+  for (const item of rawRuns) {
+    const rid = typeof item?.runId === 'string' ? item.runId.trim() : '';
+    if (rid) runIds.add(rid);
+  }
+  let aborted = 0;
+  let firstError = '';
+  for (const runId of runIds) {
+    try {
+      const r = await hubFetch('/v1/runs/' + encodeURIComponent(runId) + '/abort', { method: 'POST' }, 2000);
+      if (r.ok) { aborted += 1; continue; }
+      if (r.status === 404) continue;
+      if (!firstError) firstError = 'Failed to abort Hub run ' + runId + ' (HTTP ' + r.status + ')';
+    } catch (err) {
+      if (!firstError) firstError = err instanceof Error ? err.message : String(err);
+    }
+  }
+  return firstError ? { ok: false, message: firstError } : { ok: true, aborted };
+}`;
+}
+
+export function formatRpcResult(id: string | number | null, result: unknown): string {
+  return JSON.stringify({ jsonrpc: '2.0', id, result });
+}
+
+export function formatRpcError(id: string | number | null, code: number, message: string): string {
+  return JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } });
+}
+
+export function hasSameUrlOrigin(candidateUrl: string | undefined, storedUrl: string | undefined): boolean {
+  const a = candidateUrl?.trim();
+  const b = storedUrl?.trim();
+  if (!a || !b) return false;
+  try {
+    return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase();
+  } catch {
+    return false;
+  }
+}

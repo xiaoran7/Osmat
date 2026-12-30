@@ -1,20 +1,23 @@
 /**
  * Osmat Shared Composer Prompt Toolbar Control (`ComposerPromptToolbarControl.tsx`).
  * - Mounts the prompt library trigger button inside `ComposerToolbar`
- * - Locally renders `ComposerPromptPicker` and `ComposerVariableFillPopover`
  * - Handles cursor-position insertion and leading `/slash` named-variable handoff
  * Author: Tanner
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
-import { extractPromptVariables, matchSlashCommandPrompt, substitutePromptVariables } from '@osmat/harness';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { createPortal } from 'react-dom';
+import { extractPromptVariables, substitutePromptVariables } from '@osmat/harness/prompt-variables';
+import { matchSlashCommandPrompt } from '@osmat/harness/slash-commands';
 import type { PromptSnippet, SlashCommandDocument } from '@osmat/protocol';
 import { insertTextAtCursor } from '../state/promptSnippetsStore';
 import { canAutoFocusInput, type ImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { IconFileText } from './Icons';
+import { useComposerPopoverStyle } from './ComposerModelPopover';
 import { ComposerPromptPicker } from './ComposerPromptPicker';
 import { ComposerVariableFillPopover, type PendingVariableFillRequest } from './ComposerVariableFillPopover';
 
 export interface ComposerPromptToolbarConfig {
+  isMobile?: boolean;
   snippets: readonly PromptSnippet[];
   activeAgentId?: string;
   isEn: boolean;
@@ -32,6 +35,7 @@ export interface ComposerPromptToolbarConfig {
 }
 
 export function useComposerPromptControl(params: {
+  isMobile?: boolean;
   snippets: readonly PromptSnippet[];
   activeAgentId?: string;
   isEn: boolean;
@@ -46,7 +50,7 @@ export function useComposerPromptControl(params: {
   disabled?: boolean;
 }) {
   const {
-    snippets, activeAgentId, isEn, imeGuard, textareaRef, getCurrentText,
+    snippets, activeAgentId, isEn, isMobile, imeGuard, textareaRef, getCurrentText,
     onChangeText, onSendFilledText, onOpenLibrary, onWillOpenPicker, scopeKey, disabled = false,
   } = params;
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -96,17 +100,16 @@ export function useComposerPromptControl(params: {
   }, []);
 
   const toolbarConfig = useMemo<ComposerPromptToolbarConfig>(() => ({
+    isMobile,
     snippets,
     activeAgentId,
     isEn,
     imeGuard,
     pickerOpen,
     onTogglePicker: () => {
-      setPendingVariableFill(null);
-      setPickerOpen((prev) => {
-        if (!prev) onWillOpenPicker?.();
-        return !prev;
-      });
+      if (pickerOpen || pendingVariableFill) return closeAll();
+      onWillOpenPicker?.();
+      setPickerOpen(true);
     },
     onClosePicker: () => {
       setPickerOpen(false);
@@ -128,7 +131,7 @@ export function useComposerPromptControl(params: {
     onOpenLibrary,
     disabled,
   }), [
-    snippets, activeAgentId, isEn, imeGuard, pickerOpen, pendingVariableFill,
+    snippets, activeAgentId, isEn, isMobile, imeGuard, pickerOpen, pendingVariableFill, closeAll,
     onWillOpenPicker, textareaRef, handleInsertText, onSendFilledText, onOpenLibrary, disabled,
   ]);
 
@@ -152,10 +155,20 @@ export function applyCursorPromptInsertion(params: {
     if (canAutoFocusInput()) field.focus();
     try {
       field.setSelectionRange(nextCursor, nextCursor);
+      if (nextCursor === nextText.length) field.scrollTop = field.scrollHeight;
     } catch {
       /* ignore */
     }
   });
+}
+
+function PromptLayer({ anchorRef, isMobile, children }: {
+  anchorRef: RefObject<HTMLButtonElement | null>;
+  isMobile: boolean;
+  children: ReactNode;
+}) {
+  const style = useComposerPopoverStyle({ anchorRef, isMobile, desiredDesktopWidth: isMobile ? 296 : 380, align: 'end' });
+  return style && createPortal(<div className="composer-prompt-layer" style={style}>{children}</div>, document.body);
 }
 
 export function ComposerPromptToolbarControl({ config }: { config: ComposerPromptToolbarConfig }) {
@@ -180,11 +193,12 @@ export function ComposerPromptToolbarControl({ config }: { config: ComposerPromp
 
   useEffect(() => {
     if (!pickerOpen && !pendingVariableFill) return;
+    void import('../styles/prompt-library.css');
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       const targetEl = target instanceof Element ? target : null;
       if (!target) return;
-      if (wrapRef.current?.contains(target) || targetEl?.closest('[data-composer-popover]')) return;
+      if (wrapRef.current?.contains(target) || targetEl?.closest('.composer-prompt-layer')) return;
       if (pickerOpen) onClosePicker();
       if (pendingVariableFill) onCloseVariableFill();
     };
@@ -240,6 +254,7 @@ export function ComposerPromptToolbarControl({ config }: { config: ComposerPromp
         className={`composer-tool-btn is-icon-only${pickerOpen || pendingVariableFill ? ' active' : ''}`}
         disabled={disabled}
         aria-expanded={pickerOpen || Boolean(pendingVariableFill)}
+        aria-haspopup="dialog"
         aria-label={label}
         title={label}
         onClick={onTogglePicker}
@@ -247,27 +262,30 @@ export function ComposerPromptToolbarControl({ config }: { config: ComposerPromp
         <IconFileText size={17} />
       </button>
 
-      {pickerOpen ? (
-        <ComposerPromptPicker
-          snippets={snippets}
-          activeAgentId={activeAgentId}
-          isEn={isEn}
-          imeGuard={imeGuard}
-          onSelectSnippet={handleSelectSnippet}
-          onOpenLibrary={onOpenLibrary}
-          onClose={handleDismissPicker}
-        />
-      ) : null}
-
-      {pendingVariableFill ? (
-        <ComposerVariableFillPopover
-          request={pendingVariableFill}
-          isEn={isEn}
-          imeGuard={imeGuard}
-          onConfirm={handleConfirmVariables}
-          onClose={onCloseVariableFill}
-        />
-      ) : null}
+      {(pickerOpen || pendingVariableFill) && (
+        <PromptLayer anchorRef={triggerBtnRef} isMobile={Boolean(config.isMobile)}>
+          {pickerOpen && (
+            <ComposerPromptPicker
+              snippets={snippets}
+              activeAgentId={activeAgentId}
+              isEn={isEn}
+              imeGuard={imeGuard}
+              onSelectSnippet={handleSelectSnippet}
+              onOpenLibrary={onOpenLibrary}
+              onClose={handleDismissPicker}
+            />
+          )}
+          {pendingVariableFill && (
+            <ComposerVariableFillPopover
+              request={pendingVariableFill}
+              isEn={isEn}
+              imeGuard={imeGuard}
+              onConfirm={handleConfirmVariables}
+              onClose={onCloseVariableFill}
+            />
+          )}
+        </PromptLayer>
+      )}
     </div>
   );
 }

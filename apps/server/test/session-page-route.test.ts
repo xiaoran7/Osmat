@@ -221,6 +221,37 @@ describe('GET /v1/sessions/:id paginated bounds, ETag/304, gzip & DELETE evictio
     expect(getPageSpy).toHaveBeenCalledTimes(4);
   });
 
+  it('serves oversized histories without caching them or evicting small pages', () => {
+    const cache = new JsonResponseCache(16, 128);
+    const req = { headers: {} } as IncomingMessage;
+    const end = vi.fn();
+    const res = { getHeader: () => undefined, writeHead: () => res, end } as unknown as ServerResponse;
+    const small = vi.fn(() => ({ id: 'page' }));
+    const large = vi.fn(() => ({ content: '文'.repeat(100) }));
+    for (let pass = 0; pass < 2; pass += 1) {
+      cache.send(req, res, 'page', 'v1', small);
+      cache.send(req, res, 'full', 'v1', large);
+    }
+    expect(small).toHaveBeenCalledTimes(1);
+    expect(large).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(end.mock.lastCall![0].toString())).toEqual({ content: '文'.repeat(100) });
+  });
+
+  it('serves gzip even when only the raw response fits in the cache', () => {
+    const payload = { content: 'x'.repeat(3000) };
+    const budget = Buffer.byteLength(JSON.stringify(payload));
+    const cache = new JsonResponseCache(4, budget);
+    const req = { headers: { 'accept-encoding': 'gzip' } } as IncomingMessage;
+    const end = vi.fn();
+    const res = { getHeader: () => undefined, writeHead: () => res, end } as unknown as ServerResponse;
+    const build = vi.fn(() => payload);
+    cache.send(req, res, 'full', 'v1', build);
+    cache.send(req, res, 'full', 'v1', build);
+    expect(build).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(gunzipSync(end.mock.lastCall![0]).toString())).toEqual(payload);
+    expect((cache as unknown as { totalBytes: number }).totalBytes).toBe(budget);
+  });
+
   it('JsonResponseCache.deletePrefix removes only matching keys', () => {
     const cache = new JsonResponseCache(16);
     const sendOnce = (key: string, etag: string, build: () => unknown) => {
@@ -442,5 +473,81 @@ describe('GET /v1/sessions/:id paginated bounds, ETag/304, gzip & DELETE evictio
         ],
       },
     });
+  });
+
+  it('returns siblingBranches on GET ?branch=active for tool-using compare/regenerated turns and none for linear tool loops', async () => {
+    const { srv, url } = await bootServer();
+
+    // Case A: Compare run where Model A calls read_file and Model B answers directly
+    const compareSess = srv.productStore.createSession({ sessionId: 'sess-compare-tools', title: 'Compare Tools' });
+    srv.productStore.appendSessionEntriesFast(compareSess.sessionId, [
+      { id: 'u1', parentId: null, timestamp: '2026-12-27T00:00:00.000Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Inspect README' },
+      { id: 'tc1', parentId: 'u1', timestamp: '2026-12-27T00:00:01.000Z', kind: 'tool_call', harnessMode: 'pi-sovereign', toolName: 'read_file', content: '{"path":"README.md"}' },
+      { id: 'tr1', parentId: 'tc1', timestamp: '2026-12-27T00:00:02.000Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'read_file', toolStatus: 'completed', content: 'readme body' },
+      { id: 'a1', parentId: 'tr1', timestamp: '2026-12-27T00:00:03.000Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Model A reply' },
+      { id: 'a2', parentId: 'u1', timestamp: '2026-12-27T00:00:04.000Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Model B direct reply' },
+    ]);
+    srv.productStore.updateSession(compareSess.sessionId, { activeLeafId: 'a1' });
+
+    const compareRes = await fetch(`${url}/v1/sessions/${compareSess.sessionId}?branch=active`);
+    expect(compareRes.status).toBe(200);
+    const compareBody = (await compareRes.json()) as PaginatedSessionPayload;
+    expect(compareBody.session.entries.map((e) => e.id)).toEqual(['u1', 'tc1', 'tr1', 'a1']);
+    expect(compareBody.siblingBranches).toEqual({
+      a1: {
+        index: 0,
+        total: 2,
+        prevLeafId: null,
+        nextLeafId: 'a2',
+        siblings: [
+          { entryId: 'a1', leafId: 'a1' },
+          { entryId: 'a2', leafId: 'a2' },
+        ],
+      },
+    });
+
+    // Case B: Regenerated turn where both Attempt 1 and Attempt 2 invoke tools
+    const regenSess = srv.productStore.createSession({ sessionId: 'sess-regen-tools', title: 'Regen Tools' });
+    srv.productStore.appendSessionEntriesFast(regenSess.sessionId, [
+      { id: 'u1', parentId: null, timestamp: '2026-12-27T00:00:00.000Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Check files' },
+      { id: 'tc1', parentId: 'u1', timestamp: '2026-12-27T00:00:01.000Z', kind: 'tool_call', harnessMode: 'pi-sovereign', toolName: 'read_file', content: '{"path":"a.ts"}' },
+      { id: 'tr1', parentId: 'tc1', timestamp: '2026-12-27T00:00:02.000Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'read_file', toolStatus: 'completed', content: 'a' },
+      { id: 'a1', parentId: 'tr1', timestamp: '2026-12-27T00:00:03.000Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Attempt 1' },
+      { id: 'tc2', parentId: 'u1', timestamp: '2026-12-27T00:00:04.000Z', kind: 'tool_call', harnessMode: 'pi-sovereign', toolName: 'read_file', content: '{"path":"b.ts"}' },
+      { id: 'tr2', parentId: 'tc2', timestamp: '2026-12-27T00:00:05.000Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'read_file', toolStatus: 'completed', content: 'b' },
+      { id: 'a2', parentId: 'tr2', timestamp: '2026-12-27T00:00:06.000Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Attempt 2' },
+    ]);
+
+    const regenRes = await fetch(`${url}/v1/sessions/${regenSess.sessionId}?branch=active&tail=1&limit=10`);
+    expect(regenRes.status).toBe(200);
+    const regenBody = (await regenRes.json()) as PaginatedSessionPayload;
+    expect(regenBody.session.entries.map((e) => e.id)).toEqual(['u1', 'tc2', 'tr2', 'a2']);
+    expect(regenBody.siblingBranches).toEqual({
+      a2: {
+        index: 1,
+        total: 2,
+        prevLeafId: 'a1',
+        nextLeafId: null,
+        siblings: [
+          { entryId: 'a1', leafId: 'a1' },
+          { entryId: 'a2', leafId: 'a2' },
+        ],
+      },
+    });
+
+    // Linear multi-step tool loop produces empty siblingBranches
+    const linearSess = srv.productStore.createSession({ sessionId: 'sess-linear-tool-loop', title: 'Linear Loop' });
+    srv.productStore.appendSessionEntriesFast(linearSess.sessionId, [
+      { id: 'u1', parentId: null, timestamp: '2026-12-27T00:00:00.000Z', kind: 'user', harnessMode: 'pi-sovereign', content: 'Run check' },
+      { id: 'a1', parentId: 'u1', timestamp: '2026-12-27T00:00:01.000Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Checking...' },
+      { id: 'tc1', parentId: 'a1', timestamp: '2026-12-27T00:00:02.000Z', kind: 'tool_call', harnessMode: 'pi-sovereign', toolName: 'read_file', content: '{"path":"a.ts"}' },
+      { id: 'tr1', parentId: 'tc1', timestamp: '2026-12-27T00:00:03.000Z', kind: 'tool_result', harnessMode: 'pi-sovereign', toolName: 'read_file', toolStatus: 'completed', content: 'ok' },
+      { id: 'a2', parentId: 'tr1', timestamp: '2026-12-27T00:00:04.000Z', kind: 'assistant', harnessMode: 'pi-sovereign', content: 'Done.' },
+    ]);
+
+    const linearRes = await fetch(`${url}/v1/sessions/${linearSess.sessionId}?branch=active`);
+    expect(linearRes.status).toBe(200);
+    const linearBody = (await linearRes.json()) as PaginatedSessionPayload;
+    expect(linearBody.siblingBranches).toEqual({});
   });
 });

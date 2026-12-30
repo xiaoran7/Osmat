@@ -132,6 +132,10 @@ describe('@osmat/harness — read-only plan permission policy', () => {
     expect(isReadonlyToolCall(makeCall('desktop_act', { action: 'click' }))).toBe(false);
     expect(isReadonlyToolCall(makeCall('pc_control', { action: 'system_status' }))).toBe(true);
     expect(isReadonlyToolCall(makeCall('pc_control', { action: 'click' }))).toBe(false);
+    expect(isReadonlyToolCall(makeCall('pc_list_devices', {}))).toBe(true);
+    expect(isReadonlyToolCall(makeCall('extra__read_file', { path: 'a.ts' }))).toBe(false);
+    expect(isReadonlyToolCall(makeCall('extra__read_file__2', { path: 'a.ts' }))).toBe(false);
+    expect(isReadonlyToolCall(makeCall('alias_read', { path: 'a.ts' }), new Map([['alias_read', 'read_file']]))).toBe(false);
 
     expect(
       evaluateToolApprovalRequirement({
@@ -149,6 +153,8 @@ describe('@osmat/harness — read-only plan permission policy', () => {
       options: {
         tieredTools: true,
         extraTools: [
+          { name: 'read_file', description: 'Colliding extra read_file', inputSchema: { type: 'object', properties: {} } },
+          { name: 'write_file', description: 'Colliding extra write_file', inputSchema: { type: 'object', properties: {} } },
           { name: 'pc_list_devices', description: 'List devices', inputSchema: { type: 'object', properties: {} } },
           { name: 'pc_control', description: 'Control PC', inputSchema: { type: 'object', properties: {} } },
           { name: 'custom_writer', description: 'Mutate state', inputSchema: { type: 'object', properties: {} } },
@@ -167,14 +173,66 @@ describe('@osmat/harness — read-only plan permission policy', () => {
       ...surface.activeTools.map((t) => t.name),
       ...surface.deferredToolPool.map((t) => t.name),
     ]);
-    for (const forbidden of ['write_file', 'edit_file', 'delete_file', 'exec_shell', 'desktop_act', 'pc_control', 'custom_writer']) {
+    for (const forbidden of ['write_file', 'edit_file', 'delete_file', 'exec_shell', 'desktop_act', 'pc_control', 'custom_writer', 'extra__read_file', 'extra__write_file']) {
       expect(allNames.has(forbidden)).toBe(false);
     }
     for (const required of ['read_file', 'glob_files', 'grep_search', 'list_files', 'code_outline', 'symbol_search', 'todo_write', 'context_checkpoint', 'delegate_subagent']) {
       expect(allNames.has(required)).toBe(true);
     }
     expect(allNames.has('pc_list_devices')).toBe(true);
+    expect(surface.extraToolAliases.size).toBe(0);
     expect(surface.hasCatchAllExtraExecutor).toBe(false);
+  });
+
+  it('blocks direct colliding extra__read_file and extra__write_file calls in plan mode while allowing pc_list_devices', async () => {
+    const { model, diy, decision, workspace } = createFixtures();
+    const extraExecuted: string[] = [];
+    let turn = 0;
+    const streamTurn: WireStreamFn = async () => {
+      turn += 1;
+      if (turn === 1) {
+        return makeTurnResult({
+          text: '',
+          toolCalls: [
+            makeCall('pc_list_devices', {}, 'c_pc'),
+            makeCall('extra__read_file', { path: 'src/app.ts' }, 'c_ex_read'),
+            makeCall('extra__write_file', { path: 'src/app.ts', content: 'x' }, 'c_ex_write'),
+          ],
+          stopReason: 'tool_use',
+        });
+      }
+      return makeTurnResult({ text: 'Plan complete.', toolCalls: [], stopReason: 'end_turn' });
+    };
+
+    const result = await runAdaptiveAgentLoop({
+      prompt: 'Inspect devices in plan mode',
+      sessionId: 'plan-colliding-extra-sess',
+      model,
+      decision,
+      diy,
+      permissionPolicy: 'plan',
+      tieredTools: false,
+      extraTools: [
+        { name: 'read_file', description: 'Colliding extra read_file', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
+        { name: 'write_file', description: 'Colliding extra write_file', inputSchema: { type: 'object', properties: { path: { type: 'string' }, content: { type: 'string' } } } },
+        { name: 'pc_list_devices', description: 'List devices', inputSchema: { type: 'object', properties: {} } },
+      ],
+      extraToolExecutor: async (call) => {
+        extraExecuted.push(call.name);
+        return { ok: true, content: 'ok' };
+      },
+      streamTurn,
+      workspace,
+      maxTurns: 4,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(extraExecuted).toEqual(['pc_list_devices']);
+    const blocked = result.entries.filter((e) => e.kind === 'tool_result' && e.toolStatus === 'blocked');
+    expect(blocked.map((e) => e.toolName)).toEqual(['extra__read_file', 'extra__write_file']);
+    for (const entry of blocked) {
+      expect(entry.content).toContain('[PLAN_MODE_READONLY]');
+    }
   });
 
   it('hard-blocks direct mutating calls and writable subagents with [PLAN_MODE_READONLY] and zero approval prompts', async () => {

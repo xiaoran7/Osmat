@@ -307,6 +307,29 @@ function pushUniqueGuard(target: GuardrailId[], guard: GuardrailId): void {
 }
 
 /**
+ * Reconciles the `multimodal-context-firewall` guard on an existing `HarnessDecision`
+ * whenever the active execution model changes (e.g. delegated subagents or Wave 2
+ * OMO-DAG transitions), preserving all other decision fields and `diy.forcedGuards`.
+ */
+export function reconcileDecisionForModel(
+  decision: HarnessDecision,
+  model: ModelDescriptor,
+  diy?: Pick<OsmatDiyProfile, 'forcedGuards'>,
+): HarnessDecision {
+  if (!decision?.enabledGuards) return decision;
+  const forced = Boolean(diy?.forcedGuards?.includes('multimodal-context-firewall'));
+  const inputModalities = model?.modalities?.input;
+  const needsFirewall =
+    forced || (Array.isArray(inputModalities) && !model.modalitiesUnknown && !inputModalities.includes('image'));
+  const hasFirewall = decision.enabledGuards.includes('multimodal-context-firewall');
+  if (needsFirewall === hasFirewall) return decision;
+  const enabledGuards: GuardrailId[] = needsFirewall
+    ? [...decision.enabledGuards, 'multimodal-context-firewall']
+    : decision.enabledGuards.filter((g) => g !== 'multimodal-context-firewall');
+  return { ...decision, enabledGuards };
+}
+
+/**
  * Adaptive Harness Router: maps (ModelCapabilityTier x TaskProfile x OsmatDiyProfile)
  * into a concrete HarnessDecision with safety fences, tool sets, and cache strategy.
  */

@@ -549,6 +549,7 @@ export async function handleDetachedRunControlRoute(
         afterSeq,
         ...(sub.oldestRetainedSeq !== undefined ? { oldestRetainedSeq: sub.oldestRetainedSeq } : {}),
         latestSeq: sub.latestSeq,
+        finished: sub.finished,
         message: `Requested cursor ${afterSeq} was evicted from run replay buffer; resync session state.`,
       });
       return true;
@@ -714,7 +715,7 @@ export async function handleDetachedRunControlRoute(
       sendJson(res, busy ? 409 : 200, { ok: !busy, busy });
       return true;
     }
-    productStore.abortAllActiveRuns();
+    await productStore.abortAndDrainActiveRuns();
     await Promise.all([store.flush(), productStore.flush()]);
     sendJson(res, 200, { ok: true, shuttingDown: true });
     if (options.onShutdownRequested) {

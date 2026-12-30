@@ -168,13 +168,16 @@ internal fun sessionContext(
 }
 
 internal class OnDeviceContextTools(
-    private val catalog: List<AgentToolSpec>,
+    catalog: List<AgentToolSpec>,
     minimal: Boolean,
     private val keepRecentTurns: Int,
+    planMode: Boolean = false,
 ) {
+    private val catalog: List<AgentToolSpec> =
+        if (planMode) catalog.filter { it.name in OnDeviceToolCatalog.PLAN_MODE_CATALOG_TOOLS } else catalog
     private val core = setOf("read_file", "write_file", "edit_file", "exec_shell", "phone_screen_launch",
         "phone_screen_observe", "phone_screen_act", "memory_manage", "tool_search", "context_checkpoint")
-    val active = catalog.filterTo(mutableListOf()) { !minimal || it.name in core }
+    val active = this.catalog.filterTo(mutableListOf()) { !minimal || it.name in core || (planMode && it.name == "todo_write") }
     private fun activate(query: String): List<AgentToolSpec> {
         val trimmed = query.trim()
         val matched = when {
@@ -219,7 +222,7 @@ internal class OnDeviceContextTools(
         call: AgentToolCall,
         estimatedTokens: Int,
         contextWindow: Int,
-        usage: AgentTokenUsage,
+        usage: AgentTokenUsage?,
         activeAgentHubAccount: AgentHubAccountScope? = null,
         history: () -> List<StoredSessionMessage>,
     ): Triple<String, Boolean, String> {
@@ -237,11 +240,19 @@ internal class OnDeviceContextTools(
             }
             else -> when (val action = args["action"].strOrNull()) {
                 "inspect" -> buildJsonObject {
+                    val reportedUsage = usage?.takeIf { OnDeviceAgentEventSupport.hasUsageMetrics(it) }
                     put("estimatedTokens", estimatedTokens)
                     put("window", contextWindow)
-                    if ((usage.cacheInputTokens ?: 0) > 0) {
-                        usage.cacheInputTokens?.let { put("cacheInputTokens", it) }
-                        usage.cacheReadTokens?.let { put("cacheReadTokens", it) }
+                    put("usageReported", reportedUsage != null)
+                    if (reportedUsage != null) {
+                        OnDeviceAgentEventSupport.resolveReportedPromptTokens(reportedUsage)?.let {
+                            put("reportedPromptTokens", it)
+                        }
+                        if ((reportedUsage.cacheInputTokens ?: 0) > 0) {
+                            reportedUsage.cacheInputTokens?.let { put("cacheInputTokens", it) }
+                            reportedUsage.cacheReadTokens?.let { put("cacheReadTokens", it) }
+                            reportedUsage.cacheWriteTokens?.takeIf { it > 0 }?.let { put("cacheWriteTokens", it) }
+                        }
                     }
                 }
                 "recall" -> {

@@ -21,6 +21,12 @@ export const BUILTIN_PLUGIN_SETTINGS_SUBVIEWS: ReadonlySet<string> = new Set([
   'bots',
 ]);
 
+export const BUILTIN_USAGE_SETTINGS_SUBVIEWS: ReadonlySet<string> = new Set([
+  'root',
+  'local',
+  'workstations',
+]);
+
 const BASE_PLUGINS_SETTINGS_KEYWORDS =
   'plugin 插件 mcp local_mcp mcp.json 本地 定时任务 schedule cron 自动化 assistants 常驻助手';
 
@@ -76,6 +82,38 @@ export function resolveSettingsPluginSubViewFallback(
     return resolved.parentId;
   }
   return null;
+}
+
+/**
+ * Resolves an external `usage` category navigation target subview.
+ * Preserves non-builtin plugin subviews while optional plugin runtimes are still hydrating
+ * on supported hosts; otherwise falls back to `'root'` unless an enabled usage plugin matches.
+ */
+export function resolveExternalUsageSubView(
+  requestedSub: string | undefined,
+  usagePlugins: ReadonlyArray<HostPluginEntry>,
+  runtimePending: boolean,
+): string {
+  if (!requestedSub || requestedSub === 'root') return 'root';
+  if (BUILTIN_USAGE_SETTINGS_SUBVIEWS.has(requestedSub)) return requestedSub;
+  if (usagePlugins.some((p) => p.id === requestedSub && p.manifest.enabled)) {
+    return requestedSub;
+  }
+  return runtimePending ? requestedSub : 'root';
+}
+
+/**
+ * Returns `true` when an active non-builtin `usage` subview should reset to `'root'`.
+ * Defers reset while optional plugin runtimes are still loading.
+ */
+export function shouldResetUsagePluginSubView(
+  usageView: string,
+  usagePlugins: ReadonlyArray<HostPluginEntry>,
+  runtimePending: boolean,
+): boolean {
+  if (!usageView || BUILTIN_USAGE_SETTINGS_SUBVIEWS.has(usageView)) return false;
+  if (runtimePending) return false;
+  return !usagePlugins.some((p) => p.id === usageView && p.manifest.enabled);
 }
 
 function appendUniqueTokens(target: string[], seen: Set<string>, values: ReadonlyArray<string | undefined>): void {

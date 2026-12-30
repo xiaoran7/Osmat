@@ -31,6 +31,45 @@ fn restricts_shell_open_to_local_documents() {
 }
 
 #[test]
+fn normalizes_single_leading_slash_windows_drive_paths_and_preserves_rejections() {
+    assert_eq!(
+        strip_leading_slash_windows_drive("/D:/repo/a.ts"),
+        "D:/repo/a.ts"
+    );
+    assert_eq!(
+        strip_leading_slash_windows_drive(r"\D:\repo\a.ts"),
+        r"D:\repo\a.ts"
+    );
+    assert_eq!(
+        strip_leading_slash_windows_drive("//server/share/a.ts"),
+        "//server/share/a.ts"
+    );
+    assert_eq!(
+        strip_leading_slash_windows_drive(r"\\server\share\a.ts"),
+        r"\\server\share\a.ts"
+    );
+
+    for raw in ["/D:/repo/a.ts", r"\D:\repo\a.ts", r"D:/repo/a.ts"] {
+        let normalized = normalize_local_file_path(raw);
+        assert_eq!(normalized, r"D:\repo\a.ts");
+        assert!(local_file_path(&normalized));
+    }
+
+    for invalid in [
+        "//server/share/a.ts",
+        r"\\server\share\a.ts",
+        "//D:/repo/a.ts",
+        r"\\D:\repo\a.ts",
+        r"D:\repo\a.ts:stream",
+        "/D:/repo/a.ts:stream",
+        "/d/repo/a.ts",
+    ] {
+        let normalized = normalize_local_file_path(invalid);
+        assert!(!local_file_path(&normalized), "should reject {invalid}");
+    }
+}
+
+#[test]
 fn builds_double_nul_save_filter_for_four_char_extensions() {
     let html = build_save_filter(Path::new(r"D:\reports\index.html")).expect("html filter");
     let expected_html: Vec<u16> = "*.html\0*.html\0\0".encode_utf16().collect();

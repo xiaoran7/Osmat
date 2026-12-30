@@ -118,6 +118,8 @@ async function mountDesktopPointerHarness(options: {
     height: 1080,
     focus: vi.fn(),
     getBoundingClientRect: () => canvasRect,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
   };
   if (options.canvas?.withPointerCapture !== false) {
     fakeCanvasBase.setPointerCapture = setPointerCapture;
@@ -688,6 +690,98 @@ describe('RemoteDesktopCanvasSurface desktop pointer capture and trailing drag f
       expect(sent).toEqual([
         { kind: 'mouseup', x: 0.5, y: 0.5, button: 'left' },
         { kind: 'mouseup', x: 0.5, y: 0.5, button: 'right' },
+      ]);
+    } finally {
+      harness.unmount();
+    }
+  });
+
+  it('releases held buttons on unexpected lostpointercapture, recovers next click, handles chorded drag, and ignores touch', async () => {
+    vi.useFakeTimers();
+    let nowMs = 6000;
+    vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+
+    const sent: RunnerDesktopInputPayload[] = [];
+    const harness = await mountDesktopPointerHarness({
+      onSendInput: (input) => sent.push(input),
+    });
+
+    try {
+      const props = harness.getCanvasProps();
+      // 1. Unexpected lostpointercapture mid-drag releases left button, cancels pending move, and allows next click
+      props.onPointerDown!({ pointerType: 'mouse', pointerId: 61, button: 0, clientX: 196, clientY: 104, currentTarget: harness.fakeCanvas });
+      props.onPointerMove!({ pointerType: 'mouse', pointerId: 61, clientX: 292, clientY: 158 });
+      nowMs = 6010;
+      props.onPointerMove!({ pointerType: 'mouse', pointerId: 61, clientX: 484, clientY: 266 });
+      harness.capturedIds.delete(61);
+      props.onLostPointerCapture!({ pointerType: 'mouse', pointerId: 61 });
+      expect(sent).toEqual([
+        { kind: 'mousedown', x: 0.1, y: 0.1, button: 'left' },
+        { kind: 'move', x: 0.2, y: 0.2 },
+        { kind: 'mouseup', x: 0.2, y: 0.2, button: 'left' },
+      ]);
+      nowMs = 6200;
+      vi.advanceTimersByTime(200);
+      expect(sent).toHaveLength(3);
+
+      // Next left click must not be swallowed
+      sent.length = 0;
+      props.onPointerDown!({ pointerType: 'mouse', pointerId: 62, button: 0, clientX: 580, clientY: 320, currentTarget: harness.fakeCanvas });
+      expect(sent).toEqual([{ kind: 'mousedown', x: 0.5, y: 0.5, button: 'left' }]);
+
+      // 2. Touch lostpointercapture is ignored and does not disturb active desktop drag
+      props.onLostPointerCapture!({ pointerType: 'touch', pointerId: 62 });
+      expect(sent).toHaveLength(1);
+
+      // 3. Multi-button drag: release right, then unexpected lostpointercapture releases only remaining left button
+      props.onPointerDown!({ pointerType: 'mouse', pointerId: 62, button: 2, clientX: 676, clientY: 374, currentTarget: harness.fakeCanvas });
+      props.onPointerUp!({ pointerType: 'mouse', pointerId: 62, button: 2, clientX: 676, clientY: 374, currentTarget: harness.fakeCanvas });
+      sent.length = 0;
+      harness.capturedIds.delete(62);
+      props.onLostPointerCapture!({ pointerType: 'mouse', pointerId: 62 });
+      expect(sent).toEqual([{ kind: 'mouseup', x: 0.6, y: 0.6, button: 'left' }]);
+    } finally {
+      harness.unmount();
+    }
+  });
+
+  it('does not emit duplicate mouseup when intentional capture release triggers lostpointercapture', async () => {
+    const sent: RunnerDesktopInputPayload[] = [];
+    const harness = await mountDesktopPointerHarness({
+      onSendInput: (input) => sent.push(input),
+    });
+
+    try {
+      const props = harness.getCanvasProps();
+      harness.releasePointerCapture.mockImplementation((id: number) => {
+        harness.capturedIds.delete(id);
+        props.onLostPointerCapture?.({ pointerType: 'mouse', pointerId: id });
+      });
+
+      // Normal pointerup release
+      props.onPointerDown!({ pointerType: 'mouse', pointerId: 71, button: 0, clientX: 196, clientY: 104, currentTarget: harness.fakeCanvas });
+      props.onPointerUp!({ pointerType: 'mouse', pointerId: 71, button: 0, clientX: 292, clientY: 158, currentTarget: harness.fakeCanvas });
+      expect(sent).toEqual([
+        { kind: 'mousedown', x: 0.1, y: 0.1, button: 'left' },
+        { kind: 'mouseup', x: 0.2, y: 0.2, button: 'left' },
+      ]);
+
+      // releaseAllInputs via pointercancel
+      sent.length = 0;
+      props.onPointerDown!({ pointerType: 'mouse', pointerId: 72, button: 0, clientX: 196, clientY: 104, currentTarget: harness.fakeCanvas });
+      props.onPointerCancel!();
+      expect(sent).toEqual([
+        { kind: 'mousedown', x: 0.1, y: 0.1, button: 'left' },
+        { kind: 'mouseup', x: 0.1, y: 0.1, button: 'left' },
+      ]);
+
+      // Pointer handover in onPointerDown must not release held buttons on prior pointer's lostpointercapture
+      sent.length = 0;
+      props.onPointerDown!({ pointerType: 'mouse', pointerId: 73, button: 0, clientX: 196, clientY: 104, currentTarget: harness.fakeCanvas });
+      props.onPointerDown!({ pointerType: 'mouse', pointerId: 74, button: 2, clientX: 292, clientY: 158, currentTarget: harness.fakeCanvas });
+      expect(sent).toEqual([
+        { kind: 'mousedown', x: 0.1, y: 0.1, button: 'left' },
+        { kind: 'mousedown', x: 0.2, y: 0.2, button: 'right' },
       ]);
     } finally {
       harness.unmount();

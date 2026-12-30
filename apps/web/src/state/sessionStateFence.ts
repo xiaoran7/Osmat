@@ -105,6 +105,19 @@ function isPassiveDowngrade(
   );
 }
 
+function isStaleControlFlip(
+  cur: Partial<Pick<RemoteSessionInfo, 'controlConnected'>>,
+  next: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId'> & Partial<Pick<RemoteSessionInfo, 'controlConnected'>>,
+): boolean {
+  return (
+    cur.controlConnected !== undefined &&
+    next.controlConnected !== undefined &&
+    cur.controlConnected !== next.controlConnected &&
+    !isActiveSessionState(next) &&
+    next.executionState !== 'releasing_control'
+  );
+}
+
 /**
  * Decides whether a same-identity SSE or history binding update should be rejected as stale.
  * When causal gateway cursors exist, delayed passive downgrades (`running` -> `idle`/`unknown`)
@@ -112,8 +125,10 @@ function isPassiveDowngrade(
  * while a cursor-tracked active turn is running — are rejected before touching client timestamps.
  */
 export function shouldRejectBindingUpdate(
-  cur: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId' | 'bindingStateAtMs' | 'bindingCursor'>,
-  next: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId'>,
+  cur: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId' | 'bindingStateAtMs' | 'bindingCursor'> &
+    Partial<Pick<RemoteSessionInfo, 'controlConnected'>>,
+  next: Pick<RemoteSessionInfo, 'executionState' | 'currentTurnId'> &
+    Partial<Pick<RemoteSessionInfo, 'controlConnected'>>,
   observedAtMs: number | undefined,
   incomingCursor: number | undefined,
 ): boolean {
@@ -124,7 +139,7 @@ export function shouldRejectBindingUpdate(
   if (curCursor !== undefined && incomingCursor !== undefined) {
     if (incomingCursor < curCursor) return true;
     if (incomingCursor === curCursor) {
-      if (passiveDowngrade) return true;
+      if (passiveDowngrade || isStaleControlFlip(cur, next)) return true;
       return observedAtMs !== undefined && curBindingAt > observedAtMs;
     }
     return false;
@@ -175,6 +190,7 @@ export function reconcileSessionSnapshot(
   snapshotCursor?: number,
   cursorReset = false,
   retained = false,
+  allowCursorlessDowngrade = false,
 ): RemoteSessionInfo {
   if (retained) {
     if (old && old.online && incoming.online) return old;
@@ -197,8 +213,14 @@ export function reconcileSessionSnapshot(
         if (snapCursor === oldCursor) {
           if (passiveDowngrade) return old;
           if (snapshotStartedAt !== undefined && oldAtMs > snapshotStartedAt) return old;
+        } else if (
+          snapshotStartedAt !== undefined &&
+          oldAtMs > snapshotStartedAt &&
+          (passiveDowngrade || isStaleControlFlip(old, incoming))
+        ) {
+          return old;
         }
-      } else if (oldCursor !== undefined && snapCursor === undefined && passiveDowngrade) {
+      } else if (oldCursor !== undefined && snapCursor === undefined && passiveDowngrade && !allowCursorlessDowngrade) {
         return old;
       } else if (snapshotStartedAt !== undefined && oldAtMs > snapshotStartedAt) {
         return old;
@@ -210,25 +232,31 @@ export function reconcileSessionSnapshot(
       old.executionState !== incoming.executionState ||
       (old.currentTurnId ?? null) !== (incoming.currentTurnId ?? null);
     const fenceableTransition = isFenceableStateTransition(old, incoming);
+    const clearStaleCloudCursor = allowCursorlessDowngrade && snapCursor === undefined && changed;
+    const restampRecoveredCloudCursor =
+      oldCursor === undefined && snapCursor !== undefined && isOwnedOrTurnBearingSession(incoming);
     const nextBindingCursor =
-      fenceableTransition || oldCursor !== undefined
-        ? (changed || isFenceableActiveSession(incoming)
-            ? maxPositiveCursor(oldCursor, snapCursor)
-            : oldCursor)
-        : undefined;
+      clearStaleCloudCursor
+        ? undefined
+        : fenceableTransition || oldCursor !== undefined
+          ? (changed || isFenceableActiveSession(incoming) || restampRecoveredCloudCursor
+              ? maxPositiveCursor(oldCursor, snapCursor)
+              : oldCursor)
+          : undefined;
+    const base = nextBindingCursor === undefined ? clearSessionBindingCursor(incoming) : incoming;
     if (old.bindingStateAtMs !== undefined || (changed && fenceableTransition)) {
       const nextAtMs =
         changed && snapshotStartedAt !== undefined
           ? Math.max(snapshotStartedAt, oldAtMs)
           : old.bindingStateAtMs;
       return {
-        ...incoming,
+        ...base,
         ...(nextAtMs !== undefined ? { bindingStateAtMs: nextAtMs } : {}),
         ...(nextBindingCursor !== undefined ? { bindingCursor: nextBindingCursor } : {}),
         ...(incoming.controlConnected ? { desktopActive: false } : {}),
       };
     }
-    const stamped = stampActiveSessionTimestamp(incoming, snapshotStartedAt);
+    const stamped = stampActiveSessionTimestamp(base, snapshotStartedAt);
     return nextBindingCursor !== undefined && stamped.bindingCursor !== nextBindingCursor
       ? { ...stamped, bindingCursor: nextBindingCursor }
       : stamped;

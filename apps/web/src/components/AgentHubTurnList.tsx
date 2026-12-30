@@ -7,6 +7,7 @@
 import { memo, type ReactNode } from 'react';
 import { isQuotaExhausted } from '@osmat/protocol';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
+import { hasVisibleReply } from '../lib/turnActivity';
 import { isStreamingTailAssistantBlock } from '../lib/agenthubTurnBlocks';
 import type { CachedAgentHubTurn } from '../lib/agenthubTurnCache';
 import { isUnknownOutcomeError } from '../lib/remoteCommandRetry';
@@ -112,13 +113,12 @@ export const AgentHubTurnItem = memo(function AgentHubTurnItem({
     retryingText,
   });
   const isStreamingAssistant =
-    isLastTurn &&
-    isTailRunning &&
+    hasStreamingTailAssistant &&
     lastBlock?.kind === 'message' &&
     lastBlock.item.kind === 'assistant' &&
-    lastBlock.optimisticMeta?.phase === 'final_answer' &&
+    lastBlock.optimisticMeta?.phase !== 'commentary' &&
     lastItemIsAssistant &&
-    Boolean(splitThinkingContent(lastBlock.answerText ?? lastBlock.item.text, true).cleanText.trim());
+    hasVisibleReply(lastBlock.answerText ?? lastBlock.item.text);
   const lastAssistantBlock = lastAssistantBlockIdx >= 0 ? turnBlocks[lastAssistantBlockIdx] : undefined;
   const followupBodyText =
     showSuggestedReplies &&

@@ -115,7 +115,8 @@ internal class LoopbackMagpieRoutes(
             val body = parseBody(req.body) ?: return reply(400, """{"ok":false,"error":"invalid_json"}""")
             val pluginCfg = configStore.getMagpiePluginConfig()
             val rawDraftBase = body["baseUrl"].strOrNull()?.trim().orEmpty()
-            if (!pluginCfg.enabled && rawDraftBase.isEmpty()) {
+            val reusePrimaryOverride = body["reusePrimaryEndpoint"].boolOrNull()
+            if (!pluginCfg.enabled && (reusePrimaryOverride == true || rawDraftBase.isEmpty())) {
                 return reply(
                     403,
                     """{"ok":false,"code":"MAGPIE_PLUGIN_DISABLED","error":"MAGPIE_PLUGIN_DISABLED","enabled":false,"message":"Magpie 云网关插件尚未启用，请先启用插件或显式提供探测地址。"}""",
@@ -128,7 +129,7 @@ internal class LoopbackMagpieRoutes(
                 cfClientSecretOverride = body["cfClientSecret"].strOrNull(),
                 clearApiKey = body["clearApiKey"].boolOrNull() == true,
                 clearCfSecret = body["clearCfSecret"].boolOrNull() == true,
-                reusePrimaryEndpointOverride = body["reusePrimaryEndpoint"].boolOrNull(),
+                reusePrimaryEndpointOverride = reusePrimaryOverride,
             )
             return reply(res.status, res.bodyJson)
         }

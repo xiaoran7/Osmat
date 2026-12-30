@@ -154,12 +154,12 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                   "online": true,
                   "hello": {
                     "host_generation": "hg-mixed",
-                    "workspaces": ["ws-_tmp-1", "ws-temp-2", "ws-appdata-3", "ws-osmat-main"],
+                    "workspaces": ["ws-_tmp-0000000000000001", "ws-temp-0000000000000002", "ws-appdata-0000000000000003", "ws-osmat_main-0123456789abcdef"],
                     "workspace_labels": {
-                      "ws-_tmp-1": "D:/tmp/one",
-                      "ws-temp-2": "D:/tmp/two",
-                      "ws-appdata-3": "C:\\Users\\example\\AppData\\Local\\Temp\\run1",
-                      "ws-osmat-main": "d:/projects/osmat"
+                      "ws-_tmp-0000000000000001": "D:/tmp/one",
+                      "ws-temp-0000000000000002": "D:/tmp/two",
+                      "ws-appdata-0000000000000003": "C:\\Users\\example\\AppData\\Local\\Temp\\run1",
+                      "ws-osmat_main-0123456789abcdef": "d:/projects/osmat"
                     },
                     "available_agents": [{"id": "osmat", "available": true, "launchable": true}]
                   }
@@ -169,10 +169,10 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                   "online": true,
                   "hello": {
                     "host_generation": "hg-eph",
-                    "workspaces": ["ws-_tmp-first", "ws-temp-second"],
+                    "workspaces": ["ws-_tmp-0000000000000011", "ws-temp-0000000000000012"],
                     "workspace_labels": {
-                      "ws-_tmp-first": "C:\\Users\\example\\AppData\\Local\\Temp\\a",
-                      "ws-temp-second": "C:\\Users\\example\\AppData\\Local\\Temp\\b"
+                      "ws-_tmp-0000000000000011": "C:\\Users\\example\\AppData\\Local\\Temp\\a",
+                      "ws-temp-0000000000000012": "C:\\Users\\example\\AppData\\Local\\Temp\\b"
                     }
                   }
                 },
@@ -181,10 +181,10 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                   "online": true,
                   "host_generation": "hg-top",
                   "device_name": "TopLevel-Workstation",
-                  "workspaces": ["ws-temp-top", "ws-top-proj"],
+                  "workspaces": ["ws-temp-0000000000000021", "ws-top_proj-0123456789abcdef"],
                   "workspace_labels": {
-                    "ws-temp-top": "C:/Users/example/AppData/Local/Temp/x",
-                    "ws-top-proj": "d:/projects/osmat"
+                    "ws-temp-0000000000000021": "C:/Users/example/AppData/Local/Temp/x",
+                    "ws-top_proj-0123456789abcdef": "d:/projects/osmat"
                   },
                   "available_agents": [{"id": "claude", "available": true, "launchable": true}]
                 }
@@ -218,14 +218,14 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                 nowPlayingController = null,
             )
 
-            // 1. Empty workspacePath skips ephemeral workspaces and selects ws-osmat-main
+            // 1. Empty workspacePath skips ephemeral workspaces and selects ws-osmat_main-0123456789abcdef
             val (okEmpty, _) = bridge.executePcTool("pc_control", buildJsonObject {
                 put("runnerId", "pc-mixed")
                 put("action", "dispatch_session")
                 put("prompt", "check build")
             })!!
             assertTrue(okEmpty)
-            assertEquals("ws-osmat-main", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-osmat_main-0123456789abcdef", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
 
             // 2. "." workspacePath also skips ephemeral workspaces
             val (okDot, _) = bridge.executePcTool("pc_control", buildJsonObject {
@@ -235,7 +235,7 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                 put("workspacePath", ".")
             })!!
             assertTrue(okDot)
-            assertEquals("ws-osmat-main", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-osmat_main-0123456789abcdef", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
 
             // 3. All-ephemeral runner falls back to wsIds.first()
             val (okAllEph, _) = bridge.executePcTool("pc_control", buildJsonObject {
@@ -244,7 +244,7 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                 put("prompt", "inspect temp")
             })!!
             assertTrue(okAllEph)
-            assertEquals("ws-_tmp-first", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-_tmp-0000000000000011", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
 
             // 4. Explicit Windows path with backslashes, uppercase drive, and trailing separator matches hello label
             val (okWinHello, _) = bridge.executePcTool("pc_control", buildJsonObject {
@@ -254,7 +254,7 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                 put("workspacePath", """D:\Projects\Osmat\""")
             })!!
             assertTrue(okWinHello)
-            assertEquals("ws-osmat-main", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-osmat_main-0123456789abcdef", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
 
             // 5. Explicit Windows path matches top-level workspace_labels when hello is absent
             val (okWinTop, _) = bridge.executePcTool("pc_control", buildJsonObject {
@@ -264,7 +264,7 @@ class AndroidCrossDeviceWorkspaceResolverTest {
                 put("workspacePath", """D:\Projects\Osmat\""")
             })!!
             assertTrue(okWinTop)
-            assertEquals("ws-top-proj", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-top_proj-0123456789abcdef", recordedCommands.last()["command"]!!.jsonObject["workspace_path"]?.jsonPrimitive?.contentOrNull)
             assertEquals("claude", recordedCommands.last()["command"]!!.jsonObject["agent_type"]?.jsonPrimitive?.contentOrNull)
 
             // 6. pc_list_devices falls back to top-level runner fields when hello is absent
@@ -274,8 +274,8 @@ class AndroidCrossDeviceWorkspaceResolverTest {
             val topRunner = listed.map { it.jsonObject }.first { it["runnerId"]?.jsonPrimitive?.contentOrNull == "pc-toplevel" }
             assertEquals(true, topRunner["online"]?.jsonPrimitive?.booleanOrNull)
             assertEquals("TopLevel-Workstation", topRunner["device_name"]?.jsonPrimitive?.contentOrNull)
-            assertEquals(listOf("ws-temp-top", "ws-top-proj"), topRunner["workspaces"]!!.jsonArray.map { it.jsonPrimitive.content })
-            assertEquals("d:/projects/osmat", topRunner["workspace_labels"]!!.jsonObject["ws-top-proj"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(listOf("ws-temp-0000000000000021", "ws-top_proj-0123456789abcdef"), topRunner["workspaces"]!!.jsonArray.map { it.jsonPrimitive.content })
+            assertEquals("d:/projects/osmat", topRunner["workspace_labels"]!!.jsonObject["ws-top_proj-0123456789abcdef"]?.jsonPrimitive?.contentOrNull)
             assertEquals("claude", topRunner["available_agents"]!!.jsonArray.first().jsonObject["id"]?.jsonPrimitive?.contentOrNull)
         } finally {
             stopServer()

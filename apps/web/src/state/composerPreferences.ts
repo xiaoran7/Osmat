@@ -1,6 +1,6 @@
 import {
-  isHarnessMode, isModelStrengthProfile, isReasoningEffort, supportedReasoningEffort,
-  type HarnessMode, type ModelDescriptor, type ModelStrengthProfile, type PermissionPolicy,
+  isHarnessMode, isModelStrengthProfile, isReasoningEffort, isWebSearchMode, supportedReasoningEffort,
+  type HarnessMode, type ModelDescriptor, type ModelStrengthProfile, type PermissionPolicy, type WebSearchMode,
 } from '@osmat/protocol';
 import type { BootstrapRefreshResult, OsmatProductStore, ProductEffortLevel } from '../types/product';
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
@@ -37,6 +37,15 @@ export function rememberLocalPermissionPolicy(agent: string, workspace: string, 
 
 export function readLocalPermissionPolicy(agent: string, workspace: string): PermissionPolicy | null {
   return safeGetStorage('local', composerKey('permissionPolicy', agent, workspace)) === 'plan' ? 'plan' : null;
+}
+
+export function rememberLocalWebSearchMode(mode: WebSearchMode): void {
+  safeSetStorage('local', composerKey('webSearchMode'), mode);
+}
+
+export function readLocalWebSearchMode(): WebSearchMode {
+  const raw = safeGetStorage('local', composerKey('webSearchMode'));
+  return isWebSearchMode(raw) ? raw : 'auto';
 }
 
 export function readLocalMode(agent: string, workspace: string, defaultMode: HarnessMode) {

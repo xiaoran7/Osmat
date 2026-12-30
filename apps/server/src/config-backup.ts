@@ -9,7 +9,12 @@
  */
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { normalizeAutoApproveSettings } from '@osmat/protocol';
+import {
+  normalizeAutoApproveSettings,
+  normalizePromptSnippets,
+  normalizeSessionGroups,
+  type AutoApproveCategory,
+} from '@osmat/protocol';
 import { loadDiskSlashCommandsAsync } from './command-sync.js';
 import {
   readLocalMcpConfigFile,
@@ -109,6 +114,16 @@ export async function buildConfigBackupBundle(
     presetId: p.presetId,
     baseUrl: redactUrlSecrets(p.baseUrl, includeSecrets),
     apiKey: redactSecretValue(p.apiKey, includeSecrets),
+    ...(Array.isArray(p.apiKeys) && p.apiKeys.length > 0
+      ? {
+          apiKeys: p.apiKeys.map((entry) => ({
+            id: entry.id,
+            label: entry.label,
+            key: redactSecretValue(entry.key, includeSecrets),
+            enabled: entry.enabled,
+          })),
+        }
+      : {}),
     defaultModelId: p.defaultModelId,
     ...(p.updatedAt ? { updatedAt: p.updatedAt } : {}),
   }));
@@ -151,6 +166,8 @@ export async function buildConfigBackupBundle(
       fcmEnabled: current.fcmEnabled,
       notificationsEnabled: current.notificationsEnabled,
       autoApprove: normalizeAutoApproveSettings(current.autoApprove),
+      sessionGroups: normalizeSessionGroups(current.sessionGroups),
+      promptSnippets: normalizePromptSnippets(current.promptSnippets),
     },
     mcpServers,
     commands,
@@ -169,6 +186,7 @@ async function computeRestorePlan(
   ctx: ConfigBackupContext,
   bundle: OsmatConfigBackupBundle,
   providedSettingsKeys: ReadonlySet<keyof ConfigBackupSettingsPayload>,
+  providedAutoApproveKeys: ReadonlySet<AutoApproveCategory>,
   mode: ConfigRestoreMode,
   dryRun: boolean,
 ): Promise<{ ok: true; plan: ComputedRestorePlan } | { ok: false; issues: ConfigBackupValidationIssue[] }> {
@@ -181,6 +199,7 @@ async function computeRestorePlan(
     current,
     bundle,
     providedSettingsKeys,
+    providedAutoApproveKeys,
     mode,
     redactedFields,
     warnings,
@@ -367,6 +386,7 @@ export async function previewOrApplyConfigRestore(
     ctx,
     validated.bundle,
     validated.providedSettingsKeys,
+    validated.providedAutoApproveKeys,
     options.mode,
     options.dryRun,
   );

@@ -379,8 +379,12 @@ describe('OsmatAcpServer SQLite persistence, LRU cache, and transactional error 
     expect((errRes.error as { code: number }).code).toBe(-32603);
     const errSession = acp1.getSession(sidErr)!;
     expect(errSession.title).toBe('触发中途报错');
-    expect(errSession.entries.map((e) => e.kind)).toEqual(['user', 'assistant']);
-    expect(errSession.entries[1]).toMatchObject({ content: '中途输出文本', thinking: '中途思考' });
+    expect(errSession.entries.map((e) => e.kind)).toEqual(['user', 'system_delta', 'assistant']);
+    expect(errSession.entries[2]).toMatchObject({
+      content: '中途输出文本',
+      thinking: '中途思考',
+      parentId: errSession.entries[1]!.id,
+    });
     expect(errSession.history.map((h) => h.content)).toEqual(['触发中途报错', '中途思考', '中途输出文本']);
 
     // Case B: mid-stream cancel + throw
@@ -396,8 +400,12 @@ describe('OsmatAcpServer SQLite persistence, LRU cache, and transactional error 
     const cancelSession = acp1.getSession(sidCancel)!;
     expect(cancelSession.history.map(item => item.id)).toEqual(ids);
     expect(cancelSession.cancelled).toBe(true);
-    expect(cancelSession.entries.map((e) => e.kind)).toEqual(['user', 'assistant']);
-    expect(cancelSession.entries[1]).toMatchObject({ content: '取消前部分回复', thinking: '取消前思考' });
+    expect(cancelSession.entries.map((e) => e.kind)).toEqual(['user', 'system_delta', 'assistant']);
+    expect(cancelSession.entries[2]).toMatchObject({
+      content: '取消前部分回复',
+      thinking: '取消前思考',
+      parentId: cancelSession.entries[1]!.id,
+    });
     expect(cancelSession.history.map((h) => h.content)).toEqual(['触发中途取消', '取消前思考', '取消前部分回复']);
 
     await acp1.dispose();
@@ -524,5 +532,122 @@ describe('OsmatAcpServer SQLite persistence, LRU cache, and transactional error 
     cleanups.push(() => volatileAcp.dispose());
     const vNew = parseLast(await volatileAcp.handleRpcLine(rpc(1, 'session/new', {})));
     expect((vNew.result as { sessionId: string }).sessionId).toMatch(/^osmat_/);
+  });
+
+  it('upserts existing session metadata without cascading child deletion', async () => {
+    const { dataDir, wsDir } = await makeTempDirs();
+    const updatedWsDir = await mkdtemp(join(tmpdir(), 'osmat-acp-upsert-ws2-'));
+    cleanups.push(() => rm(updatedWsDir, { recursive: true, force: true }));
+
+    const createdAt = '2026-12-28T10:00:00.000Z';
+    const commitAt = '2026-12-28T10:05:00.000Z';
+    const upsertAt = '2026-12-28T10:10:00.000Z';
+    const store = new AcpSessionStore(dataDir);
+    cleanups.push(async () => {
+      store.close();
+    });
+
+    store.createSession({
+      sessionId: 'osmat_1',
+      cwd: wsDir,
+      title: 'Original title',
+      modelId: 'anthropic/claude-opus-4-6',
+      harnessMode: 'auto',
+      cancelled: false,
+      createdAt,
+      updatedAt: createdAt,
+      lastAccessedAt: createdAt,
+      historyCount: 0,
+    });
+    store.commitTurn({
+      sessionId: 'osmat_1',
+      title: 'Committed title',
+      modelId: 'anthropic/claude-opus-4-6',
+      harnessMode: 'auto',
+      cancelled: false,
+      updatedAt: commitAt,
+      lastAccessedAt: commitAt,
+      historyCount: 2,
+      entrySeqStart: 0,
+      newEntries: [
+        { id: 'e1', parentId: null, timestamp: commitAt, kind: 'user', harnessMode: 'pi-sovereign', content: 'Hello' },
+        { id: 'e2', parentId: 'e1', timestamp: commitAt, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'World' },
+      ],
+      historySeqStart: 0,
+      newHistoryItems: [
+        { id: 'h1', role: 'user', kind: 'message', text: 'Hello', content: 'Hello', timestamp: commitAt },
+        { id: 'h2', role: 'assistant', kind: 'message', text: 'World', content: 'World', timestamp: commitAt },
+      ],
+    });
+
+    // Re-calling createSession on an existing sessionId with historyCount: 0 must not wipe child rows or createdAt
+    store.createSession({
+      sessionId: 'osmat_1',
+      cwd: updatedWsDir,
+      title: 'Updated title',
+      modelId: 'openai/gpt-5.4',
+      harnessMode: 'pi-sovereign',
+      cancelled: true,
+      createdAt: upsertAt,
+      updatedAt: upsertAt,
+      lastAccessedAt: upsertAt,
+      historyCount: 0,
+    });
+
+    const listed = store.listSessions();
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toEqual({
+      sessionId: 'osmat_1',
+      cwd: updatedWsDir,
+      title: 'Updated title',
+      modelId: 'openai/gpt-5.4',
+      harnessMode: 'pi-sovereign',
+      cancelled: true,
+      createdAt,
+      updatedAt: upsertAt,
+      lastAccessedAt: upsertAt,
+      historyCount: 2,
+    });
+
+    const loaded = store.loadSession('osmat_1');
+    expect(loaded).toBeDefined();
+    expect(loaded!.createdAt).toBe(createdAt);
+    expect(loaded!.entries).toHaveLength(2);
+    expect(loaded!.history).toHaveLength(2);
+    expect(loaded!.historyCount).toBe(2);
+  });
+
+  it('filters listSessions strictly by case-sensitive osmat_ prefix and orders by updatedAt DESC', async () => {
+    const { dataDir, wsDir } = await makeTempDirs();
+    const store = new AcpSessionStore(dataDir);
+    cleanups.push(async () => {
+      store.close();
+    });
+
+    const seed = (sessionId: string, updatedAt: string) => {
+      store.createSession({
+        sessionId,
+        cwd: wsDir,
+        title: sessionId,
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'auto',
+        cancelled: false,
+        createdAt: updatedAt,
+        updatedAt,
+        lastAccessedAt: updatedAt,
+        historyCount: 0,
+      });
+    };
+
+    seed('osmat_older', '2026-12-28T09:00:00.000Z');
+    seed('osmatX999', '2026-12-28T09:01:00.000Z');
+    seed('osmat-1', '2026-12-28T09:02:00.000Z');
+    seed('OSMAT_1', '2026-12-28T09:03:00.000Z');
+    seed('osmat`1', '2026-12-28T09:04:00.000Z');
+    seed('osmat', '2026-12-28T09:05:00.000Z');
+    seed('osmat_newer', '2026-12-28T09:06:00.000Z');
+
+    const listed = store.listSessions();
+    expect(listed.map((s) => s.sessionId)).toEqual(['osmat_newer', 'osmat_older']);
   });
 });

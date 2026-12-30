@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Looper
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
 import dev.tanner.osmat.agenthub.MobileNodeRelayWorker
+import dev.tanner.osmat.keepalive.OsmatWorkOverlayManager
 import dev.tanner.osmat.keepalive.RemoteWorkMonitor
 import dev.tanner.osmat.keepalive.isRunnerlessAgentHubSessionKey
 import dev.tanner.osmat.keepalive.matchesAgentHubSessionKey
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Shared notification matching, gateway snapshot reconciliation, async daemon
@@ -24,6 +26,10 @@ import kotlinx.serialization.json.contentOrNull
  */
 internal object InterventionNotificationReconciler {
 
+    private val accountEpoch = AtomicLong(0L)
+
+    internal fun resetForAccountSwitch(): Long = accountEpoch.incrementAndGet()
+
     internal data class Config(
         val entryId: (AgentHubFcmPayloadHandler.ActiveNotificationEntry) -> String?,
         val waitingState: String,
@@ -31,6 +37,7 @@ internal object InterventionNotificationReconciler {
         val pendingItemIdKey: String,
         val tombstoneKind: String,
         val daemonThreadName: String,
+        val onRemoteCancelled: (String, String?, String) -> Unit,
     )
 
     internal val APPROVAL = Config(
@@ -40,6 +47,7 @@ internal object InterventionNotificationReconciler {
         pendingItemIdKey = "approval_id",
         tombstoneKind = "approval",
         daemonThreadName = "osmat-fcm-ap-reconcile",
+        onRemoteCancelled = OsmatWorkOverlayManager::onRemoteApprovalCancelled,
     )
 
     internal val QUESTION = Config(
@@ -49,6 +57,7 @@ internal object InterventionNotificationReconciler {
         pendingItemIdKey = "question_id",
         tombstoneKind = "question",
         daemonThreadName = "osmat-fcm-q-reconcile",
+        onRemoteCancelled = OsmatWorkOverlayManager::onRemoteQuestionCancelled,
     )
 
     internal data class CancelResolution(
@@ -82,7 +91,8 @@ internal object InterventionNotificationReconciler {
         }
         if (matched.isEmpty()) return CancelResolution()
         val resolvedTurn = resolveUniqueTurnId(cleanTurn, matched)
-        if (!isSingleSessionScope(matched) || resolvedTurn == null) {
+        val directTurnless = resolvedTurn == null && canDirectCancelTurnless(cleanTurn, matched)
+        if (!isSingleSessionScope(matched) || (resolvedTurn == null && !directTurnless)) {
             return CancelResolution(ambiguousEntries = matched)
         }
         return CancelResolution(
@@ -114,6 +124,13 @@ internal object InterventionNotificationReconciler {
         if (turns.any { it.isEmpty() }) return null
         return turns.distinct().singleOrNull()
     }
+
+    private fun canDirectCancelTurnless(
+        requestedTurnId: String,
+        entries: List<AgentHubFcmPayloadHandler.ActiveNotificationEntry>,
+    ): Boolean =
+        requestedTurnId.isEmpty() &&
+            entries.all { it.turnId.isNullOrBlank() && parseAgentHubSessionKey(it.sessionId) == null }
 
     internal fun isSingleSessionScope(entries: List<AgentHubFcmPayloadHandler.ActiveNotificationEntry>): Boolean {
         if (entries.size <= 1) return true
@@ -186,44 +203,62 @@ internal object InterventionNotificationReconciler {
         }
     }
 
+    internal data class Snapshot(
+        val sessionsPayload: String?,
+        val fetchHello: (String) -> String? = { null },
+    )
+
+    @Volatile
+    internal var snapshotFetcherForTest: ((Context) -> Snapshot?)? = null
+
     internal fun reconcileAsync(
         config: Config,
         context: Context,
         targetId: String,
         entries: List<AgentHubFcmPayloadHandler.ActiveNotificationEntry>,
         cancelNotification: (Context, Int) -> Boolean,
+        onRemoteCancelled: (String, String?, String) -> Unit = config.onRemoteCancelled,
+        fetchSnapshot: (() -> Pair<String?, (String) -> String?>)? = null,
     ) {
         if (entries.isEmpty()) return
         val appCtx = context.applicationContext ?: context
+        val epoch = accountEpoch.get()
         val work = Runnable {
             runCatching {
-                val store = SecureConfigStore.getInstance(appCtx)
-                val gateway = AgentHubGatewayClient(store)
-                val timeoutMs = RemoteWorkMonitor.STATUS_CHECK_MS.toInt()
-                val sessionsResp = gateway.proxyJson("GET", "/v3/remote/sessions", null, timeoutMs)
-                if (!sessionsResp.ok) return@runCatching
+                if (accountEpoch.get() != epoch) return@runCatching
+                val (sessionsPayload, fetchHello) = when {
+                    fetchSnapshot != null -> fetchSnapshot()
+                    snapshotFetcherForTest != null -> {
+                        val snapshot = snapshotFetcherForTest?.invoke(appCtx) ?: return@runCatching
+                        snapshot.sessionsPayload to snapshot.fetchHello
+                    }
+                    else -> {
+                        val snapshot = fetchGatewaySnapshot(appCtx, epoch) ?: return@runCatching
+                        snapshot.sessionsPayload to snapshot.fetchHello
+                    }
+                }
+                if (accountEpoch.get() != epoch) return@runCatching
                 val resolved = resolveCanceledEntriesFromSnapshot(
                     config = config,
                     targetId = targetId,
                     entries = entries,
-                    sessionsPayload = sessionsResp.bodyJson,
-                ) { runnerId ->
-                    val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runnerId)}/hello"
-                    gateway.proxyJson("GET", path, null, timeoutMs).takeIf { it.ok }?.bodyJson
-                }
+                    sessionsPayload = sessionsPayload,
+                    fetchHello = fetchHello,
+                )
+                if (accountEpoch.get() != epoch) return@runCatching
                 for (entry in resolved) {
+                    if (accountEpoch.get() != epoch) return@runCatching
                     val entryTurn = entry.turnId?.trim().orEmpty()
-                    if (entryTurn.isNotEmpty()) {
-                        AgentHubFcmPayloadHandler.recordCancelTombstone(
-                            kind = config.tombstoneKind,
-                            targetId = targetId,
-                            sessionKey = entry.sessionId,
-                            turnId = entryTurn,
-                        )
-                    }
+                    AgentHubFcmPayloadHandler.recordCancelTombstone(
+                        kind = config.tombstoneKind,
+                        targetId = targetId,
+                        sessionKey = entry.sessionId,
+                        turnId = entryTurn,
+                    )
                     AgentHubFcmPayloadHandler.untrackActiveInterventionNotification(entry.id)
                     AgentHubFcmPayloadHandler.untrackActiveAgentHubNotification(entry.id)
                     cancelNotification(appCtx, entry.id)
+                    onRemoteCancelled(targetId, entry.sessionId, entryTurn)
                 }
             }
         }
@@ -235,6 +270,22 @@ internal object InterventionNotificationReconciler {
             Thread(work, config.daemonThreadName).apply { isDaemon = true }.start()
         } else {
             work.run()
+        }
+    }
+
+    private fun fetchGatewaySnapshot(appCtx: Context, epoch: Long): Snapshot? {
+        val store = SecureConfigStore.getInstance(appCtx)
+        val gateway = AgentHubGatewayClient(store)
+        val timeoutMs = RemoteWorkMonitor.STATUS_CHECK_MS.toInt()
+        val sessionsResp = gateway.proxyJson("GET", "/v3/remote/sessions", null, timeoutMs)
+        if (!sessionsResp.ok) return null
+        return Snapshot(sessionsPayload = sessionsResp.bodyJson) { runnerId ->
+            if (accountEpoch.get() != epoch) {
+                null
+            } else {
+                val path = "/v3/remote/runners/${MobileNodeRelayWorker.encodeSegment(runnerId)}/hello"
+                gateway.proxyJson("GET", path, null, timeoutMs).takeIf { it.ok }?.bodyJson
+            }
         }
     }
 

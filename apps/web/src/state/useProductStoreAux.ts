@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { canAutoFocusInput } from '../utils/useImeCompositionGuard';
+import { capturePendingSheetTrigger } from '../utils/useBottomSheetPhysics';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { isPlatformGatewayBuild } from '../lib/platformGateway';
 import { composerKey } from './composerPreferences';
@@ -34,7 +35,9 @@ import type {
   ShizukuControlAction,
   TerminalHistoryItem,
   TermuxControlAction,
+  WorkspaceGitRefreshResult,
 } from '../types/product';
+import { isSameWorkspacePath, normalizeWorkspacePathKey } from '../components/composerWorkspaceSelection';
 import {
   DEFAULT_PRODUCT_SETTINGS,
   browseProductDirectory,
@@ -70,6 +73,7 @@ import { captureGatewayScopeGuard } from './productGatewaySwitch';
 import { createProductSkillMutations } from './productSkillMutations';
 import { useProductCommandsState } from './productCommandsApi';
 import { useProductRulesState } from './productRulesApi';
+import { useProductHooksState } from './productHooksApi';
 import { pruneCachedSessionEntries, recordHydratedSession } from './productSessionTree';
 import { asShizukuSnapshot } from './androidShizukuControl';
 import {
@@ -310,6 +314,7 @@ export function registerWakeFreshnessListeners(params: {
 export function useProductStoreAux(params: {
   connectionMode: ConnectionRuntimeMode;
   bootstrapSeq?: number;
+  hostPlatform?: string;
   selectedWorkspacePath: string;
   setSelectedWorkspacePathState: Dispatch<SetStateAction<string>>;
   workspaceExplicitlyClearedRef?: MutableRefObject<boolean>;
@@ -326,7 +331,7 @@ export function useProductStoreAux(params: {
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
 }) {
   const {
-    connectionMode, bootstrapSeq = 0, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
+    connectionMode, bootstrapSeq = 0, hostPlatform, selectedWorkspacePath, setSelectedWorkspacePathState, workspaceExplicitlyClearedRef,
     setSessions, sessionsRef, hydrateBranch, activeSessionIdRef, gatewayScopeSeqRef, sessionPatchSeqRef: externalPatchSeqRef, setCompiledPrompt, refreshCompiledPromptRef,
     setHostCapabilities, addQuote, pushToast,
   } = params;
@@ -427,21 +432,30 @@ export function useProductStoreAux(params: {
     return { ok: true };
   }, [activeSessionIdRef, cancelTerminalCommand, gatewayScopeSeqRef, pushToast, setSelectedWorkspacePathState, setSessions, workspaceExplicitlyClearedRef]);
 
-  const refreshWorkspaceGit = useCallback(async (path?: string) => {
-    const target = (path ?? selectedWorkspacePath).trim();
-    if (!target) return null;
-    const updated = await fetchProductWorkspaceGit(target, true);
-    if (updated) {
+  const gitRefreshSeqByWorkspaceRef = useRef<Map<string, number>>(new Map());
+  const refreshWorkspaceGit = useCallback(async (path?: string, signal?: AbortSignal): Promise<WorkspaceGitRefreshResult> => {
+    const target = path ?? selectedWorkspacePath;
+    if (!target || !target.trim()) return { ok: false, error: '未选择工作区', aborted: false };
+    if (signal?.aborted) return { ok: false, error: '', aborted: true };
+    const scopeGuard = captureGatewayScopeGuard(gatewayScopeSeqRef);
+    const wsKey = normalizeWorkspacePathKey(target, hostPlatform);
+    const nextSeq = (gitRefreshSeqByWorkspaceRef.current.get(wsKey) ?? 0) + 1;
+    gitRefreshSeqByWorkspaceRef.current.set(wsKey, nextSeq);
+    const res = await fetchProductWorkspaceGit(target, true, signal);
+    if ((!res.ok && res.aborted) || signal?.aborted) return { ok: false, error: '', aborted: true };
+    if (!scopeGuard.isCurrent() || gitRefreshSeqByWorkspaceRef.current.get(wsKey) !== nextSeq) {
+      return { ok: false, error: '', aborted: true };
+    }
+    if (res.ok) {
+      const updated = res.workspace;
       setWorkspaces((prev) => {
-        const windows = /^[a-z]:[/\\]/i.test(updated.path);
-        const idx = prev.findIndex((w) => w.id === updated.id ||
-          (windows ? w.path.toLowerCase() === updated.path.toLowerCase() : w.path === updated.path));
+        const idx = prev.findIndex((w) => w.id === updated.id || isSameWorkspacePath(w.path, updated.path, hostPlatform));
         if (idx === -1) return [updated, ...prev];
         return prev.map((w, i) => (i === idx ? updated : w));
       });
     }
-    return updated;
-  }, [selectedWorkspacePath]);
+    return res;
+  }, [gatewayScopeSeqRef, hostPlatform, selectedWorkspacePath]);
 
   const browseWorkspaceDir = useCallback(
     (path?: string, signal?: AbortSignal) => browseProductDirectory(path, signal),
@@ -503,6 +517,9 @@ export function useProductStoreAux(params: {
   });
   const { rulesSummary, refreshRules, createRule, patchRule, deleteRule } = useProductRulesState({
     connectionMode, selectedWorkspacePath, bootstrapSeq, pushToast, refreshCompiledPromptRef, gatewayScopeSeqRef,
+  });
+  const { hooksSummary, refreshHooks, createHook, patchHook, deleteHook, trustHook } = useProductHooksState({
+    connectionMode, selectedWorkspacePath, bootstrapSeq, pushToast, gatewayScopeSeqRef,
   });
 
   useEffect(() => {
@@ -639,6 +656,7 @@ export function useProductStoreAux(params: {
     memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     rulesSummary, refreshRules, createRule, patchRule, deleteRule,
+    hooksSummary, refreshHooks, createHook, patchHook, deleteHook, trustHook,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
     commandHistoryRing, execTerminalCommand, cancelTerminalCommand, clearTerminalHistory, sendTerminalToChat,
     androidStatus, setAndroidStatus, applyShizukuSnapshot, refreshAndroidStatus, invokeShizukuAction, invokeTermuxAction, invokeMediaAction,
@@ -685,6 +703,7 @@ export function useProductLayoutState() {
   sidebarCollapsedRef.current = sidebarCollapsed;
 
   const setRightSidebarOpen = useCallback((open: boolean) => {
+    if (open) capturePendingSheetTrigger();
     setRightSidebarOpenState(open);
     try { localStorage.setItem(RIGHT_SIDEBAR_OPEN_KEY, String(open)); } catch { /* ignore */ }
   }, []);

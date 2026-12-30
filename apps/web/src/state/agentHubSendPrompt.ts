@@ -4,11 +4,16 @@ import { readIdleCodex } from '../lib/codexTakeover';
 import { remotePermissionSettings } from '../lib/composerPermissions';
 import { matchesPromptReceipt } from '../lib/remoteCommandReconcile';
 import {
-  buildOptimisticSendPromptEntry, buildSendPromptCommand, extractRemoteCommandReceipt, findRemoteSession, retainUnreconciled,
+  applyAcceptedTurnStartToSessions, applyDispatchOutcomeToOptimisticPrompt, buildOptimisticSendPromptEntry,
+  buildSendPromptCommand, canApplyTurnStart, extractRemoteCommandReceipt, findRemoteSession, isUnknownOutcomeError,
+  retainUnreconciled,
 } from '../lib/remoteCommandRetry';
 import { acquireDirectPromptCmdId, clearDirectPromptCmdId } from '../lib/remoteInFlightJournal';
+import { rebindPendingRemoteSubmitDraft } from '../lib/remoteComposerDraftHandoff';
+import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import type { SendRemotePromptOptions, UseAgentHubActionsParams } from './agentHubActionTypes';
-import { remoteUserKey, type OptimisticRemotePrompt } from './agentHubFsm';
+import { remoteUserKey, transitionControlFsm, type OptimisticRemotePrompt } from './agentHubFsm';
+import { settleCancelledOptimisticPrompt } from './remotePromptCancel';
 import { rememberSentImages } from './remotePromptImages';
 
 interface PromptDispatch extends Pick<UseAgentHubActionsParams, 'setOptimisticPrompts' | 'canonicalItems' | 'sessionsRef' | 'setSessions'> {
@@ -19,6 +24,7 @@ interface PromptDispatch extends Pick<UseAgentHubActionsParams, 'setOptimisticPr
   options: SendRemotePromptOptions;
   optId: string;
   selected: boolean;
+  signal?: AbortSignal;
   sameConnection: () => boolean;
   isCurrent: () => boolean;
   dispatch: typeof dispatchRemoteCommand;
@@ -52,12 +58,16 @@ export async function dispatchRemotePrompt(params: PromptDispatch) {
     const rejected = res.outcome === 'failed' && receipt?.status === 'rejected' && receipt.client_cmd_id === clientCmdId &&
       (!envelope?.client_cmd_id || envelope.client_cmd_id === clientCmdId) &&
       (!envelope?.hub_session_id || envelope.hub_session_id === hubSessionId) && matchesPromptReceipt(entry, receipt);
-    if (params.sameConnection() && (res.ok || res.outcome === 'not_delivered' || rejected)) {
+    if (params.sameConnection() && (res.ok || res.outcome !== 'indeterminate')) {
       clearDirectPromptCmdId(runnerId, hubSessionId, clientCmdId);
     }
-    return { res, command, acquireControl, startedAt, rejection: rejected ? receipt.code : undefined };
+    return { res, command, acquireControl, startedAt, rejection: rejected ? receipt.code : undefined, cancelled: false };
   };
   const first = params.recovery ? undefined : await send(options.expectedTurnId);
+  if (params.signal?.aborted) {
+    if (first?.res.ok || isUnknownOutcomeError(first?.res.errorCode)) return first;
+    return first ? { ...first, cancelled: true } : undefined;
+  }
   if ((!options.expectedTurnId && options.acquireControl === false) || text.startsWith('/') ||
       !params.isCurrent() || !isCodexNativeThreadId(target.providerSessionId, target.agent) || target.parentProviderSessionId ||
       target.desktopActive || !target.online || target.hostGeneration !== hostGen) return first;
@@ -72,13 +82,17 @@ export async function dispatchRemotePrompt(params: PromptDispatch) {
   if (!unbound && !(rejection === 'session_control_lost' && options.expectedTurnId)) return first;
   let confirmed;
   try {
-    confirmed = await readIdleCodex(target, AbortSignal.timeout(10_000), params.localDirect, unbound);
+    const recoverySignal = params.signal
+      ? AbortSignal.any([params.signal, AbortSignal.timeout(10_000)])
+      : AbortSignal.timeout(10_000);
+    confirmed = await readIdleCodex(target, recoverySignal, params.localDirect, unbound);
   } catch {
-    return first;
+    return params.signal?.aborted ? (first ? { ...first, cancelled: true } : undefined) : first;
   }
+  if (params.signal?.aborted) return first ? { ...first, cancelled: true } : undefined;
   const { runner, binding } = confirmed;
   const current = findRemoteSession(params.sessionsRef.current, runnerId, hubSessionId);
-  if (!params.isCurrent() || (unbound && !runner.connectInitialPrompt) || !current?.online ||
+  if (!params.isCurrent() || (unbound && runner.connectInitialPrompt === false) || !current?.online ||
       current.hostGeneration !== hostGen || binding.hubSessionId !== hubSessionId ||
       !sameProviderSessionId(current.providerSessionId, target.providerSessionId) || current.desktopActive ||
       (current.currentTurnId && current.currentTurnId !== options.expectedTurnId) ||
@@ -87,9 +101,74 @@ export async function dispatchRemotePrompt(params: PromptDispatch) {
     ...item, currentTurnId: null, controlConnected: false, executionState: binding.executionState, bindingStateAtMs: confirmed.snapshotStartedAt,
   }));
   if (!unbound) return send();
+  const cleanModel = options.model?.trim() ?? '';
   return send(undefined, {
     ...buildTakeControlCommand(binding, runner), ...permissions,
-    ...(options.model ? { model: options.model } : {}),
-    initial_prompt: { text, permission_mode: permissions.permission_mode, model: options.model, effort: options.effort || undefined, attachments: options.attachments },
+    ...(cleanModel ? { model: cleanModel } : {}),
+    initial_prompt: {
+      text, permission_mode: permissions.permission_mode,
+      ...(cleanModel ? { model: cleanModel } : {}),
+      effort: options.effort || undefined, attachments: options.attachments,
+    },
   });
+}
+
+type RemotePromptDispatchOutcome = NonNullable<Awaited<ReturnType<typeof dispatchRemotePrompt>>>;
+
+export function settleRemotePromptDispatch(params: {
+  sent: RemotePromptDispatchOutcome;
+  optId: string;
+  runnerId: string;
+  hubSessionId: string;
+  hostGen: string;
+  stillSelected: boolean;
+  options: SendRemotePromptOptions;
+  setOptimisticPrompts: UseAgentHubActionsParams['setOptimisticPrompts'];
+  sessionsRef: UseAgentHubActionsParams['sessionsRef'];
+  setSessions: UseAgentHubActionsParams['setSessions'];
+  setControlPhase: UseAgentHubActionsParams['setControlPhase'];
+  refreshSnapshot: UseAgentHubActionsParams['refreshSnapshot'];
+  refreshActiveHistory: UseAgentHubActionsParams['refreshActiveHistory'];
+  timersRef: UseAgentHubActionsParams['timersRef'];
+  onToastRef: UseAgentHubActionsParams['onToastRef'];
+}): boolean {
+  const {
+    sent, optId, runnerId, hubSessionId, hostGen, stillSelected, options, setOptimisticPrompts,
+    sessionsRef, setSessions, setControlPhase, refreshSnapshot, refreshActiveHistory, timersRef, onToastRef,
+  } = params;
+  const { res, command, acquireControl, startedAt, cancelled } = sent;
+  if (cancelled) {
+    setOptimisticPrompts((prev) => settleCancelledOptimisticPrompt(prev, optId, res.clientCmdId));
+    if (stillSelected) {
+      const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
+      setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', action: 'prompt', fallbackControlled: Boolean(current?.controlConnected) }));
+    }
+    return false;
+  }
+  const errMsg = res.errorMessage ?? '发送远端指令失败';
+  setOptimisticPrompts((prev) => applyDispatchOutcomeToOptimisticPrompt(prev, (it) => it.id === optId, res, { hostGeneration: hostGen, command }, errMsg));
+  if (res.ok) {
+    triggerTactileFeedback('confirm');
+    const turnId = res.data?.receipt?.result?.turn?.id;
+    if (stillSelected && acquireControl && res.status === 202) setControlPhase(phase => phase === 'acquiring' ? 'readonly' : phase);
+    if (acquireControl && res.status !== 202) {
+      if (stillSelected) setControlPhase(p => p === 'interrupting' ? p : transitionControlFsm(p, { type: 'CMD_OK', action: 'acquire' }));
+      setSessions((prev) => applyAcceptedTurnStartToSessions(prev, runnerId, hubSessionId, hostGen, startedAt, turnId, canApplyTurnStart));
+    }
+    timersRef.current.schedule('snap', () => { void refreshSnapshot({ silent: true }); }, 600);
+    return true;
+  }
+  triggerTactileFeedback('reject');
+  if (res.errorCode === 'session_control_lost' || res.errorCode === 'session_not_bound') {
+    void refreshSnapshot({ silent: true, forceHello: true });
+  }
+  if (stillSelected && isUnknownOutcomeError(res.errorCode)) void refreshActiveHistory(true, { background: true });
+  if (stillSelected) {
+    const current = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId);
+    setControlPhase(p => transitionControlFsm(p, { type: 'CMD_FAIL', action: 'prompt', fallbackControlled: Boolean(current?.controlConnected) }));
+  }
+  onToastRef.current(errMsg);
+  if (options.replaceOptimisticId) rebindPendingRemoteSubmitDraft(options.replaceOptimisticId, optId);
+  options.onOptimisticFailed?.(optId);
+  return false;
 }

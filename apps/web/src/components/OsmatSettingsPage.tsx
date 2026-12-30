@@ -9,10 +9,10 @@ import { memo, Suspense, lazy, useCallback, useEffect, useId, useLayoutEffect, u
 import '../styles/settings-page.css';
 import { createPortal } from 'react-dom';
 import { useI18n } from '../i18n/messages';
-import { buildSettingsPluginCategoryMeta, useResolvedHostPluginRegistry, type HostPluginRegistry } from '../plugins';
+import { buildSettingsPluginCategoryMeta, resolveExternalUsageSubView, shouldResetUsagePluginSubView, useResolvedHostPluginRegistry, type HostPluginRegistry } from '../plugins';
 import { usePlatformGateway } from '../lib/platformGateway';
 import { getStoredGatewayBaseUrl } from '../state/productApiClient';
-import { resolveOptionalPluginAvailability } from '../state/pluginAvailability';
+import { isOptionalPluginRuntimePending, resolveOptionalPluginAvailability } from '../state/pluginAvailability';
 import type { OsmatUiPreferences, UpdateUiPrefsFn } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -20,6 +20,7 @@ import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { RemoteDesktopStore } from '../state/useRemoteDesktopStore';
 import type { OsmatProductStore } from '../types/product';
 import { formatLocalizedConnectionLabel } from '../utils/copyLabels';
+import { restoreFocusWithFallback } from '../utils/restoreFocusTarget';
 import { handleDesktopDragMouseDown, isMobilePlatformContext, isTauriDesktopHost } from '../utils/tauriHostBridge';
 import { DesktopWindowControls } from './DesktopWindowControls';
 import { DetailTitleSlot } from './DetailTitle';
@@ -40,7 +41,7 @@ import {
 import { consumeTopOverlayBack, registerOverlayBackHandler, type OsmatThemeMode } from './Primitives';
 import { SettingsAppearanceSection } from './SettingsAppearanceSection';
 import { clientVersion } from '../lib/clientRelease';
-import { SettingsChatPanel, SettingsNotificationsPanel } from './SettingsChatAndNotifPanels';
+import { SettingsChatPanel, SettingsNotificationsPanel, type ChatSubView } from './SettingsChatAndNotifPanels';
 import { SettingsConnectionPanel, formatHostSummary } from './SettingsConnectionPanel';
 import { SettingsPluginsPanel, SettingsSystemPanel, type PluginSubView } from './SettingsPluginsAndSystemPanels';
 import { SettingsUsagePanel, type UsageSubView } from './SettingsUsagePanel';
@@ -127,11 +128,8 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const isEn = locale === 'en';
   const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>('connection');
   const [titleSlot, setTitleSlot] = useState<HTMLHeadingElement | null>(null);
-  const pluginAvailability = resolveOptionalPluginAvailability({
-    connectionMode: store.connectionMode,
-    magpiePlugin,
-    dovetPlugin,
-  });
+  const optionalPluginInput = { connectionMode: store.connectionMode, magpiePlugin, dovetPlugin };
+  const pluginAvailability = resolveOptionalPluginAvailability(optionalPluginInput);
   const effectivePluginRegistry = useResolvedHostPluginRegistry({
     pluginRegistry,
     connectionMode: store.connectionMode,
@@ -146,7 +144,12 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const pluginCategoryMeta = buildSettingsPluginCategoryMeta(effectivePluginRegistry, isEn);
   const [pluginSubTarget, setPluginSubTarget] = useState<{ view?: PluginSubView; seq: number }>({ seq: 0 });
   const [usageView, setUsageView] = useState<UsageSubView>('root');
+  const [categoryResetSeq, setCategoryResetSeq] = useState<number>(0);
+  const isUsageSubPending = (targetSubView?: string) =>
+    isOptionalPluginRuntimePending({ ...optionalPluginInput, targetSubView, category: 'usage' });
+  const usageRuntimePending = isUsageSubPending(usageView);
   const [connSubTarget, setConnSubTarget] = useState<{ view?: 'root' | 'model' | 'agenthub' | 'gateway'; seq: number }>({ seq: 0 });
+  const [chatSubTarget, setChatSubTarget] = useState<{ view?: ChatSubView; seq: number }>({ seq: 0 });
   const [mobileDrillOpen, setMobileDrillOpen] = useState<boolean>(false);
   const [searchQuery, setSearchQuery] = useState<string>('');
   const searchOrigin = useRef('');
@@ -200,6 +203,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
       }
       setConnSubTarget({ seq: 0 });
       setPluginSubTarget({ seq: 0 });
+      setChatSubTarget({ seq: 0 });
       setUsageView('root');
       setSearchQuery('');
       searchOrigin.current = '';
@@ -208,14 +212,10 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
       setHeaderScrolled(false);
       const restoreTarget = prevFocusRef.current;
       prevFocusRef.current = null;
-      if (restoreTarget) {
-        const raf = window.requestAnimationFrame(() => {
-          if (restoreTarget.isConnected) {
-            restoreTarget.focus({ preventScroll: true });
-          }
-        });
-        return () => window.cancelAnimationFrame(raf);
-      }
+      const raf = window.requestAnimationFrame(() => {
+        restoreFocusWithFallback(restoreTarget, { isMobile, container: pageRef.current });
+      });
+      return () => window.cancelAnimationFrame(raf);
     }
     return undefined;
   }, [isOpen]);
@@ -234,36 +234,27 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     setDrillDir(isMobile ? 'forward' : 'none');
     if (isMobile) setMobileDrillOpen(true);
     const requestedSub = (externalNavTarget.subView ?? externalNavTarget.pluginSubView)?.trim() || undefined;
+    setConnSubTarget({ seq: 0 });
+    setPluginSubTarget({ seq: 0 });
+    setChatSubTarget({ seq: 0 });
+    setUsageView('root');
     if (externalNavTarget.category === 'plugins' || externalNavTarget.category === 'remote') {
       setPluginSubTarget({ view: (requestedSub as PluginSubView | undefined) ?? 'root', seq: externalNavTarget.seq });
-      setConnSubTarget({ seq: 0 });
-      setUsageView('root');
     } else if (externalNavTarget.category === 'usage') {
-      const validUsageSub =
-        requestedSub === 'local' ||
-        requestedSub === 'workstations' ||
-        Boolean(requestedSub && usagePlugins.some((p) => p.id === requestedSub && p.manifest.enabled));
-      setUsageView(validUsageSub && requestedSub ? requestedSub : 'root');
-      setConnSubTarget({ seq: 0 });
-      setPluginSubTarget({ seq: 0 });
+      setUsageView(resolveExternalUsageSubView(requestedSub, usagePlugins, isUsageSubPending(requestedSub)));
     } else if (externalNavTarget.category === 'connection') {
       setConnSubTarget({ view: (requestedSub as 'root' | 'model' | 'agenthub' | 'gateway' | undefined) ?? 'root', seq: externalNavTarget.seq });
-      setPluginSubTarget({ seq: 0 });
-      setUsageView('root');
-    } else {
-      setConnSubTarget({ seq: 0 });
-      setPluginSubTarget({ seq: 0 });
-      setUsageView('root');
+    } else if (externalNavTarget.category === 'chat') {
+      setChatSubTarget({ view: (requestedSub as ChatSubView | undefined) ?? 'main', seq: externalNavTarget.seq });
     }
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
-  }, [externalNavTarget, isMobile, enabledUsagePluginKey]);
+  }, [externalNavTarget, isMobile, enabledUsagePluginKey, usageRuntimePending]);
 
   useEffect(() => {
-    if (usageView === 'root' || usageView === 'local' || usageView === 'workstations') return;
-    if (!usagePlugins.some((p) => p.id === usageView && p.manifest.enabled)) {
+    if (shouldResetUsagePluginSubView(usageView, usagePlugins, usageRuntimePending)) {
       setUsageView('root');
     }
-  }, [usageView, enabledUsagePluginKey]);
+  }, [usageView, enabledUsagePluginKey, usageRuntimePending]);
 
   useEffect(() => {
     if (isOpen) onActiveCategoryChange?.(activeCategory);
@@ -285,8 +276,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
     setUsageView(view);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setHeaderScrolled(false);
-    scheduleFocus(() => detailInnerRef.current);
-  }, [scheduleFocus]);
+  }, []);
   const back = useRef<() => void>(() => {});
   back.current = () => {
     if (searchQuery) {
@@ -320,16 +310,18 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
   const handleSelectCategory = useCallback((id: SettingsCategoryId, fromSearch = false) => {
     searchOrigin.current = fromSearch ? searchQuery : '';
     setDrillDir(isMobile ? 'forward' : 'none');
+    if (!isMobile && !fromSearch && id === activeCategory) setCategoryResetSeq((seq) => seq + 1);
     setActiveCategory(id);
     setConnSubTarget({ seq: 0 });
     setPluginSubTarget({ seq: 0 });
+    setChatSubTarget({ seq: 0 });
     setUsageView('root');
     setSearchQuery('');
     if (isMobile) setMobileDrillOpen(true);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
     setHeaderScrolled(false);
     if (isMobile || fromSearch) scheduleFocus(() => detailInnerRef.current);
-  }, [isMobile, scheduleFocus, searchQuery]);
+  }, [activeCategory, isMobile, scheduleFocus, searchQuery]);
 
   const handleScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
     const next = e.currentTarget.scrollTop > 8;
@@ -423,7 +415,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
         label: t.secChat,
         summary: isEn ? 'Thinking, Tools & Skills' : '思考过程 · 工具合并 · 技能',
         icon: <IconChat size={16} />,
-        keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 上下文 压缩 compact context 技能 skills .osmat 配置 目录 代码换行 shortcuts 快捷键 keyboard 键盘`,
+        keywords: `${t.secChat} steer queue reasoning 思考过程 tool 工具合并 上下文 压缩 compact context web search 联网搜索 searxng brave tavily duckduckgo 技能 skills .osmat 配置 目录 代码换行 shortcuts 快捷键 keyboard 键盘`,
       },
       {
         id: 'notifications',
@@ -514,6 +506,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           return (
             <PlatformAccountPanel
               store={store}
+              settingsOpen={isOpen}
               onWorkspaceSwitched={() => {
                 remoteDesktop?.dismissAllOverlays();
                 agentHub?.clearRemoteTarget();
@@ -522,12 +515,12 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           );
         case 'remote':
         case 'plugins':
-          return <PlatformDevicesPanel store={store} agentHub={agentHub} remoteDesktop={remoteDesktop} />;
+          return <PlatformDevicesPanel store={store} agentHub={agentHub} remoteDesktop={remoteDesktop} settingsOpen={isOpen} />;
         case 'usage':
           return (
             <div className="settings-pane-stack">
               <Suspense fallback={<div className="osmat-skeleton-card" style={{ height: 220 }} />}>
-                <PlatformInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={agentHub?.runners ?? []} onToast={store.pushToast} />
+                <PlatformInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={agentHub?.runners ?? []} verifiedLocalRunnerId={agentHub?.verifiedLocalRunnerId} onToast={store.pushToast} />
               </Suspense>
             </div>
           );
@@ -560,7 +553,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             />
           );
         case 'system':
-          return <PlatformSystemAuditPanel store={store} resetAppearance={resetAppearance} />;
+          return <PlatformSystemAuditPanel store={store} resetAppearance={resetAppearance} settingsOpen={isOpen} />;
       }
     }
     switch (activeCategory) {
@@ -582,6 +575,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             magpiePlugin={magpiePlugin}
             magpieAvailable={pluginAvailability.magpieAvailable}
             pluginRegistry={effectivePluginRegistry}
+            settingsOpen={isOpen}
             subView={usageView}
             onNavigate={navigateUsage}
             onOpenPlatformLogin={openPlatformLogin}
@@ -616,6 +610,8 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
             isMobile={isMobile}
             draftEndpoint={activeDraftEndpoint}
             onOpenShortcuts={onOpenShortcuts}
+            initialSubView={chatSubTarget.view}
+            initialSubViewSeq={chatSubTarget.seq}
           />
         );
       case 'notifications':
@@ -747,7 +743,7 @@ export const OsmatSettingsPage = memo(function OsmatSettingsPage({
           <div
             ref={detailInnerRef}
             tabIndex={-1}
-            key={showMobileIndex ? 'index' : q ? 'search' : `${activeCategory}:${usageView}`}
+            key={showMobileIndex ? 'index' : q ? 'search' : `${activeCategory}:${categoryResetSeq}`}
             className="settings-md-detail-inner"
             data-dir={enteringMobileWhileOpen ? 'none' : drillDir}
           >

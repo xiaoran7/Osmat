@@ -138,6 +138,7 @@ fn serializes_osmat_runner_status_with_port_conflict_and_extended_fields() {
         managed_by_osmat: false,
         supervised_by: "tauri-host".to_string(),
         port_occupied_by_other: true,
+        runner_starting: false,
         host_not_running: false,
         binary_found: true,
         binary_name: Some("osmat-runner.exe".to_string()),
@@ -165,6 +166,7 @@ fn serializes_osmat_runner_status_with_port_conflict_and_extended_fields() {
 
     let json = serde_json::to_value(&status).expect("status must serialize to JSON");
     assert_eq!(json["portOccupiedByOther"], serde_json::json!(true));
+    assert_eq!(json["runnerStarting"], serde_json::json!(false));
     assert_eq!(
         json["runningBinaryKind"],
         serde_json::json!("legacy-agenthub-runner")
@@ -209,6 +211,7 @@ fn stub_runner_status(state: &str, port_conflict: bool) -> OsmatRunnerStatus {
         managed_by_osmat: state == "managed_running",
         supervised_by: "tauri-host".to_string(),
         port_occupied_by_other: port_conflict,
+        runner_starting: false,
         host_not_running: false,
         binary_found: true,
         binary_name: Some("osmat-runner.exe".to_string()),
@@ -516,6 +519,7 @@ fn auto_start_preserves_live_managed_child_and_cage_while_manual_start_reaps_hun
     let mut armed_binary_found = None;
     let auto_res = resolve_start_reap_or_reuse(
         false,
+        false,
         &child_slot,
         &cage_slot,
         live_status.clone(),
@@ -550,6 +554,7 @@ fn auto_start_preserves_live_managed_child_and_cage_while_manual_start_reaps_hun
     let mut manual_reprobed = false;
     let manual_res = resolve_start_reap_or_reuse(
         true,
+        false,
         &child_slot,
         &cage_slot,
         live_status,
@@ -589,6 +594,7 @@ fn post_reap_external_running_reuses_readonly_instead_of_spawning_duplicate() {
 
     let mut reused_state = None;
     let res = resolve_start_reap_or_reuse(
+        false,
         false,
         &child_slot,
         &cage_slot,

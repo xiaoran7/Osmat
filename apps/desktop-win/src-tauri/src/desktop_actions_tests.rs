@@ -157,6 +157,7 @@ fn dispatch_external_open_choose_maps_channel_results_dropped_sender_and_dispatc
 fn toast_treats_message_as_text() {
     let target = DesktopNotificationTarget {
         session_id: Some("ah:r1::s1".into()),
+        approval_id: Some("ap&1".into()),
         runner_id: Some("r1".into()),
         hub_session_id: None,
         question_id: Some("q&1".into()),
@@ -166,6 +167,7 @@ fn toast_treats_message_as_text() {
     assert!(content.contains("&lt;/text&gt;  &lt;actions/&gt;"));
     assert!(content.contains(r#"<toast launch=""#));
     assert!(content.contains("&quot;sessionId&quot;:&quot;ah:r1::s1&quot;"));
+    assert!(content.contains("&quot;approvalId&quot;:&quot;ap&amp;1&quot;"));
     assert!(!content.contains("<audio"));
     let xml = XmlDocument::new().unwrap();
     xml.LoadXml(&HSTRING::from(content)).unwrap();
@@ -223,6 +225,7 @@ fn notification_target_normalizes_and_roundtrips_pending_slot() {
     let _ = take_pending_notification_target();
     assert!(DesktopNotificationTarget {
         session_id: Some("   ".into()),
+        approval_id: Some("  ".into()),
         runner_id: None,
         hub_session_id: Some("".into()),
         question_id: None,
@@ -232,12 +235,14 @@ fn notification_target_normalizes_and_roundtrips_pending_slot() {
 
     store_pending_notification_target(DesktopNotificationTarget {
         session_id: Some(" ah:r1::s1 ".into()),
+        approval_id: Some(" ap-9 ".into()),
         runner_id: Some(" r1 ".into()),
         hub_session_id: Some(" s1 ".into()),
         question_id: Some(" q-42 ".into()),
     });
     let taken = take_pending_notification_target().expect("pending target");
     assert_eq!(taken.session_id.as_deref(), Some("ah:r1::s1"));
+    assert_eq!(taken.approval_id.as_deref(), Some("ap-9"));
     assert_eq!(taken.runner_id.as_deref(), Some("r1"));
     assert_eq!(taken.hub_session_id.as_deref(), Some("s1"));
     assert_eq!(taken.question_id.as_deref(), Some("q-42"));
@@ -248,12 +253,14 @@ fn notification_target_normalizes_and_roundtrips_pending_slot() {
 fn desktop_notification_click_script_serializes_camel_case_payload() {
     let target = DesktopNotificationTarget {
         session_id: None,
+        approval_id: Some("ap1".into()),
         runner_id: Some("r1".into()),
         hub_session_id: Some("s1".into()),
         question_id: Some("q1".into()),
     };
     let script = desktop_notification_click_script(&target).expect("script");
     assert!(script.contains("osmat-desktop-notification-click"));
+    assert!(script.contains("\"approvalId\":\"ap1\""));
     assert!(script.contains("\"runnerId\":\"r1\""));
     assert!(script.contains("\"hubSessionId\":\"s1\""));
     assert!(script.contains("\"questionId\":\"q1\""));
@@ -406,4 +413,114 @@ fn disable_launch_at_login_maps_success_and_not_found_to_ok_and_propagates_real_
     let access_denied = map_disable_registry_error(5, "RegDeleteValueW");
     assert!(access_denied.is_err());
     assert!(access_denied.unwrap_err().contains("5"));
+}
+
+fn should_reconcile_cmd(is_reg_sz: bool, cmd: &str, current_exe: &Path) -> bool {
+    should_reconcile_launch_at_login_entry(is_reg_sz, &encode_utf16_le_nul(cmd), current_exe)
+}
+
+#[test]
+fn reconcile_launch_at_login_migrates_stale_and_deleted_portable_entries() {
+    let dir = env::temp_dir().join(format!("osmat-autostart-reconcile-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let old_dir = dir.join("Osmat-v2.11.6");
+    let new_dir = dir.join("Osmat-v2.11.7");
+    let deleted_dir = dir.join("Osmat-v2.11.5");
+    fs::create_dir_all(&old_dir).expect("create old dir");
+    fs::create_dir_all(&new_dir).expect("create new dir");
+
+    let old_exe = old_dir.join("osmat-desktop.exe");
+    let new_exe = new_dir.join("osmat-desktop.exe");
+    let deleted_exe = deleted_dir.join("osmat-desktop.exe");
+    fs::write(&old_exe, b"MZ").expect("write old exe");
+    fs::write(&new_exe, b"MZ").expect("write new exe");
+
+    // Stale sibling portable binary still on disk should reconcile to current_exe.
+    let old_cmd = format_launch_at_login_command(&old_exe);
+    assert!(should_reconcile_cmd(true, &old_cmd, &new_exe));
+
+    // Deleted old portable binary should also reconcile to current_exe.
+    let deleted_cmd = format_launch_at_login_command(&deleted_exe);
+    assert!(should_reconcile_cmd(true, &deleted_cmd, &new_exe));
+
+    // Case-variant filename in registry entry should still be recognized as osmat-desktop.exe.
+    let upper_name_cmd = format_launch_at_login_command(&deleted_dir.join("OSMAT-DESKTOP.EXE"));
+    assert!(should_reconcile_cmd(true, &upper_name_cmd, &new_exe));
+
+    // Already matching current_exe must not trigger a write.
+    let new_cmd = format_launch_at_login_command(&new_exe);
+    assert!(!should_reconcile_cmd(true, &new_cmd, &new_exe));
+
+    // Extended-length prefix and slash variants of current_exe must not trigger a write.
+    let current_win = Path::new(r"C:\Apps\Osmat-v2.11.7\osmat-desktop.exe");
+    assert!(!should_reconcile_cmd(
+        true,
+        r#""\\?\C:\Apps\Osmat-v2.11.7\osmat-desktop.exe" --headless-tray"#,
+        current_win
+    ));
+    assert!(!should_reconcile_cmd(
+        true,
+        r#""C:/Apps/Osmat-v2.11.7/osmat-desktop.exe" --headless-tray"#,
+        current_win
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconcile_launch_at_login_rejects_invalid_non_osmat_and_dev_target_entries() {
+    let portable_current = Path::new(r"C:\Apps\Osmat-v2.11.7\osmat-desktop.exe");
+    let stale_osmat_cmd = r#""C:\Apps\Osmat-v2.11.6\osmat-desktop.exe" --headless-tray"#;
+
+    // Non-REG_SZ registry values and invalid UTF-16 payloads must be left untouched.
+    assert!(!should_reconcile_cmd(
+        false,
+        stale_osmat_cmd,
+        portable_current
+    ));
+    assert!(!should_reconcile_launch_at_login_entry(
+        true,
+        &[0u8; 3],
+        portable_current
+    ));
+
+    // Malformed or custom commands must not be overwritten.
+    for bad in [
+        "",
+        "\"\" --headless-tray",
+        r"C:\Apps\Osmat-v2.11.6\osmat-desktop.exe --headless-tray",
+        r#""C:\Apps\Osmat-v2.11.6\osmat-desktop.exe""#,
+        r#""C:\Apps\Osmat-v2.11.6\osmat-desktop.exe" --other"#,
+    ] {
+        assert!(
+            !should_reconcile_cmd(true, bad, portable_current),
+            "should not reconcile malformed command {bad:?}"
+        );
+    }
+
+    // Non-Osmat executables must never be overwritten.
+    for other_exe in [
+        r#""C:\Apps\Other\other-app.exe" --headless-tray"#,
+        r#""C:\Apps\Osmat\osmat-desktop-old.exe" --headless-tray"#,
+        r#""C:\Apps\Osmat\osmat-desktop.exe\" --headless-tray"#,
+    ] {
+        assert!(
+            !should_reconcile_cmd(true, other_exe, portable_current),
+            "should not reconcile non-Osmat target {other_exe:?}"
+        );
+    }
+
+    // Local Cargo debug/release builds must never hijack an installed portable autostart entry.
+    for dev_exe in [
+        r"C:\src\Osmat\apps\desktop-win\target\debug\osmat-desktop.exe",
+        r"C:\src\Osmat\apps\desktop-win\target\release\osmat-desktop.exe",
+        r"C:\src\Osmat\apps\desktop-win\target\x86_64-pc-windows-msvc\release\osmat-desktop.exe",
+        "/tmp/osmat/target/debug/osmat-desktop.exe",
+        "/tmp/osmat/target/release/osmat-desktop.exe",
+    ] {
+        assert!(
+            !should_reconcile_cmd(true, stale_osmat_cmd, Path::new(dev_exe)),
+            "should not reconcile from dev build {dev_exe:?}"
+        );
+    }
 }

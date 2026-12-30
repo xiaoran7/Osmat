@@ -3,7 +3,7 @@ import {
   type MessageImage, type RemoteAttachment, type RemoteCommandRecord,
 } from '@xiaoran7/agenthub-remote-core/fold';
 import { codexDisplayItem } from '../lib/codexTranscript';
-import { commandPrompt } from '../lib/remoteFollowUps';
+import { commandPrompt, isCommittedRemoteReceiptStatus } from '../lib/remoteFollowUps';
 import type { MergedRemoteTranscriptItem, OptimisticRemoteAttachment } from './agentHubFsm';
 
 const imagesByMessage = new Map<string, MessageImage[]>();
@@ -78,7 +78,7 @@ export function restorePromptImages(
 ) {
   const candidates: CandidateCommand[] = [];
   for (const record of commands) {
-    if (record.receipt?.status !== 'accepted' || record.command.hub_session_id !== hub) continue;
+    if (!isCommittedRemoteReceiptStatus(record.receipt?.status) || record.command.hub_session_id !== hub) continue;
     const prompt = commandPrompt(record);
     if (!prompt?.attachments?.some(isRasterImageAttachment)) continue;
     const action = record.command.command;
@@ -87,7 +87,7 @@ export function restorePromptImages(
     candidates.push({
       prompt,
       clientCmdId: record.command.client_cmd_id,
-      turnId: record.receipt.result?.turn?.id ?? expectedTurnId,
+      turnId: record.receipt?.result?.turn?.id ?? expectedTurnId,
       normText: normalizeMatchText(promptWithFiles(prompt.text, prompt.attachments)),
       rasterNames: prompt.attachments.filter(isRasterImageAttachment).map(file => file.name),
     });

@@ -21,6 +21,7 @@ import {
   type PlatformWorkspaceSummary,
 } from '../lib/platformGateway';
 import type { OsmatProductStore } from '../types/product';
+import { useSettingsReopenRefresh } from '../utils/useSettingsReopenRefresh';
 import { IconLogOut } from './Icons';
 import { SettingsDivider, SettingsInfoRow, SettingsSection } from './Primitives';
 
@@ -153,9 +154,11 @@ function applySwitchedWorkspace(
 export function PlatformAccountPanel({
   store,
   onWorkspaceSwitched,
+  settingsOpen = true,
 }: {
   store: OsmatProductStore;
   onWorkspaceSwitched?: () => void;
+  settingsOpen?: boolean;
 }) {
   const { locale } = useI18n();
   const isEn = locale === 'en';
@@ -244,6 +247,12 @@ export function PlatformAccountPanel({
       sessionsAbortRef.current = null;
     };
   }, [userId, loadSessions]);
+
+  useSettingsReopenRefresh(settingsOpen, () => {
+    if (userId) {
+      void loadSessions();
+    }
+  });
 
   if (!account) return null;
 

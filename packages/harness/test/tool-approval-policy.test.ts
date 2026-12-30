@@ -17,6 +17,7 @@ import {
   analyzeTaskPrompt,
   classifyToolApprovalCategory,
   evaluateToolApprovalRequirement,
+  resolveEffectiveSessionAllowedTools,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
 } from '../src/index.js';
@@ -274,8 +275,8 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
         category: 'readOnlyFiles',
         autoWhenOn: null,
         autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
-        strictWhenOn: null,
-        strictWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: 'STRICT_MODE_APPROVAL',
+        strictWhenOff: 'STRICT_MODE_APPROVAL',
       },
       {
         label: 'alias_read via extraToolAliases (readOnlyFiles)',
@@ -283,8 +284,8 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
         category: 'readOnlyFiles',
         autoWhenOn: null,
         autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
-        strictWhenOn: null,
-        strictWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: 'STRICT_MODE_APPROVAL',
+        strictWhenOff: 'STRICT_MODE_APPROVAL',
       },
       {
         label: 'alias_write via extraToolAliases (workspaceEdits)',
@@ -319,8 +320,8 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
         category: 'webAccess',
         autoWhenOn: null,
         autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
-        strictWhenOn: null,
-        strictWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: 'STRICT_MODE_APPROVAL',
+        strictWhenOff: 'STRICT_MODE_APPROVAL',
       },
       {
         label: 'alias_mcp list_tools read-only action (mcpTools)',
@@ -328,8 +329,8 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
         category: 'mcpTools',
         autoWhenOn: null,
         autoWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
-        strictWhenOn: null,
-        strictWhenOff: 'CATEGORY_APPROVAL_REQUIRED',
+        strictWhenOn: 'STRICT_MODE_APPROVAL',
+        strictWhenOff: 'STRICT_MODE_APPROVAL',
       },
       {
         label: 'alias_mcp call_tool mutating action (mcpTools)',
@@ -679,5 +680,57 @@ describe('@osmat/harness — tool approval policy & auto-approve matrix', () => 
       { toolName: 'exec_shell', code: 'HIGH_RISK_SHELL_APPROVAL' },
       { toolName: 'delete_file', code: 'DELETE_FILE_APPROVAL' },
     ]);
+  });
+
+  it('re-reads getSessionAllowedTools on later turns and delegated subagents after mid-run revocation', async () => {
+    const localSet = new Set(['write_file']);
+    expect(resolveEffectiveSessionAllowedTools(localSet)).toBe(localSet);
+    expect([...resolveEffectiveSessionAllowedTools(localSet, () => ['edit_file'])]).toEqual(['edit_file']);
+    const liveSet = new Set(['read_file']);
+    expect(resolveEffectiveSessionAllowedTools(localSet, () => liveSet)).toBe(liveSet);
+
+    const { model, diy, workspace, writtenPaths, makeTurn } = createLoopFixtures();
+    let liveAllowed = ['write_file'];
+    let parentTurn = 0;
+    let childTurn = 0;
+    const streamTurn: WireStreamFn = async (req) => {
+      const isChild = req.messages.some((m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('SUB_REVOKE_CHECK'));
+      if (isChild) {
+        childTurn += 1;
+        return childTurn === 1
+          ? makeTurn([makeCall('write_file', { path: 'sub.txt', content: 'denied' }, 'tc_sub_w')])
+          : makeTurn([], 'Child done');
+      }
+      parentTurn += 1;
+      if (parentTurn === 1) return makeTurn([makeCall('write_file', { path: 'a.txt', content: 'turn1' }, 'tc_t1')]);
+      if (parentTurn === 2) {
+        liveAllowed = [];
+        return makeTurn([
+          makeCall('write_file', { path: 'b.txt', content: 'turn2' }, 'tc_t2'),
+          makeCall('delegate_subagent', { role: 'Worker', task: 'SUB_REVOKE_CHECK', readonly: false }, 'tc_sub'),
+        ]);
+      }
+      return makeTurn([], 'Parent done');
+    };
+
+    const promptedIds: string[] = [];
+    const decision = routeTaskAndModel(model, analyzeTaskPrompt('write files across turns', 'desktop'), diy, 'pi-sovereign');
+    const res = await runAdaptiveAgentLoop({
+      sessionId: 'sess-live-revoke',
+      prompt: 'write files across turns',
+      model, decision, diy, workspace, streamTurn,
+      permissionPolicy: 'strict',
+      sessionAllowedTools: ['write_file'],
+      getSessionAllowedTools: () => liveAllowed,
+      awaitToolApproval: async (req) => {
+        promptedIds.push(req.toolCallId);
+        if (req.toolCallId === 'tc_sub') return { approved: true };
+        return { approved: false, reason: 'revoked in session' };
+      },
+    });
+
+    expect(res.ok).toBe(true);
+    expect(promptedIds).toEqual(['tc_t2', 'tc_sub', 'tc_sub_w']);
+    expect(writtenPaths).toEqual(['a.txt']);
   });
 });

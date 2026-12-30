@@ -2,10 +2,25 @@ import type { PersistentChatSession } from '@osmat/protocol';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from './agenthubRemoteClient';
 import {
   deriveAgentHubSessionStatus, getAgentBrandMeta, normalizeAgentProviderId,
-  type AgentHubSidebarItem,
+  type AgentHubSidebarItem, type AgentHubSidebarSubItem,
 } from './agenthubSessionTree';
 import { subItemMatchesQuery } from './agenthubSubagentTree';
 import { normalizeReadableWorkspacePath } from './agenthubWorkspaceFormat';
+import {
+  buildWorkspaceFilterOptions,
+  canonicalWorkspaceKey,
+  conversationWorkspaceKey,
+  shouldShowWorkspaceFilter,
+  type WorkspaceFilterOption,
+} from './sidebarWorkspaceFilter';
+
+export {
+  buildWorkspaceFilterOptions,
+  canonicalWorkspaceKey,
+  conversationWorkspaceKey,
+  shouldShowWorkspaceFilter,
+  type WorkspaceFilterOption,
+};
 
 export const LOCAL_DEVICE = 'local:';
 
@@ -171,7 +186,7 @@ export function isSidebarScopeHydrating(params: {
   return selected.online && (params.loading || isRunnerHydrating(selected));
 }
 
-export function conversationSelectionKey(item: Conversation): string {
+export function conversationSelectionKey(item: Conversation | AgentHubSidebarSubItem): string {
   return item.kind !== 'local' && item.providerSessionId
     ? [item.runnerId, item.providerSessionId.toLowerCase()].join('/')
     : item.key;
@@ -180,6 +195,7 @@ export function conversationSelectionKey(item: Conversation): string {
 export function partitionConversationsByTab(
   items: readonly Conversation[],
   isRemoteArchived: (item: AgentHubSidebarItem) => boolean,
+  isRemotePinned?: (item: AgentHubSidebarItem) => boolean,
 ): { active: Conversation[]; pinned: Conversation[]; archived: Conversation[] } {
   const active: Conversation[] = [];
   const pinned: Conversation[] = [];
@@ -189,7 +205,7 @@ export function partitionConversationsByTab(
       archived.push(item);
     } else {
       active.push(item);
-      if (item.kind === 'local' && item.session.pinned) pinned.push(item);
+      if (item.kind === 'local' ? item.session.pinned : isRemotePinned?.(item)) pinned.push(item);
     }
   }
   return { active, pinned, archived };
@@ -251,18 +267,22 @@ export function resolveCrossSessionSearchScope(params: {
   device: string;
   localRunnerId?: string;
   selectedAgentId: string;
+  selectedWorkspaceKey?: string;
+  hostPlatform?: string | null;
   tabPool: readonly Conversation[];
 }): CrossSessionSearchScope {
-  const { device, localRunnerId, selectedAgentId, tabPool } = params;
+  const { device, localRunnerId, selectedAgentId, selectedWorkspaceKey = 'all', hostPlatform, tabPool } = params;
   const isLocalDevice = device === 'all' || device === LOCAL_DEVICE || (Boolean(localRunnerId) && device === localRunnerId);
   if (!isLocalDevice) {
     return { enabled: false, allowedSessionIds: null };
   }
   const targetAgent = selectedAgentId === 'all' ? 'all' : normalizeAgentProviderId(selectedAgentId);
+  const targetWorkspace = selectedWorkspaceKey && selectedWorkspaceKey !== 'all' ? selectedWorkspaceKey : 'all';
   const allowed = new Set<string>();
   for (const item of tabPool) {
     if (item.kind !== 'local') continue;
     if (targetAgent !== 'all' && item.normalizedAgent !== targetAgent) continue;
+    if (targetWorkspace !== 'all' && conversationWorkspaceKey(item, hostPlatform) !== targetWorkspace) continue;
     allowed.add(item.session.sessionId);
   }
   if (allowed.size === 0) {
@@ -271,8 +291,21 @@ export function resolveCrossSessionSearchScope(params: {
   return { enabled: true, allowedSessionIds: allowed };
 }
 
-export function filterConversations(items: readonly Conversation[], device: string, agent: string, query: string, isEn: boolean) {
-  const pool = device === 'all' ? items : items.filter(item => item.runnerId === device);
+export function filterConversations(
+  items: readonly Conversation[],
+  device: string,
+  agent: string,
+  query: string,
+  isEn: boolean,
+  workspace = 'all',
+  hostPlatform?: string | null,
+) {
+  const devicePool = device === 'all' ? items : items.filter(item => item.runnerId === device);
+  const targetWorkspace = workspace && workspace !== 'all' ? workspace : 'all';
+  const workspaceOptions = buildWorkspaceFilterOptions(devicePool, targetWorkspace, isEn, hostPlatform);
+  const pool = targetWorkspace === 'all'
+    ? devicePool
+    : devicePool.filter(item => conversationWorkspaceKey(item, hostPlatform) === targetWorkspace);
   const counts = new Map<string, number>();
   for (const item of pool) counts.set(item.normalizedAgent, (counts.get(item.normalizedAgent) ?? 0) + 1);
   if (agent !== 'all' && !counts.has(agent)) counts.set(agent, 0);
@@ -283,6 +316,7 @@ export function filterConversations(items: readonly Conversation[], device: stri
   const search = query.trim().toLowerCase();
   return {
     agentOptions,
+    workspaceOptions,
     items: pool.filter(item => {
       if (agent !== 'all' && agent !== item.normalizedAgent) return false;
       return !search || [item.title, item.workspaceLeaf, item.workspacePath, item.runnerLabel, item.agent,

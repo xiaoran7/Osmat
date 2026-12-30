@@ -193,7 +193,7 @@ export function assertControlStripCssAccessibilityAndGlass(): void {
     }
   }
 
-  // 3. Focus-ring vertical clearance for desktop (28px) and coarse pointer (40px)
+  // 3. Focus-ring vertical clearance for desktop (28px) and coarse pointer (44px)
   const focusMatch = legacyCss.match(/\.btn:focus-visible\s*\{([^}]+)\}/);
   expect(focusMatch).not.toBeNull();
   const outlineWidth = Number(focusMatch![1]!.match(/outline:\s*(\d+)px/)?.[1] ?? 0);
@@ -213,7 +213,9 @@ export function assertControlStripCssAccessibilityAndGlass(): void {
     verticalPaddingPx >= requiredOutwardPx || Boolean(insetFocusMatch),
     `Expected .ah-context-strip.is-unified vertical padding (${verticalPaddingPx}px) >= ${requiredOutwardPx}px or inset focus ring`,
   ).toBe(true);
-  expect(uxCss).toMatch(/@media\s*\(pointer:\s*coarse\)\s*\{[^}]*\.ah-strip-action-btn[^}]*min-block-size:\s*40px/);
+  expect(uxCss).toMatch(
+    /@media\s*\(pointer:\s*coarse\)\s*\{[^}]*\.ah-strip-action-btn[^}]*min-block-size:\s*(?:var\(--osmat-target-coarse,\s*44px\)|44px)/,
+  );
 
   // 4. Component renders unified strip with offline danger pill
   const offlineHtml = renderToStaticMarkup(

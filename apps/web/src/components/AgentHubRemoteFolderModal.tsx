@@ -24,6 +24,10 @@ function requestError(error: unknown, m: OsmatMessageBundle) {
 
 function folderError(code: string | undefined, fallback: string, m: OsmatMessageBundle, isEn: boolean) {
   switch (code) {
+    case 'REQUEST_TIMEOUT':
+    case 'request_timeout': return m.ahFolderTimeout;
+    case 'NETWORK_ERROR':
+    case 'network_error': return m.ahFolderNetworkErr;
     case 'invalid_folder_name': return m.ahFolderInvalidName;
     case 'invalid_body': return m.ahFolderInvalidBody;
     case 'already_exists':
@@ -295,8 +299,9 @@ export function AgentHubRemoteFolderModal({
             onChange={(e) => setNewDirName(e.target.value)}
             {...imeGuard.inputProps}
             onKeyDown={(e) => {
-              if (e.key === 'Enter' && imeGuard.isComposingKeyEvent(e)) {
+              if ((e.key === 'Enter' || e.key === 'Escape') && imeGuard.isComposingKeyEvent(e)) {
                 e.preventDefault();
+                if (e.key === 'Escape') e.stopPropagation();
               }
             }}
           />

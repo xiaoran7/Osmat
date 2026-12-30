@@ -397,6 +397,9 @@ describe('workspace MCP symlink containment guard', () => {
       expect(existsSync(expectedConfigPath)).toBe(true);
 
       expect(computeProjectMcpConfigHash(linkWs)).toMatch(/^[a-f0-9]{64}$/);
+      expect(isProjectMcpApproved(linkWs, homeDir)).toBe(false);
+      expect(isProjectMcpApproved(realWs, homeDir)).toBe(false);
+      expect((await trustWorkspaceLocalMcpConfig(true, { osmatHomeDir: homeDir, workspaceRoot: linkWs })).ok).toBe(true);
       expect(isProjectMcpApproved(linkWs, homeDir)).toBe(true);
       expect(isProjectMcpApproved(realWs, homeDir)).toBe(true);
       expect(resolveLocalMcpConfigPath({ osmatHomeDir: homeDir, workspaceRoot: linkWs })).toBe(expectedConfigPath);

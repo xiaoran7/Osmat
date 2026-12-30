@@ -133,4 +133,96 @@ describe('@osmat/server — plan permission policy', () => {
     expect(sseText).toContain('"type":"run_done"');
     expect(existsSync(join(dir, 'mutated.txt'))).toBe(false);
   });
+
+  it('compiles POST /v1/prompt/compile in plan mode with read-only tools, <plan_mode_readonly>, and matching configurationHash', async () => {
+    const dir = makeTmp();
+    const EMPTY_USAGE = { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const streamTurnOverride: WireStreamFn = async (params) => ({
+      ok: true,
+      text: 'Plan verified.',
+      toolCalls: [],
+      stopReason: 'end_turn',
+      protocolUsed: 'anthropic-messages',
+      resolvedModel: params.model.id,
+      usage: { ...EMPTY_USAGE },
+      ttftMs: 1,
+      durationMs: 2,
+    } satisfies WireTurnResult);
+
+    const srv = createOsmatServer({
+      dataDir: dir,
+      workspaceDir: dir,
+      skipAdbProbe: true,
+      autoStartRunner: false,
+      streamTurnOverride,
+    });
+    activeServers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const compilePlanRes = await fetch(`${url}/v1/prompt/compile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        modelId: 'claude-opus-4.6',
+        workspacePath: dir,
+        harnessMode: 'pi-sovereign',
+        permissionPolicy: 'plan',
+      }),
+    });
+    expect(compilePlanRes.status).toBe(200);
+    const planPreview = (await compilePlanRes.json()) as {
+      ok: boolean;
+      activeToolNames: string[];
+      combinedText: string;
+      configurationHash?: string;
+    };
+    expect(planPreview.ok).toBe(true);
+    expect(planPreview.activeToolNames).toContain('read_file');
+    expect(planPreview.activeToolNames).toContain('todo_write');
+    expect(planPreview.activeToolNames).not.toContain('write_file');
+    expect(planPreview.activeToolNames).not.toContain('edit_file');
+    expect(planPreview.activeToolNames).not.toContain('exec_shell');
+    expect(planPreview.combinedText).toContain('<plan_mode_readonly>');
+
+    const streamRes = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({
+        prompt: 'Plan changes without editing',
+        modelId: 'claude-opus-4.6',
+        upstreamBaseUrl: 'http://127.0.0.1:3425/v1',
+        apiKey: 'test-key',
+        workspacePath: dir,
+        harnessMode: 'pi-sovereign',
+        permissionPolicy: 'plan',
+      }),
+    });
+    expect(streamRes.status).toBe(200);
+    const sseText = await streamRes.text();
+    const compiledLine = sseText
+      .split('\n')
+      .find((line) => line.startsWith('data: ') && line.includes('"type":"prompt_compiled"'));
+    expect(compiledLine).toBeDefined();
+    const runCompiled = JSON.parse(compiledLine!.slice('data: '.length)) as {
+      prompt: { configurationHash?: string; activeToolNames: string[] };
+    };
+    expect(planPreview.configurationHash).toBeDefined();
+    expect(planPreview.configurationHash).toBe(runCompiled.prompt.configurationHash);
+    expect(planPreview.activeToolNames).toEqual(runCompiled.prompt.activeToolNames);
+
+    // Backward-compatible default (omitting permissionPolicy) keeps mutating tools enabled
+    const defaultRes = await fetch(`${url}/v1/prompt/compile`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        modelId: 'claude-opus-4.6',
+        workspacePath: dir,
+        harnessMode: 'pi-sovereign',
+      }),
+    });
+    expect(defaultRes.status).toBe(200);
+    const defaultPreview = (await defaultRes.json()) as { activeToolNames: string[]; combinedText: string };
+    expect(defaultPreview.activeToolNames).toContain('write_file');
+    expect(defaultPreview.combinedText).not.toContain('<plan_mode_readonly>');
+  });
 });

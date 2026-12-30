@@ -3,6 +3,7 @@ export {
   PI_CORE_TOOLS,
   PLUGIN_RELAY_TOOLS,
   analyzeTaskPrompt,
+  reconcileDecisionForModel,
   resolveEffectiveModelTier,
   resolveEscalatedEffort,
   routeTaskAndModel,
@@ -17,6 +18,14 @@ export {
   projectSessionBranch,
   sessionBranch,
 } from './pi-sovereign.js';
+
+export {
+  ESTIMATED_TOKENS_PER_NATIVE_DOCUMENT,
+  estimateDocumentChars,
+  estimateDocumentTokens,
+  estimateDocumentsTokens,
+} from './document-tokens.js';
+export type { DocumentTokenLike } from './document-tokens.js';
 
 export {
   checkNoSleepPollingCommand,
@@ -122,6 +131,7 @@ export {
 export type { ToolDispatchOutcome } from './production-tools.js';
 export type { UnifiedDiffOptions, UnifiedDiffResult } from './unified-diff.js';
 
+export { stripLeadingSlashWindowsDrivePath } from './workspace-path.js';
 export {
   MAX_CHECKPOINT_CACHE_CHARS,
   buildHarnessToolSchemas,
@@ -135,6 +145,15 @@ export type { BuildToolSchemaOptions } from './agent-tools.js';
 export { initializeLoopToolSurface } from './agent-loop-tool-surface.js';
 
 export { estimateToolSchemasTokens } from './agent-context.js';
+
+export {
+  flushDeferredPostToolNotes,
+  runPostToolUseHook,
+  runPreToolUseHook,
+  runTaskCompleteHook,
+  runTaskStartHook,
+} from './agent-loop-hooks.js';
+export type { LoopHookContext } from './agent-loop-hooks.js';
 
 export {
   estimateTranscriptTokens,
@@ -175,6 +194,7 @@ export {
   isReadonlyToolCall,
   isStrictReadonlyToolName,
   resolveCanonicalToolName,
+  resolveEffectiveSessionAllowedTools,
   resolvePermissionPolicy,
 } from './agent-loop-approval.js';
 
@@ -216,3 +236,22 @@ export {
   substitutePromptVariables,
   substituteSlashCommandTemplate,
 } from './prompt-variables.js';
+
+export {
+  computeActiveBranchContextSummary,
+  estimateSessionEntryTokens,
+  resolveActiveBranchContextBuckets,
+  resolveContextBucketsFromSummary,
+} from './session-context-summary.js';
+export type {
+  ActiveBranchContextSummaryOptions,
+  ContextPromptBaseline,
+  ResolvedContextBuckets,
+} from './session-context-summary.js';
+
+export { extractShellIgnoreTargets } from './shell-ignore-guard.js';
+export type {
+  ShellIgnoreExtractionResult,
+  ShellIgnoreTarget,
+  ShellIgnoreTargetKind,
+} from './shell-ignore-guard.js';

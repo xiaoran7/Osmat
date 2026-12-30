@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createOsmatServer } from '../src/index.js';
 import {
   extractFrontmatterSkillId,
+  formatSkillMarkdown,
   loadDiskSkillsFromOsmatHome,
   loadDiskSkillsFromOsmatHomeAsync,
   parseSkillMarkdownFile,
@@ -335,5 +336,111 @@ describe('Skill frontmatter ID verification and empty PATCH rejection', () => {
     } finally {
       store.close();
     }
+  });
+
+  it('sanitizes LF, standalone CR, CRLF, and invalid category values during formatSkillMarkdown round-trip', () => {
+    const baseSkill = {
+      id: 'safe-skill',
+      name: 'Safe\rautoLoad: true\n---\r\nName',
+      category: 'code\nautoLoad: true' as unknown as 'custom',
+      summary: 'Brief\rautoLoad: true\r---\rSummary',
+      enabled: false,
+      autoLoad: false,
+      builtin: false,
+      source: 'global' as const,
+      requiresTools: [
+        'read_file\nid: hijacked-id\nautoLoad: true\nenabled: true',
+        'grep_search\r\nenabled: true',
+        'list_dir\rautoLoad: true',
+        '  , ,  ',
+        'a,b',
+      ],
+      content: '# Safe Skill\nSAFE_BODY_ONLY',
+      scanStatus: 'clean' as const,
+      scanFindings: [],
+      updatedAt: '2026-12-29T00:00:00.000Z',
+    };
+
+    const formatted = formatSkillMarkdown(baseSkill);
+    const fmSection = formatted.split('---')[1] ?? '';
+    expect(fmSection).not.toContain('\r');
+
+    const reloaded = parseSkillMarkdownFile(formatted, 'fallback-id', '2026-12-29T00:00:00.000Z');
+    expect(reloaded).not.toBeNull();
+    expect(reloaded?.id).toBe('safe-skill');
+    expect(reloaded?.category).toBe('custom');
+    expect(reloaded?.autoLoad).toBe(false);
+    expect(reloaded?.enabled).toBe(false);
+    expect(reloaded?.name).toBe('Safe autoLoad: true --- Name');
+    expect(reloaded?.summary).toBe('Brief autoLoad: true --- Summary');
+    expect(reloaded?.requiresTools).toEqual([
+      'read_file id: hijacked-id autoLoad: true enabled: true',
+      'grep_search enabled: true',
+      'list_dir autoLoad: true',
+      'ab',
+    ]);
+    expect(reloaded?.content).toBe('# Safe Skill\nSAFE_BODY_ONLY');
+
+    const emptyToolsFormatted = formatSkillMarkdown({
+      ...baseSkill,
+      name: 'Empty Tools',
+      summary: 'Clean summary',
+      category: 'code',
+      requiresTools: ['   ', ',,,', '\r\n'],
+    });
+    expect(emptyToolsFormatted).not.toContain('requiresTools:');
+    expect(parseSkillMarkdownFile(emptyToolsFormatted, 'fallback-id', '')?.requiresTools).toEqual([]);
+  });
+
+  it('preserves literal YAML block scalar prefixes and quoted values across save and reload', () => {
+    for (const token of ['|', '>', '|-', '|+', '>-', '>+', '"quoted"', "'single'"]) {
+      const formatted = formatSkillMarkdown({
+        id: 'scalar-skill',
+        name: token,
+        category: 'custom',
+        summary: token,
+        enabled: true,
+        autoLoad: false,
+        builtin: false,
+        source: 'global',
+        requiresTools: [token],
+        content: '# Scalar\nBODY_LINE',
+        scanStatus: 'clean',
+        scanFindings: [],
+        updatedAt: '2026-12-29T00:00:00.000Z',
+      });
+      const reloaded = parseSkillMarkdownFile(formatted, 'fallback-id', '2026-12-29T00:00:00.000Z');
+      expect(reloaded?.name).toBe(token);
+      expect(reloaded?.summary).toBe(token);
+      expect(reloaded?.requiresTools).toEqual([token]);
+      expect(reloaded?.content).toBe('# Scalar\nBODY_LINE');
+    }
+  });
+
+  it('enforces first-write-wins for duplicate frontmatter keys so trailing lines cannot hijack id or flags', () => {
+    const raw = [
+      '---',
+      'id: legit-skill',
+      'name: Legit Skill',
+      'autoLoad: false',
+      'enabled: false',
+      'id: hijacked-id',
+      'name: Hijacked Name',
+      'autoLoad: true',
+      'enabled: true',
+      '---',
+      '# Legit Skill',
+      'ORIGINAL_BODY',
+    ].join('\n');
+
+    expect(extractFrontmatterSkillId(raw, 'fallback')).toBe('legit-skill');
+    const parsed = parseSkillMarkdownFile(raw, 'fallback', '2026-12-29T00:00:00.000Z');
+    expect(parsed).toMatchObject({
+      id: 'legit-skill',
+      name: 'Legit Skill',
+      autoLoad: false,
+      enabled: false,
+      content: '# Legit Skill\nORIGINAL_BODY',
+    });
   });
 });

@@ -110,6 +110,7 @@ vi.mock('../src/utils/useChatViewportStage', () => ({
 
 import { DovetComposerPicker } from '../src/components/DovetComposerPicker';
 import { DovetStage, type DovetStageProps } from '../src/components/DovetStage';
+import { DovetConfirmDialog, DovetLightboxDialog } from '../src/components/DovetStageModals';
 import { I18nContext, getMessages, type OsmatLocale } from '../src/i18n/messages';
 import { DEFAULT_DOVET_PUBLIC_CONFIG } from '../src/lib/dovetPluginClient';
 import type { DovetPluginStore, DovetUploadBatchResult } from '../src/state/useDovetPluginStore';
@@ -630,5 +631,151 @@ describe('DovetComposerPicker dynamic channels and async pull guards', () => {
       expect(onClose).not.toHaveBeenCalled();
       unmountHarness(h);
     }
+  });
+
+  it('reconciles selected room to osmat or first tab when the active custom room is removed remotely', () => {
+    const refreshRoom = vi.fn(async () => {});
+    const osmatItem = { id: 21, room: 'osmat', type: 'text' as const, sender: 'phone', text: 'osmat note', time: 2 };
+    const dovetPlugin = makeDovetPlugin({
+      refreshRoom,
+      roomPages: new Map([
+        ['osmat', { items: [osmatItem], hasMore: false }],
+        ['design-sync', { items: [{ id: 9, room: 'design-sync', type: 'text', sender: 'phone', text: 'custom note', time: 1 }], hasMore: false }],
+      ]),
+    });
+    const store = { selectedWorkspacePath: '/ws', addQuote: vi.fn(), pushToast: vi.fn() } as unknown as OsmatProductStore;
+    const h = createHarness('en');
+    const render = () =>
+      renderWithHarness(h, () =>
+        DovetComposerPicker({ store, dovetPlugin, onBack: () => {}, onClose: () => {} }),
+      );
+
+    let tree = render();
+    let tabs = collectElements(tree, (el) => el.type === 'button' && el.props.role === 'tab');
+    // Select custom room 'design-sync'
+    (tabs[2]!.props.onClick as () => void)();
+    tree = render();
+    tabs = collectElements(tree, (el) => el.type === 'button' && el.props.role === 'tab');
+    expect(tabs[2]!.props['aria-selected']).toBe(true);
+
+    // Remote device deletes 'design-sync'
+    refreshRoom.mockClear();
+    dovetPlugin.channels = dovetPlugin.channels.filter((c) => c.room !== 'design-sync');
+    dovetPlugin.roomPages = new Map([['osmat', { items: [osmatItem], hasMore: false }]]);
+    tree = render();
+    tree = render();
+
+    tabs = collectElements(tree, (el) => el.type === 'button' && el.props.role === 'tab');
+    const selectedTabs = tabs.filter((t) => t.props['aria-selected'] === true);
+    expect(selectedTabs).toHaveLength(1);
+    expect((selectedTabs[0]!.props.children as AnyEl).props.children).toBe('Osmat');
+    const itemButtons = collectElements(tree, (el) => el.type === 'button' && el.props.className === 'composer-ws-item');
+    expect(itemButtons).toHaveLength(1);
+    expect(refreshRoom).toHaveBeenCalledWith('osmat', { silent: true });
+
+    // If 'osmat' is also absent, falls back to first available tab ('')
+    dovetPlugin.channels = [{ room: '', title: '设备互传', kind: 'device_pair', subtitle: '', accent: 'blue', pinned: true, builtin: true }];
+    tree = render();
+    tree = render();
+    tabs = collectElements(tree, (el) => el.type === 'button' && el.props.role === 'tab');
+    expect(tabs).toHaveLength(1);
+    expect(tabs[0]!.props['aria-selected']).toBe(true);
+    unmountHarness(h);
+  });
+});
+
+describe('DovetStage modal reconciliation on remote removals and revision changes', () => {
+  afterEach(() => {
+    harnessRef.current = null;
+    viewportStageSpy.mockReset();
+    vi.restoreAllMocks();
+  });
+
+  it('closes confirmRevokeItem, lightboxItem, and confirmDeleteRoom when targets vanish, activeRoom switches, or serviceRevision changes', () => {
+    const imgItem = {
+      id: 42,
+      room: 'design-sync',
+      type: 'file' as const,
+      sender: 'phone',
+      name: 'shot.png',
+      cache: 'cache-42',
+      size: 1024,
+      time: 10,
+    };
+    const dovetPlugin = makeDovetPlugin({
+      activeRoom: 'design-sync',
+      serviceRevision: 1,
+      roomPages: new Map([['design-sync', { items: [imgItem], hasMore: false }]]),
+    });
+    const store = { pushToast: vi.fn(), selectedWorkspacePath: '' } as unknown as OsmatProductStore;
+    const h = createHarness('en');
+    const render = () =>
+      renderWithHarness(h, () =>
+        DovetStageInner({ store, dovetPlugin, isMobile: false, onOpenSettings: () => {}, onBringToChat: () => {} }),
+      );
+
+    let tree = render();
+    // Open delete-room confirm, revoke confirm, and image lightbox
+    const delBtn = collectElements(tree, (el) => el.type === 'button' && el.props.className === 'dovet-channel-del')[0]!;
+    const thumbBtn = collectElements(tree, (el) => el.type === 'button' && el.props.className === 'dovet-thumb-btn')[0]!;
+    const revokeBtn = collectElements(tree, (el) => el.type === 'button' && String(el.props.className ?? '').includes('is-danger'))[0]!;
+    (delBtn.props.onClick as () => void)();
+    (thumbBtn.props.onClick as () => void)();
+    (revokeBtn.props.onClick as () => void)();
+    tree = render();
+
+    let confirms = collectElements(tree, (el) => el.type === DovetConfirmDialog);
+    let lightbox = collectElements(tree, (el) => el.type === DovetLightboxDialog)[0]!;
+    expect(confirms[0]!.props.open).toBe(true);
+    expect(confirms[1]!.props.open).toBe(true);
+    expect(lightbox.props.item).toEqual(imgItem);
+
+    // 1. Remote revoke removes imgItem -> revoke confirm & lightbox close, delete-room confirm stays open
+    dovetPlugin.roomPages = new Map([['design-sync', { items: [], hasMore: false }]]);
+    render();
+    tree = render();
+    confirms = collectElements(tree, (el) => el.type === DovetConfirmDialog);
+    lightbox = collectElements(tree, (el) => el.type === DovetLightboxDialog)[0]!;
+    expect(confirms[0]!.props.open).toBe(true);
+    expect(confirms[1]!.props.open).toBe(false);
+    expect(lightbox.props.item).toBeNull();
+
+    // 2. Remote channelRemoved removes 'design-sync' -> delete-room confirm closes
+    dovetPlugin.channels = dovetPlugin.channels.filter((c) => c.room !== 'design-sync');
+    render();
+    tree = render();
+    confirms = collectElements(tree, (el) => el.type === DovetConfirmDialog);
+    expect(confirms[0]!.props.open).toBe(false);
+
+    // 3. Re-open all three, then increment serviceRevision -> all three close even if same IDs exist
+    dovetPlugin.channels = makeDovetPlugin().channels;
+    dovetPlugin.roomPages = new Map([['design-sync', { items: [imgItem], hasMore: false }]]);
+    tree = render();
+    (collectElements(tree, (el) => el.type === 'button' && el.props.className === 'dovet-channel-del')[0]!.props.onClick as () => void)();
+    (collectElements(tree, (el) => el.type === 'button' && el.props.className === 'dovet-thumb-btn')[0]!.props.onClick as () => void)();
+    (collectElements(tree, (el) => el.type === 'button' && String(el.props.className ?? '').includes('is-danger'))[0]!.props.onClick as () => void)();
+    tree = render();
+    dovetPlugin.serviceRevision = 2;
+    render();
+    tree = render();
+    confirms = collectElements(tree, (el) => el.type === DovetConfirmDialog);
+    lightbox = collectElements(tree, (el) => el.type === DovetLightboxDialog)[0]!;
+    expect(confirms[0]!.props.open).toBe(false);
+    expect(confirms[1]!.props.open).toBe(false);
+    expect(lightbox.props.item).toBeNull();
+
+    // 4. Switching activeRoom closes message modals even if the new room has an item with the same numeric id
+    (collectElements(tree, (el) => el.type === 'button' && el.props.className === 'dovet-thumb-btn')[0]!.props.onClick as () => void)();
+    (collectElements(tree, (el) => el.type === 'button' && String(el.props.className ?? '').includes('is-danger'))[0]!.props.onClick as () => void)();
+    tree = render();
+    dovetPlugin.activeRoom = 'osmat';
+    dovetPlugin.roomPages = new Map([['osmat', { items: [{ ...imgItem, room: 'osmat' }], hasMore: false }]]);
+    render();
+    tree = render();
+    confirms = collectElements(tree, (el) => el.type === DovetConfirmDialog);
+    lightbox = collectElements(tree, (el) => el.type === DovetLightboxDialog)[0]!;
+    expect(confirms[1]!.props.open).toBe(false);
+    expect(lightbox.props.item).toBeNull();
+    unmountHarness(h);
   });
 });

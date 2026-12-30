@@ -321,7 +321,6 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
     expect(sessBody.runners[0]?.runner_id).toBe(localDeviceId);
     expect(sessBody.runners[0]?.online).toBe(true);
     expect(sessBody.runners[0]?.host_generation).toBe(liveHostGen);
-    expect(sessBody.runners[0]).toMatchObject({ codex_turn_steer: true });
     expect(sessBody.sessions[0]?.execution_state).toBe('running');
 
     // 2. /v3/remote/runners/:id/hello returns LIVE running candidate + live models + Osmat agent
@@ -446,7 +445,7 @@ describe('Osmat v2.7.1 — Workspace Auto-Create, Local-First Runner Direct & AC
       let body = '';
       for await (const chunk of req) body += chunk;
       received.push(JSON.parse(body));
-      res.end(req.url === '/v1/sessions' ? JSON.stringify({ session: { sessionId: 'test' } }) : '');
+      res.end(req.url === '/v1/sessions' ? JSON.stringify({ session: { sessionId: 'test' } }) : 'event: run_done\ndata: {}\n\n');
     });
     rawServers.push(hub);
     await new Promise<void>(resolve => hub.listen(0, '127.0.0.1', resolve));

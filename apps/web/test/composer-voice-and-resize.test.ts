@@ -483,6 +483,15 @@ describe('useComposerVoice lifecycle & IME capture-phase guard', () => {
 });
 
 describe('useTextareaAutoResize & dual-composer hidden-to-visible expansion', () => {
+  it('includes the vertical inset and scrolls a CSS-limited draft without field sizing', () => {
+    vi.stubGlobal('CSS', { supports: () => false });
+    const textarea = makeFakeTextarea(96);
+    Object.defineProperties(textarea, { offsetHeight: { value: 84 }, clientHeight: { value: 72 } });
+    runHarness(createHarness(), () => useTextareaAutoResize({ current: textarea }, 'long draft'));
+    expect(textarea.style.height).toBe('108px');
+    expect(textarea.style.overflowY).toBe('auto');
+  });
+
   it('skips hidden/zero-height writes, clamps 30..168px on reveal, and respects CSS field-sizing support', () => {
     vi.stubGlobal('CSS', { supports: () => false });
     const textarea = makeFakeTextarea(0);

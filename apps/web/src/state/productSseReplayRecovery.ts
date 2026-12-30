@@ -2,6 +2,8 @@
  * Osmat — HTTP 410 replay_gap recovery, Android loopback 401 token refresh retry, and SSE attach helpers (`productSseReplayRecovery.ts`).
  * Author: Tanner
  */
+import type { HarnessMode, PermissionPolicy, WireDocumentAttachment, WireImageAttachment } from '@osmat/protocol';
+import type { ConnectionRuntimeMode, ProductEffortLevel } from '../types/product';
 import { isAndroidLoopbackRequestUrl } from './productAndroidBridge';
 import {
   fetchWithAndroidLoopbackAuth,
@@ -40,6 +42,7 @@ export interface ReplayGapInfo {
   oldestRetainedSeq?: number;
   nextSeq: number;
   resyncAttempt: number;
+  finished?: boolean;
 }
 
 export type OnReplayGapCallback = (info: ReplayGapInfo) => Promise<void> | void;
@@ -50,6 +53,7 @@ interface ReplayGapBody {
   runId?: unknown;
   latestSeq?: unknown;
   oldestRetainedSeq?: unknown;
+  finished?: unknown;
 }
 
 function asNonNegativeSafeInt(value: unknown): number | undefined {
@@ -127,6 +131,7 @@ export async function parseReplayGapResponse(
     ...(oldestRetainedSeq !== undefined ? { oldestRetainedSeq } : {}),
     nextSeq,
     resyncAttempt,
+    finished: body.finished === true,
   };
 }
 
@@ -137,7 +142,7 @@ export async function tryRecoverReplayGap(params: {
   signal: AbortSignal;
   onReplayGap?: OnReplayGapCallback;
   onEventId?: (seq: number) => void;
-}): Promise<{ recovered: true; nextSeq: number } | { recovered: false }> {
+}): Promise<{ recovered: true; nextSeq: number; finished: boolean } | { recovered: false }> {
   if (params.res.status !== 410 || params.resyncCount >= MAX_REPLAY_GAP_RESYNCS) {
     return { recovered: false };
   }
@@ -152,7 +157,7 @@ export async function tryRecoverReplayGap(params: {
     if (params.signal.aborted) return { recovered: false };
   }
   params.onEventId?.(info.nextSeq);
-  return { recovered: true, nextSeq: info.nextSeq };
+  return { recovered: true, nextSeq: info.nextSeq, finished: info.finished === true };
 }
 
 export async function handleAttachNonOkResponse(params: {
@@ -164,7 +169,12 @@ export async function handleAttachNonOkResponse(params: {
   signal: AbortSignal;
   onReplayGap?: OnReplayGapCallback;
   onEventId?: (seq: number) => void;
-}): Promise<{ action: 'retry_gap'; nextSeq: number } | { action: 'retry_backoff' } | { action: 'stop' }> {
+}): Promise<
+  | { action: 'completed' }
+  | { action: 'retry_gap'; nextSeq: number }
+  | { action: 'retry_backoff' }
+  | { action: 'stop' }
+> {
   const { res, currentLastSeq, replayGapResyncs, consecutiveFailures, totalAttempts, signal, onReplayGap, onEventId } = params;
   if (res.status === 410 && totalAttempts < 7) {
     const recovered = await tryRecoverReplayGap({
@@ -175,7 +185,11 @@ export async function handleAttachNonOkResponse(params: {
       onReplayGap,
       onEventId,
     });
-    if (recovered.recovered) return { action: 'retry_gap', nextSeq: recovered.nextSeq };
+    if (recovered.recovered) {
+      return recovered.finished
+        ? { action: 'completed' }
+        : { action: 'retry_gap', nextSeq: recovered.nextSeq };
+    }
     return { action: 'stop' };
   }
   if ((res.status === 429 || res.status >= 500) && consecutiveFailures < 2 && totalAttempts < 7) {
@@ -246,6 +260,7 @@ export async function runAttachActiveRunLoop<TEvent extends { type: string }>(pa
           onReplayGap: params.onReplayGap,
           onEventId: params.onEventId,
         });
+        if (decision.action === 'completed') return true;
         if (decision.action === 'retry_gap') {
           replayGapResyncs += 1;
           lastSeq = decision.nextSeq;
@@ -285,4 +300,83 @@ export async function runAttachActiveRunLoop<TEvent extends { type: string }>(pa
     }
   }
   return false;
+}
+
+export type SteerProductRunResult = boolean | 'payload_too_large' | undefined;
+
+export interface ExpectedSteerRunConfig {
+  modelId?: string;
+  effort?: ProductEffortLevel;
+  harnessMode?: HarnessMode;
+  permissionPolicy?: PermissionPolicy;
+}
+
+export interface SteerActiveProductRunOptions {
+  expectedConfig?: ExpectedSteerRunConfig;
+  onRejected?: (errorCode?: string) => void;
+}
+
+export async function steerActiveProductRun(
+  baseUrl: string, mode: ConnectionRuntimeMode, runId: string, text: string, images?: WireImageAttachment[], steerId?: string, documents?: WireDocumentAttachment[],
+  options?: SteerActiveProductRunOptions,
+): Promise<SteerProductRunResult> {
+  if (mode !== 'server-hub' && mode !== 'android-standalone') return false;
+  const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/steer`;
+  try {
+    const res = await fetchWithAndroidLoopbackAuth(url, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(18_000),
+      body: JSON.stringify({
+        message: text, images, ...(documents?.length ? { documents } : {}), steerId,
+        ...(options?.expectedConfig ? { expectedConfig: options.expectedConfig } : {}),
+      }),
+    });
+    if (res.status === 413) return 'payload_too_large';
+    if (res.status >= 500) return undefined;
+    if (!res.ok) {
+      if (options?.onRejected) {
+        const data = await res.json().catch(() => null) as { error?: unknown } | null;
+        options.onRejected(typeof data?.error === 'string' ? data.error : undefined);
+      }
+      return false;
+    }
+    return true;
+  } catch { return undefined; } // Delivery is unknown. Wait for the stream receipt instead of retrying.
+}
+
+export async function abortActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string): Promise<boolean> {
+  if (mode !== 'server-hub' && mode !== 'android-standalone') return true;
+  const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/abort`;
+  try { return (await fetchWithAndroidLoopbackAuth(url, { method: 'POST', signal: AbortSignal.timeout(10_000) })).ok; }
+  catch { return false; }
+}
+
+export interface ActiveRunDescriptor {
+  runId: string;
+  sessionId: string;
+  startedAt: string;
+  finished: boolean;
+  lastSeq: number;
+  pendingApproval?: {
+    approvalId: string;
+    toolCallId: string;
+    toolName: string;
+    input?: Record<string, unknown>;
+    code: string;
+    reason: string;
+    risk: string;
+  } | null;
+}
+
+export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string, throwOnError = false): Promise<ActiveRunDescriptor[]> {
+  const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
+  const url = `${baseUrl}/v1/runs/active${qs}`;
+  try {
+    const res = await fetchWithAndroidLoopbackAuth(url, { signal: AbortSignal.timeout(10_000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = (await res.json()) as { runs?: ActiveRunDescriptor[] };
+    return Array.isArray(data.runs) ? data.runs : [];
+  } catch (err) {
+    if (throwOnError) throw err;
+    return [];
+  }
 }

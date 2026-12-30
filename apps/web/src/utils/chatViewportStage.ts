@@ -34,10 +34,12 @@ export function clearProgrammaticScrollTop(host: EventTarget | null | undefined)
 }
 
 export const DETAIL_CLICK_SELECTOR =
-  'summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button, .ah-activity-progressive-btn, .ah-diff-more-row button, button[data-code-preview-toggle], .ah-tool-output-reveal-btn';
+  'summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button, .ah-activity-progressive-btn, .ah-diff-more-row button, button[data-code-preview-toggle], .ah-tool-output-reveal-btn, .compare-expand-btn, .compare-layout-btn, .compare-mobile-tab, .compare-fold-btn, .compare-promote-btn';
 
 export const DETAIL_SCROLL_SELECTOR =
-  '.ah-activity-unified, .ah-tool-card, .cds-thinking, .md-code-card, .remote-bg-tasks-block, .remote-md-table-wrapper, .ah-swarm-board-list';
+  '.ah-activity-unified, .ah-tool-card, .cds-thinking, .md-code-card, .remote-bg-tasks-block, .remote-md-table-wrapper, .ah-swarm-board-list, .ah-swarm-body, .approval-details, .ah-output-pre, .ah-code-pre, .compare-card-body';
+
+export const EXTERNAL_DETAIL_SCOPE_SELECTOR = '.ah-swarm-panel, .ah-interventions';
 
 export interface InnerScrollMetrics {
   scrollHeight: number;
@@ -53,6 +55,25 @@ export function resolveBottomEpsilon(zoom = 1): number {
 // non-disclosure actions (Copy, Wrap, Quote, inert text) inside cards keep following.
 export function shouldPauseFollowForClick(target: Pick<Element, 'closest'> | null | undefined): boolean {
   return Boolean(target?.closest(DETAIL_CLICK_SELECTOR));
+}
+
+export function isInExternalDetailScope(target: Pick<Element, 'closest'> | null | undefined): boolean {
+  return Boolean(target?.closest(EXTERNAL_DETAIL_SCOPE_SELECTOR));
+}
+
+// Compensate scrollTop when a sibling above the scroll host (e.g. AgentHubSwarmPanel) shifts host.top.
+// Downward shifts are clamped so the top visible anchor card never scrolls above host.top.
+export function compensateHostTopShift(
+  savedTop: number,
+  maxTop: number,
+  hostTopDelta: number,
+  anchorOffset?: number,
+): number {
+  if (!Number.isFinite(hostTopDelta) || hostTopDelta === 0) return savedTop;
+  const shift = hostTopDelta > 0 && anchorOffset !== undefined && Number.isFinite(anchorOffset)
+    ? Math.min(hostTopDelta, Math.max(0, anchorOffset))
+    : hostTopDelta;
+  return Math.max(0, Math.min(Math.max(0, maxTop), savedTop + shift));
 }
 
 // Vertically overflowing tool/thinking/code blocks pause follow even at the live edge;

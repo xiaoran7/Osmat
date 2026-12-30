@@ -448,7 +448,8 @@ class AndroidSseOverflowGuardTest {
     @Test
     fun runEventsRouteOver1024FramesReturns410ReplayGapAndContiguousBoundaryReplays() {
         val (tempDir, configStore) = newTestStore("osmat-run-evicted-gap-")
-        val runRegistry = AndroidRunRegistry()
+        val runFinished = CountDownLatch(1)
+        val runRegistry = AndroidRunRegistry(onRunFinished = { runFinished.countDown() })
         val routes = newRunRoutes(tempDir, configStore, runRegistry)
         try {
             val firstPublished = CountDownLatch(1)
@@ -494,6 +495,7 @@ class AndroidSseOverflowGuardTest {
 
             releaseFlush.countDown()
             assertTrue("stalled stream closed on overflow", routeDone.await(5, TimeUnit.SECONDS))
+            assertTrue("run finished in registry", runFinished.await(5, TimeUnit.SECONDS))
             assertEquals(listOf(1L), extractSseIds(stalledOut.asUtf8()))
 
             // Reconnecting with ?after=1 must NOT emit seq=277..1300; it must return HTTP 410 replay_gap.
@@ -513,6 +515,7 @@ class AndroidSseOverflowGuardTest {
             assertTrue("expected resyncRequired flag", gapResp.contains("\"resyncRequired\":true"))
             assertTrue("expected oldestRetainedSeq=277", gapResp.contains("\"oldestRetainedSeq\":277"))
             assertTrue("expected latestSeq=1300", gapResp.contains("\"latestSeq\":1300"))
+            assertTrue("expected finished=true", gapResp.contains("\"finished\":true"))
             assertEquals("must not emit any SSE ids on replay gap", emptyList<Long>(), extractSseIds(gapResp))
 
             // ?after=0 is also evicted (oldestRetainedSeq=277 > 1) and must return HTTP 410 replay_gap.

@@ -12,10 +12,12 @@ pub(crate) fn windows_msix_claude_roots_in(local_appdata: &std::path::Path) -> V
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with("Claude_") || name.starts_with("AnthropicPBC.Claude_") {
             let cache = entry.path().join("LocalCache");
-            out.push(cache.join("Local").join("Claude-3p"));
-            out.push(cache.join("Local").join("Claude"));
-            out.push(cache.join("Roaming").join("Claude-3p"));
-            out.push(cache.join("Roaming").join("Claude"));
+            for base in [cache.join("Local"), cache.join("Roaming")] {
+                out.push(base.join("Claude-3p"));
+                out.push(base.join("Claude"));
+                out.push(base.join("Claude Nest-3p"));
+                out.push(base.join("Claude Nest"));
+            }
         }
     }
     out
@@ -32,31 +34,32 @@ pub fn gateway_search_roots() -> Vec<PathBuf> {
         {
             roots.push(local.join("Claude-3p"));
             roots.push(local.join("Claude"));
+            roots.push(local.join("Claude Nest-3p"));
+            roots.push(local.join("Claude Nest"));
             roots.extend(windows_msix_claude_roots_in(&local));
         }
         if let Some(appdata) = env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
+            .or_else(|| crate::collectors::home_dir().map(|h| h.join("AppData").join("Roaming")))
         {
             roots.push(appdata.join("Claude-3p"));
             roots.push(appdata.join("Claude"));
+            roots.push(appdata.join("Claude Nest-3p"));
+            roots.push(appdata.join("Claude Nest"));
         }
     }
     #[cfg(not(windows))]
     {
         if let Some(home) = crate::collectors::home_dir() {
-            roots.push(
-                home.join("Library")
-                    .join("Application Support")
-                    .join("Claude-3p"),
-            );
-            roots.push(
-                home.join("Library")
-                    .join("Application Support")
-                    .join("Claude"),
-            );
-            roots.push(home.join(".config").join("Claude-3p"));
-            roots.push(home.join(".config").join("Claude"));
+            let app_support = home.join("Library").join("Application Support");
+            let xdg_config = home.join(".config");
+            for base in [app_support, xdg_config] {
+                roots.push(base.join("Claude-3p"));
+                roots.push(base.join("Claude"));
+                roots.push(base.join("Claude Nest-3p"));
+                roots.push(base.join("Claude Nest"));
+            }
         }
     }
     roots

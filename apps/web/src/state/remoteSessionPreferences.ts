@@ -372,6 +372,7 @@ export async function syncSessionChoice(
   scope?: RemotePreferenceScope | string,
 ) {
   const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
+  if (scopeKey !== activeScopeKey) return;
   const entryId = pendingEntryId(session.runnerId, session.hubSessionId);
   const lockKey = `${scopeKey}::${entryId}`;
   if (session.composer === undefined) {
@@ -457,6 +458,7 @@ export async function syncSessionChoice(
 
 export function syncPendingChoices(sessions: readonly RemoteSessionInfo[], scope?: RemotePreferenceScope | string) {
   const scopeKey = scope === undefined ? activeScopeKey : normalizePreferenceScopeKey(scope);
+  if (scopeKey !== activeScopeKey) return;
   if (sessions.length > 0) {
     if (sessions.some((session) => session.composer != null)) {
       setRemoteComposerCapability(scopeKey, 'supported');

@@ -743,4 +743,54 @@ describe('targeted cache invalidation and checkpoint truncation guards', () => {
     expect(cpEvents.map((e) => e.checkpoint.checkpointId)).toEqual(['persisted-cm-1', 'persisted-cm-2']);
     expect(cpEvents.every((e) => e.checkpoint.beforeContent === '' && e.checkpoint.afterContent === '')).toBe(true);
   });
+
+  it('evicts lastKnownContentByPath on failed edit_file, write_file, and delete_file so retries checkpoint live content', async () => {
+    const { workspace, files } = createMemoryWorkspace({ 'doc.txt': 'line1\nline2\n' });
+    const decision = makeDecision(['read-before-write-lock']);
+    const readTokens = new Map<string, string>();
+    const lastKnown = new Map<string, string>();
+    let staleEditOnce = true;
+
+    const guardedWs: WorkspaceOperations = {
+      ...workspace,
+      async editFile(params) {
+        if (staleEditOnce) {
+          staleEditOnce = false;
+          return { ok: false, path: params.path, lineEndingPreserved: 'LF', diffStat: { additions: 0, deletions: 0, patch: '' }, error: 'stale readToken', nextReadToken: 'rtok-fresh' };
+        }
+        return workspace.editFile(params);
+      },
+      writeFile: async (params) => ({ ok: false, path: params.path, bytesWritten: 0, created: false, lineEnding: 'LF', diffStat: { additions: 0, deletions: 0, patch: '' }, error: 'stale readToken' }),
+      deleteFile: async (params) => ({ ok: false, path: params.path, existedBefore: true, beforeContent: '', error: 'stale readToken' }),
+    };
+    const dispatch = (id: string, name: string, input: Record<string, unknown>) =>
+      dispatchWorkspaceOrCodemodeTool({ call: makeCall(id, name, input), decision, workspace: guardedWs, readTokensByPath: readTokens, lastKnownContentByPath: lastKnown });
+
+    await dispatch('r0', 'read_file', { path: 'doc.txt' });
+    expect(lastKnown.get('doc.txt')).toBe('line1\nline2\n');
+
+    // External edit mutates disk to v2 before stale edit_file fails with nextReadToken.
+    files.set('doc.txt', 'line1\nline2-ext\nline3-ext\n');
+    const failedEdit = await dispatch('e-fail', 'edit_file', { path: 'doc.txt', oldText: 'line2', newText: 'line2-new' });
+    expect(failedEdit.toolStatus).toBe('failed');
+    expect(readTokens.get('doc.txt')).toBe('rtok-fresh');
+    expect(lastKnown.has('doc.txt')).toBe(false);
+
+    // Retry uses nextReadToken and pre-reads live v2 from disk instead of stale v1.
+    const retriedEdit = await dispatch('e-ok', 'edit_file', { path: 'doc.txt', oldText: 'line2-ext', newText: 'line2-v3' });
+    expect(retriedEdit.toolStatus).toBe('completed');
+    expect(retriedEdit.checkpoint?.beforeContent).toBe('line1\nline2-ext\nline3-ext\n');
+    expect(retriedEdit.checkpoint?.afterContent).toBe('line1\nline2-v3\nline3-ext\n');
+    expect(retriedEdit.diffStat).toMatchObject({ additions: 1, deletions: 1 });
+    expect(lastKnown.get('doc.txt')).toBe('line1\nline2-v3\nline3-ext\n');
+
+    const failedWrite = await dispatch('w-fail', 'write_file', { path: 'doc.txt', content: 'v4' });
+    expect(failedWrite.toolStatus).toBe('failed');
+    expect(lastKnown.has('doc.txt')).toBe(false);
+
+    lastKnown.set('doc.txt', 'line1\nline2-v3\nline3-ext\n');
+    const failedDelete = await dispatch('d-fail', 'delete_file', { path: 'doc.txt' });
+    expect(failedDelete.toolStatus).toBe('failed');
+    expect(lastKnown.has('doc.txt')).toBe(false);
+  });
 });

@@ -110,6 +110,7 @@ export interface WelcomeUrgentBannerSuppressionOptions {
   showInAppBanner: boolean;
   hasRemoteUrgent: boolean;
   hasPrimaryNativeApproval?: boolean;
+  isMobile?: boolean;
   drawerOpen?: boolean;
 }
 
@@ -117,7 +118,8 @@ export function shouldSuppressWelcomeUrgentBanner(
   options: WelcomeUrgentBannerSuppressionOptions,
 ): boolean {
   if (!options.showInAppBanner || !options.hasRemoteUrgent) return false;
-  if (options.drawerOpen || options.hasPrimaryNativeApproval) return false;
+  if (options.drawerOpen) return false;
+  if (options.hasPrimaryNativeApproval && options.isMobile !== false) return false;
   return true;
 }
 
@@ -215,7 +217,7 @@ export function useRemoteInterventionFocusHandoff(
     activeKeys,
     getContainer: () => interventionsRef.current,
     getFallbackTarget: () =>
-      composerDockRef.current?.querySelector<HTMLElement>('textarea, .remote-composer-folded') ?? null,
+      composerDockRef.current?.querySelector<HTMLElement>('textarea') ?? null,
   });
   return { composerDockRef, interventionsRef };
 }

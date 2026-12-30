@@ -15,6 +15,32 @@ function unlockOrientation(orientation: LockableOrientation | undefined): void {
   } catch { /* ignore */ }
 }
 
+const COARSE_POINTER_QUERY = '(pointer: coarse)';
+
+function readCoarsePointer(): boolean {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+  return Boolean(window.matchMedia(COARSE_POINTER_QUERY)?.matches);
+}
+
+export function useRemoteMobileControls(isMobile: boolean): boolean {
+  const [coarsePointer, setCoarsePointer] = useState(readCoarsePointer);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const media = window.matchMedia(COARSE_POINTER_QUERY);
+    if (!media) return;
+    const sync = () => setCoarsePointer(Boolean(media.matches));
+    sync();
+    if (typeof media.addEventListener !== 'function') return;
+    media.addEventListener('change', sync);
+    return () => {
+      media.removeEventListener?.('change', sync);
+    };
+  }, []);
+
+  return isMobile || coarsePointer;
+}
+
 export function useRemoteLandscape(
   mobileControls: boolean,
   overlayRef: RefObject<HTMLDivElement | null>,

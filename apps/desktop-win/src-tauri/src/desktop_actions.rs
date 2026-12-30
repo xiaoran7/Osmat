@@ -113,6 +113,8 @@ pub struct DesktopNotificationTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_session_id: Option<String>,
@@ -134,11 +136,13 @@ impl DesktopNotificationTarget {
         };
         let normalized = Self {
             session_id: clean(self.session_id),
+            approval_id: clean(self.approval_id),
             runner_id: clean(self.runner_id),
             hub_session_id: clean(self.hub_session_id),
             question_id: clean(self.question_id),
         };
         if normalized.session_id.is_none()
+            && normalized.approval_id.is_none()
             && normalized.runner_id.is_none()
             && normalized.hub_session_id.is_none()
             && normalized.question_id.is_none()
@@ -453,13 +457,44 @@ fn normalize_exe_path_for_compare(path: &Path) -> String {
 }
 
 #[cfg(any(windows, test))]
-fn launch_at_login_exe_matches(entry_exe: &Path, expected_exe: &Path) -> bool {
-    if !entry_exe.is_file() {
-        return false;
-    }
+const LAUNCH_AT_LOGIN_EXE_NAME: &str = "osmat-desktop.exe";
+
+#[cfg(any(windows, test))]
+fn launch_at_login_exe_paths_equal(entry_exe: &Path, expected_exe: &Path) -> bool {
     let lhs = fs::canonicalize(entry_exe).unwrap_or_else(|_| entry_exe.to_path_buf());
     let rhs = fs::canonicalize(expected_exe).unwrap_or_else(|_| expected_exe.to_path_buf());
     normalize_exe_path_for_compare(&lhs) == normalize_exe_path_for_compare(&rhs)
+}
+
+#[cfg(any(windows, test))]
+fn launch_at_login_exe_matches(entry_exe: &Path, expected_exe: &Path) -> bool {
+    entry_exe.is_file() && launch_at_login_exe_paths_equal(entry_exe, expected_exe)
+}
+
+#[cfg(any(windows, test))]
+fn exe_file_name_is_osmat_desktop(path: &Path) -> bool {
+    path.to_string_lossy()
+        .rsplit(['\\', '/'])
+        .next()
+        .is_some_and(|name| name.eq_ignore_ascii_case(LAUNCH_AT_LOGIN_EXE_NAME))
+}
+
+#[cfg(any(windows, test))]
+fn is_rust_target_build_exe(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let segments: Vec<&str> = raw.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
+    if segments.len() < 3 {
+        return false;
+    }
+    let dir_segments = &segments[..segments.len() - 1];
+    dir_segments.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case("target")
+            && (pair[1].eq_ignore_ascii_case("debug") || pair[1].eq_ignore_ascii_case("release"))
+    }) || dir_segments.windows(3).any(|triple| {
+        triple[0].eq_ignore_ascii_case("target")
+            && (triple[2].eq_ignore_ascii_case("debug")
+                || triple[2].eq_ignore_ascii_case("release"))
+    })
 }
 
 #[cfg(any(windows, test))]
@@ -477,6 +512,27 @@ fn is_valid_launch_at_login_entry(is_reg_sz: bool, raw_utf16: &[u8], expected_ex
 }
 
 #[cfg(any(windows, test))]
+fn should_reconcile_launch_at_login_entry(
+    is_reg_sz: bool,
+    raw_utf16: &[u8],
+    current_exe: &Path,
+) -> bool {
+    if !is_reg_sz || is_rust_target_build_exe(current_exe) {
+        return false;
+    }
+    let Some(command) = decode_reg_sz_utf16(raw_utf16) else {
+        return false;
+    };
+    let Some(exe_path) = parse_launch_at_login_exe(&command) else {
+        return false;
+    };
+    if !exe_file_name_is_osmat_desktop(&exe_path) {
+        return false;
+    }
+    !launch_at_login_exe_paths_equal(&exe_path, current_exe)
+}
+
+#[cfg(any(windows, test))]
 fn map_disable_registry_error(code: u32, op: &str) -> Result<bool, String> {
     if code == WIN32_ERROR_SUCCESS || code == WIN32_ERROR_FILE_NOT_FOUND {
         Ok(false)
@@ -491,12 +547,9 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-pub fn get_launch_at_login() -> bool {
+fn read_launch_at_login_raw_entry() -> Option<(bool, Vec<u8>)> {
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_VALUE_TYPE,
-    };
-    let Ok(current_exe) = env::current_exe() else {
-        return false;
     };
     let subkey = to_wide_null(RUN_REG_SUBKEY);
     let value_name = to_wide_null(RUN_REG_VALUE_NAME);
@@ -511,7 +564,7 @@ pub fn get_launch_at_login() -> bool {
         )
     };
     if open_res.is_err() {
-        return false;
+        return None;
     }
     let mut val_type = REG_VALUE_TYPE(0);
     let mut size: u32 = 0;
@@ -529,7 +582,7 @@ pub fn get_launch_at_login() -> bool {
         unsafe {
             let _ = RegCloseKey(hkey);
         }
-        return false;
+        return None;
     }
     let mut buf = vec![0u8; size as usize];
     let query_res = unsafe {
@@ -546,16 +599,46 @@ pub fn get_launch_at_login() -> bool {
         let _ = RegCloseKey(hkey);
     }
     if query_res.is_err() {
-        return false;
+        return None;
     }
     buf.truncate(size as usize);
-    is_valid_launch_at_login_entry(val_type == REG_SZ, &buf, &current_exe)
+    Some((val_type == REG_SZ, buf))
+}
+
+#[cfg(windows)]
+pub fn get_launch_at_login() -> bool {
+    let Ok(current_exe) = env::current_exe() else {
+        return false;
+    };
+    let Some((is_reg_sz, raw_utf16)) = read_launch_at_login_raw_entry() else {
+        return false;
+    };
+    is_valid_launch_at_login_entry(is_reg_sz, &raw_utf16, &current_exe)
 }
 
 #[cfg(not(windows))]
 pub fn get_launch_at_login() -> bool {
     false
 }
+
+#[cfg(windows)]
+pub fn reconcile_launch_at_login_on_startup() {
+    let Ok(current_exe) = env::current_exe() else {
+        return;
+    };
+    let Some((is_reg_sz, raw_utf16)) = read_launch_at_login_raw_entry() else {
+        return;
+    };
+    if !should_reconcile_launch_at_login_entry(is_reg_sz, &raw_utf16, &current_exe) {
+        return;
+    }
+    if let Err(err) = set_launch_at_login(true) {
+        eprintln!("Osmat launch-at-login reconciliation failed: {err}");
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reconcile_launch_at_login_on_startup() {}
 
 #[cfg(windows)]
 pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {

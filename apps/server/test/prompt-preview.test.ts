@@ -203,3 +203,74 @@ describe('resolvePreviewPrompt — liveCache invalidation propagation to isolate
     }
   });
 });
+
+describe('resolvePreviewPrompt — active session frozen snapshot parity & explicit unfreezeSnapshots', () => {
+  it('preserves frozen memory and runtime snapshots on invalidate: true and matches getOrCompileSessionPrompt without mutating liveCache', () => {
+    const liveCache = new SessionPromptCache();
+    const memoryStore = new DeclarativeMemoryStore({
+      memoryEntries: ['EPOCH_1_FROZEN_MEMORY'],
+      userEntries: ['EPOCH_1_FROZEN_USER'],
+    });
+    const baseDecision = makeDecision();
+    baseDecision.executionPlane = 'phone-direct-api';
+
+    const initialLive = liveCache.getOrCompile('active-sess', {
+      model: MODEL,
+      decision: baseDecision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: { platform: 'android', workspaceRoot: '/repo', gitDirtyCount: 0 },
+      memory: memoryStore.getState(),
+    });
+    expect(initialLive.fromCache).toBe(false);
+
+    // Mutate memory and drift runtime capabilities mid-epoch
+    memoryStore.add('MEMORY.md', 'MID_EPOCH_UNFROZEN_MEMORY');
+    memoryStore.add('USER.md', 'MID_EPOCH_UNFROZEN_USER');
+    const driftedDecision = makeDecision();
+    driftedDecision.executionPlane = 'phone-direct-api';
+    const driftedParams = {
+      model: MODEL,
+      decision: driftedDecision,
+      diy: DIY,
+      conversationDate: '2026-12-25',
+      capabilities: { platform: 'android' as const, workspaceRoot: '/repo', gitDirtyCount: 7 },
+      memory: memoryStore.getState(),
+    };
+
+    const previewInvalidated = resolvePreviewPrompt({
+      liveCache,
+      sessionId: 'active-sess',
+      compileParams: driftedParams,
+      invalidate: true,
+    });
+    expect(previewInvalidated.fromCache).toBe(false);
+    expect(previewInvalidated.prompt.frozenMemorySnapshot).toEqual(initialLive.prompt.frozenMemorySnapshot);
+    expect(previewInvalidated.prompt.frozenRuntimeSnapshot).toEqual(initialLive.prompt.frozenRuntimeSnapshot);
+    expect(previewInvalidated.prompt.combinedText).toContain('EPOCH_1_FROZEN_MEMORY');
+    expect(previewInvalidated.prompt.combinedText).toContain('EPOCH_1_FROZEN_USER');
+    expect(previewInvalidated.prompt.combinedText).not.toContain('MID_EPOCH_UNFROZEN_MEMORY');
+    expect(previewInvalidated.prompt.combinedText).not.toContain('MID_EPOCH_UNFROZEN_USER');
+    expect(previewInvalidated.prompt.systemBlocks[2]).toContain('gitDirtyFiles=0');
+    expect(previewInvalidated.prompt.systemBlocks[2]).not.toContain('gitDirtyFiles=7');
+
+    // Explicit opt-in unfreezeSnapshots: true previews hypothetical next-epoch live memory & runtime
+    const previewUnfrozen = resolvePreviewPrompt({
+      liveCache,
+      sessionId: 'active-sess',
+      compileParams: driftedParams,
+      unfreezeSnapshots: true,
+    });
+    expect(previewUnfrozen.fromCache).toBe(false);
+    expect(previewUnfrozen.prompt.combinedText).toContain('MID_EPOCH_UNFROZEN_MEMORY');
+    expect(previewUnfrozen.prompt.combinedText).toContain('MID_EPOCH_UNFROZEN_USER');
+    expect(previewUnfrozen.prompt.systemBlocks[2]).toContain('gitDirtyFiles=7');
+
+    // liveCache remains untouched and next live turn hits cache with original frozen snapshots
+    const nextLive = liveCache.getOrCompile('active-sess', driftedParams);
+    expect(nextLive.fromCache).toBe(true);
+    expect(nextLive.prompt.frozenMemorySnapshot).toEqual(initialLive.prompt.frozenMemorySnapshot);
+    expect(nextLive.prompt.frozenRuntimeSnapshot).toEqual(initialLive.prompt.frozenRuntimeSnapshot);
+    expect(nextLive.prompt.combinedText).not.toContain('MID_EPOCH_UNFROZEN_MEMORY');
+  });
+});

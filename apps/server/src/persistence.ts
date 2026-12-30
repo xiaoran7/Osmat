@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { appendFile, chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { existsSync, mkdirSync } from 'node:fs';
+import { appendFile, chmod, mkdir, rm, stat, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import type {
   HardwareApprovalRequest,
@@ -9,7 +9,13 @@ import type {
   ParkedRunTicket,
 } from '@osmat/protocol';
 import type { OsmatHubEvent, StoredRunRecord } from './store.js';
-import { CorruptJsonFileError, preserveCorruptJsonBackup } from './product-store-io.js';
+import {
+  AsyncDrainScheduler,
+  readJsonFileStrict,
+  readJsonFileStrictAsync,
+  renameWithRetry,
+  validatePlainJsonObject,
+} from './disk-persistence-helpers.js';
 
 export interface PersistedHubSnapshot {
   schemaVersion: 1;
@@ -25,51 +31,12 @@ export interface PersistedHubSnapshot {
 }
 
 const DEFAULT_MAX_EVENTS_BYTES = 10 * 1024 * 1024;
-const WARN_THROTTLE_MS = 5_000;
 
 export interface OsmatDiskPersistenceOptions {
   debounceMs?: number;
   retryBaseMs?: number;
   retryMaxMs?: number;
   maxEventsBytes?: number;
-}
-
-async function renameAtomically(tmpPath: string, targetPath: string): Promise<void> {
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    try {
-      await rename(tmpPath, targetPath);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if ((code === 'EPERM' || code === 'EACCES' || code === 'EBUSY') && attempt < 3) {
-        await new Promise((resolveDelay) => setTimeout(resolveDelay, 15 * (attempt + 1)));
-        continue;
-      }
-      throw err;
-    }
-  }
-}
-
-function parseSnapshotText(raw: string, filePath: string): PersistedHubSnapshot {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    const backupPath = preserveCorruptJsonBackup(filePath, 'empty file', 'state.json');
-    throw new CorruptJsonFileError(filePath, 'empty file', backupPath);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    const reason = `malformed JSON: ${detail}`;
-    const backupPath = preserveCorruptJsonBackup(filePath, reason, 'state.json');
-    throw new CorruptJsonFileError(filePath, reason, backupPath);
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    const backupPath = preserveCorruptJsonBackup(filePath, 'expected JSON object', 'state.json');
-    throw new CorruptJsonFileError(filePath, 'expected JSON object', backupPath);
-  }
-  return parsed as PersistedHubSnapshot;
 }
 
 /**
@@ -85,19 +52,12 @@ export class OsmatDiskPersistence {
   readonly eventsPath: string;
   readonly eventsBackupPath: string;
 
-  private readonly debounceMs: number;
-  private readonly retryBaseMs: number;
-  private readonly retryMaxMs: number;
   private readonly maxEventsBytes: number;
+  private readonly scheduler: AsyncDrainScheduler;
   private snapshotProvider: (() => PersistedHubSnapshot) | null = null;
   private snapshotDirty = false;
   private pendingEventLines: string[] = [];
-  private debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private retryTimer: ReturnType<typeof setTimeout> | null = null;
-  private drainPromise: Promise<void> | null = null;
   private dirEnsured = false;
-  private consecutiveFailures = 0;
-  private lastWarnAt = 0;
 
   constructor(dataDir: string, options: OsmatDiskPersistenceOptions = {}) {
     this.dataDir = resolve(dataDir);
@@ -108,10 +68,15 @@ export class OsmatDiskPersistence {
     this.statePath = join(this.dataDir, 'state.json');
     this.eventsPath = join(this.dataDir, 'events.jsonl');
     this.eventsBackupPath = `${this.eventsPath}.1`;
-    this.debounceMs = Math.max(0, options.debounceMs ?? 60);
-    this.retryBaseMs = Math.max(1, options.retryBaseMs ?? Math.max(this.debounceMs, 200));
-    this.retryMaxMs = Math.max(this.retryBaseMs, options.retryMaxMs ?? 10_000);
     this.maxEventsBytes = Math.max(1, options.maxEventsBytes ?? DEFAULT_MAX_EVENTS_BYTES);
+    this.scheduler = new AsyncDrainScheduler({
+      debounceMs: options.debounceMs ?? 60,
+      retryBaseMs: options.retryBaseMs,
+      retryMaxMs: options.retryMaxMs,
+      logPrefix: '[osmat] Disk persistence write failed',
+      hasPending: () => this.snapshotDirty || this.pendingEventLines.length > 0,
+      drain: () => this.drainLoop(),
+    });
   }
 
   bindSnapshotProvider(provider: () => PersistedHubSnapshot): void {
@@ -119,103 +84,29 @@ export class OsmatDiskPersistence {
   }
 
   loadSnapshot(): PersistedHubSnapshot | null {
-    let raw: string;
-    try {
-      raw = readFileSync(this.statePath, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
-      const detail = err instanceof Error ? err.message : String(err);
-      const reason = `unreadable file: ${detail}`;
-      const backupPath = preserveCorruptJsonBackup(this.statePath, reason, 'state.json');
-      throw new CorruptJsonFileError(this.statePath, reason, backupPath);
-    }
-    return parseSnapshotText(raw, this.statePath);
+    return readJsonFileStrict(this.statePath, validatePlainJsonObject, 'state.json') as PersistedHubSnapshot | null;
   }
 
-  async loadSnapshotAsync(): Promise<PersistedHubSnapshot | null> {
-    let raw: string;
-    try {
-      raw = await readFile(this.statePath, 'utf8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
-      const detail = err instanceof Error ? err.message : String(err);
-      const reason = `unreadable file: ${detail}`;
-      const backupPath = preserveCorruptJsonBackup(this.statePath, reason, 'state.json');
-      throw new CorruptJsonFileError(this.statePath, reason, backupPath);
-    }
-    return parseSnapshotText(raw, this.statePath);
+  loadSnapshotAsync(): Promise<PersistedHubSnapshot | null> {
+    return readJsonFileStrictAsync(
+      this.statePath,
+      validatePlainJsonObject,
+      'state.json',
+    ) as Promise<PersistedHubSnapshot | null>;
   }
 
   scheduleSave(): void {
     this.snapshotDirty = true;
-    this.armDebounce();
+    this.scheduler.schedule();
   }
 
   appendEvent(event: OsmatHubEvent): void {
     this.pendingEventLines.push(`${JSON.stringify(event)}\n`);
-    this.armDebounce();
+    this.scheduler.schedule();
   }
 
   async flush(): Promise<void> {
-    if (this.debounceTimer !== null) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-    this.clearRetryTimer();
-    while (this.drainPromise !== null || this.snapshotDirty || this.pendingEventLines.length > 0) {
-      await this.startDrain();
-    }
-  }
-
-  private armDebounce(): void {
-    if (this.debounceTimer !== null) return;
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null;
-      this.triggerBackgroundDrain();
-    }, this.debounceMs);
-    this.debounceTimer.unref?.();
-  }
-
-  private triggerBackgroundDrain(): void {
-    if (this.drainPromise !== null) return;
-    this.startDrain().catch((err) => {
-      this.handleDrainFailure(err);
-    });
-  }
-
-  private handleDrainFailure(err: unknown): void {
-    this.consecutiveFailures += 1;
-    const delayMs = Math.min(
-      this.retryMaxMs,
-      this.retryBaseMs * 2 ** Math.min(this.consecutiveFailures - 1, 10),
-    );
-    const now = Date.now();
-    if (now - this.lastWarnAt >= WARN_THROTTLE_MS) {
-      this.lastWarnAt = now;
-      const detail = err instanceof Error ? err.message : String(err);
-      console.warn(
-        `[osmat] Disk persistence write failed (attempt ${this.consecutiveFailures}, retrying in ${delayMs}ms): ${detail}`,
-      );
-    }
-    if (this.snapshotDirty || this.pendingEventLines.length > 0) {
-      this.armRetry(delayMs);
-    }
-  }
-
-  private armRetry(delayMs: number): void {
-    if (this.retryTimer !== null) return;
-    this.retryTimer = setTimeout(() => {
-      this.retryTimer = null;
-      this.triggerBackgroundDrain();
-    }, delayMs);
-    this.retryTimer.unref?.();
-  }
-
-  private clearRetryTimer(): void {
-    if (this.retryTimer !== null) {
-      clearTimeout(this.retryTimer);
-      this.retryTimer = null;
-    }
+    await this.scheduler.flush();
   }
 
   private async rotateEventsIfNeeded(incomingBytes: number): Promise<void> {
@@ -227,17 +118,8 @@ export class OsmatDiskPersistence {
       throw err;
     }
     if (currentSize > 0 && currentSize + incomingBytes > this.maxEventsBytes) {
-      await renameAtomically(this.eventsPath, this.eventsBackupPath);
+      await renameWithRetry(this.eventsPath, this.eventsBackupPath, 15);
     }
-  }
-
-  private startDrain(): Promise<void> {
-    if (this.drainPromise === null) {
-      this.drainPromise = this.drainLoop().finally(() => {
-        this.drainPromise = null;
-      });
-    }
-    return this.drainPromise;
   }
 
   private async drainLoop(): Promise<void> {
@@ -263,7 +145,7 @@ export class OsmatDiskPersistence {
           activeTmpPath = join(this.dataDir, `state.json.tmp.${process.pid}.${randomUUID().slice(0, 8)}`);
           const json = `${JSON.stringify(snapshot)}\n`;
           await writeFile(activeTmpPath, json, { encoding: 'utf8', mode: 0o600 });
-          await renameAtomically(activeTmpPath, this.statePath);
+          await renameWithRetry(activeTmpPath, this.statePath, 15);
           await chmod(this.statePath, 0o600).catch(() => undefined);
           activeTmpPath = null;
           snapshotDone = true;
@@ -292,7 +174,5 @@ export class OsmatDiskPersistence {
         throw err;
       }
     }
-    this.consecutiveFailures = 0;
-    this.clearRetryTimer();
   }
 }

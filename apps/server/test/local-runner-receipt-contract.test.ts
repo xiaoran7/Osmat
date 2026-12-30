@@ -210,7 +210,7 @@ describe('local runner receipt status contract', () => {
     }
   });
 
-  it('classifies HTTP 408 and 429 as indeterminate and persists anchor_cursor while keeping pre-delivery 503 rejected', () => {
+  it('classifies HTTP 408 and 429 as indeterminate and persists anchor_cursor while skipping pre-delivery 503 receipt poisoning', () => {
     const buffer = new LocalCommandReceiptBuffer();
 
     for (const [idx, httpStatus] of [408, 429].entries()) {
@@ -246,9 +246,19 @@ describe('local runner receipt status contract', () => {
         body: { ok: false, local_direct: true, pre_delivery: true, error: 'daemon_starting' },
       },
     });
-    const preDelivery = buffer.get('runner-1', 'cmd-pre-503');
-    expect(preDelivery?.status).toBe('rejected');
-    expect(preDelivery?.anchor_cursor).toBeUndefined();
+    expect(buffer.get('runner-1', 'cmd-pre-503')).toBeNull();
+    recordTranslatedLocalExecuteReceipt({
+      buffer,
+      runnerId: 'runner-1',
+      hubSessionId: 'hub-408',
+      clientCmdId: 'cmd-pre-503',
+      result: {
+        handled: true,
+        status: 200,
+        body: { ok: true, local_direct: true, receipt: { client_cmd_id: 'cmd-pre-503', status: 'accepted' } },
+      },
+    });
+    expect(buffer.get('runner-1', 'cmd-pre-503')?.status).toBe('accepted');
   });
 
   it('resolves pending indeterminate receipts on failed, succeeded, cancelled, and running frames and serves them via readSessionDirect', async () => {
@@ -334,5 +344,107 @@ describe('local runner receipt status contract', () => {
         expect(page.body.code).toBe('turn_failed');
       }
     }
+  });
+
+  it('prevents hubless receipts scanned by Session A from hijacking Session B receipt ownership', async () => {
+    const runnerId = 'runner-ownership-1';
+    const cmdB = 'cmd-session-b-1';
+    const rawEvents = [
+      {
+        cursor: 10,
+        payload: {
+          type: 'receipt',
+          receipt: { client_cmd_id: cmdB, status: 'succeeded' },
+        },
+      },
+    ];
+
+    // Hubless receipts must keep hub_session_id empty rather than adopting caller cleanHub
+    const extracted = extractReceiptsFromRawEvents(rawEvents, 'hub-A');
+    expect(extracted).toHaveLength(1);
+    expect(extracted[0]).toMatchObject({
+      client_cmd_id: cmdB,
+      hub_session_id: '',
+      status: 'succeeded',
+    });
+
+    const buffer = new LocalCommandReceiptBuffer();
+    buffer.record({
+      client_cmd_id: cmdB,
+      hub_session_id: 'hub-B',
+      runner_id: runnerId,
+      status: 'indeterminate',
+    });
+
+    // Explicit cross-session overwrite must be rejected
+    expect(
+      buffer.record({
+        client_cmd_id: cmdB,
+        hub_session_id: 'hub-A',
+        runner_id: runnerId,
+        status: 'succeeded',
+      }),
+    ).toBe(false);
+    expect(buffer.get(runnerId, cmdB)?.hub_session_id).toBe('hub-B');
+    expect(buffer.get(runnerId, cmdB)?.status).toBe('indeterminate');
+
+    const requestLocalApi: LocalApiRequester = async (_port, _method, path) => {
+      if (path.startsWith('/api/snapshot')) {
+        return {
+          ok: true,
+          status: 200,
+          json: {
+            type: 'snapshot',
+            result: {
+              cursor: 10,
+              sessions: [
+                { hub_session_id: 'hub-A', execution_state: 'idle' },
+                { hub_session_id: 'hub-B', execution_state: 'idle' },
+              ],
+            },
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: {
+          type: 'events',
+          result: { cursor: 10, has_more: false, events: rawEvents },
+        },
+      };
+    };
+
+    // Session A scans first and must not claim Session B's hubless receipt
+    const pageA = await readSessionDirect({
+      requestLocalApi,
+      receiptBuffer: buffer,
+      port: 4391,
+      runnerId,
+      hubSessionId: 'hub-A',
+      after: 0,
+    });
+    expect(pageA.status).toBe(200);
+    expect(buffer.listForSession(runnerId, 'hub-A')).toEqual([]);
+    expect(buffer.get(runnerId, cmdB)?.hub_session_id).toBe('hub-B');
+    expect(buffer.get(runnerId, cmdB)?.status).toBe('succeeded');
+
+    // Session B resolves its receipt cleanly with HTTP 200 instead of 502 COMMAND_STATUS_UNAVAILABLE
+    const pageB = await readSessionDirect({
+      requestLocalApi,
+      receiptBuffer: buffer,
+      port: 4391,
+      runnerId,
+      hubSessionId: 'hub-B',
+      after: 0,
+      commandId: cmdB,
+    });
+    expect(pageB.status).toBe(200);
+    expect(pageB.body).toMatchObject({
+      runnerId,
+      hubSessionId: 'hub-B',
+      commandId: cmdB,
+      status: 'succeeded',
+    });
   });
 });

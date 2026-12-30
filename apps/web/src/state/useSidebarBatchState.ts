@@ -12,6 +12,7 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type MouseEvent,
   type RefObject,
   type SetStateAction,
 } from 'react';
@@ -58,6 +59,7 @@ export function useSidebarBatchState({
   const [batchDeleting, setBatchDeleting] = useState<boolean>(false);
   const batchDeletingRef = useRef<boolean>(false);
   const deleteRunIdRef = useRef<number>(0);
+  const consumedPress = useRef(false);
 
   const resetBatchState = useCallback(() => {
     deleteRunIdRef.current += 1;
@@ -85,11 +87,12 @@ export function useSidebarBatchState({
     [batchMode, poolItems, batchVisibleItems, batchSelectedKeys],
   );
 
-  const toggleBatchMode = useCallback(() => {
+  const toggleBatchMode = useCallback((firstKey?: string) => {
     if (batchDeletingRef.current || batchDeleting) return;
+    consumedPress.current = Boolean(firstKey);
     triggerTactileFeedback('tick');
-    setBatchMode((prev) => !prev);
-    setBatchSelectedKeys(new Set());
+    setBatchMode(Boolean(firstKey));
+    setBatchSelectedKeys(new Set(firstKey ? [firstKey] : []));
   }, [batchDeleting, setBatchMode, setBatchSelectedKeys]);
 
   const toggleBatchKey = useCallback((key: string) => {
@@ -148,6 +151,15 @@ export function useSidebarBatchState({
 
   return {
     batchDeleting,
+    batchPressGuard: {
+      onPointerDownCapture: () => { consumedPress.current = false; },
+      onClickCapture: (event: MouseEvent) => {
+        if (!consumedPress.current || event.detail === 0) return;
+        consumedPress.current = false;
+        event.preventDefault();
+        event.stopPropagation();
+      },
+    },
     selection,
     resetBatchState,
     toggleBatchMode,

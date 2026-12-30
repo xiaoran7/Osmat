@@ -107,6 +107,7 @@ class FakeNode {
   readonly textParts: string[] = [];
   open = false;
   returnValue = '';
+  readonly focusCalls: unknown[] = [];
 
   constructor(tag: string, props: Record<string, unknown>) {
     this.tagName = tag.toUpperCase();
@@ -114,7 +115,7 @@ class FakeNode {
   }
   showModal(): void { this.open = true; }
   close(): void { this.open = false; }
-  focus(): void {}
+  focus(opts?: unknown): void { this.focusCalls.push(opts); }
   addEventListener(): void {}
   removeEventListener(): void {}
   querySelector(): null { return null; }
@@ -196,6 +197,7 @@ function makeStore(overrides: Partial<OsmatProductStore> = {}): OsmatProductStor
     skills: [],
     checkpoints: [],
     setCommandPaletteOpen: vi.fn(),
+    setSessionSearchQuery: vi.fn(),
     setActivePage: vi.fn(),
     selectSession: vi.fn(),
     jumpToSessionEntry: vi.fn(async () => true),
@@ -229,8 +231,9 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
-function mountPalette(store: OsmatProductStore, isMobile = false) {
+function mountPalette(store: OsmatProductStore, initialMobile = false) {
   const h = createHookHarness();
+  let isMobile = initialMobile;
   const render = () => {
     const tree = renderWithHarness(h, () =>
       CommandPaletteModal({ store, isMobile, themeMode: 'light', onToggleQuickTheme: () => {} }),
@@ -243,12 +246,16 @@ function mountPalette(store: OsmatProductStore, isMobile = false) {
     render();
     return render();
   };
+  const setMobile = (next: boolean) => {
+    isMobile = next;
+    return renderSettled();
+  };
   const typeQuery = (root: FakeNode, value: string) => {
     const input = findNode(root, (n) => n.tagName === 'INPUT' && n.props.type === 'search')!;
     (input.props.onChange as (e: { target: { value: string } }) => void)({ target: { value } });
     return renderSettled();
   };
-  return { h, render, renderSettled, typeQuery };
+  return { h, render, renderSettled, setMobile, typeQuery };
 }
 
 describe('CommandPaletteModal cross-session search loading & error states', () => {
@@ -542,6 +549,135 @@ describe('CommandPaletteModal cross-session search loading & error states', () =
     root = renderSettled();
     expect(root.textContent).not.toContain('Searching messages…');
     expect(root.textContent).not.toContain('Failed to search messages. Try again.');
+
+    unmountHarness(h);
+  });
+
+  it('recovers from mobile actionsOnly on desktop resize, resumes cross-session search, and stays clean on mobile return', async () => {
+    setupFakeEnv();
+    vi.useFakeTimers();
+    const fetchSpy = vi.fn(() => Promise.resolve(jsonResponse({
+      ok: true,
+      query: 'alpha',
+      hits: [{
+        sessionId: 'sess-alpha',
+        title: 'Alpha Deep Dive',
+        updatedAt: '2026-12-26T10:00:00.000Z',
+        snippet: 'Matched alpha message',
+        entryId: 'e-alpha',
+      }],
+      count: 1,
+      offset: 0,
+      limit: 20,
+    })));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const store = makeStore({
+      sessions: [{
+        sessionId: 'sess-alpha',
+        title: 'Alpha Session',
+        modelId: 'model',
+        updatedAt: '2026-12-26T10:00:00.000Z',
+      }] as OsmatProductStore['sessions'],
+    });
+    const { h, renderSettled, setMobile, typeQuery } = mountPalette(store, true);
+
+    let root = renderSettled();
+    const actionsBtn = findNode(root, (n) => n.tagName === 'BUTTON' && n.textContent === 'Actions')!;
+    (actionsBtn.props.onClick as () => void)();
+    root = renderSettled();
+
+    // In mobile Actions mode: session hits & cross-session search are suppressed
+    root = typeQuery(root, 'alpha');
+    await vi.advanceTimersByTimeAsync(250);
+    root = renderSettled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(root.textContent).not.toContain('Alpha Session');
+    expect(findNode(root, (n) => String(n.props.className ?? '').includes('cmdk-filter'))).toBeNull();
+
+    // Widen to desktop: immediately exits actionsOnly, restores sessions & sidebar filter, and resumes cross-session search
+    root = setMobile(false);
+    expect(findNode(root, (n) => String(n.props.className ?? '').includes('cmdk-modes'))).toBeNull();
+    expect(findNode(root, (n) => n.tagName === 'INPUT')?.props.placeholder).toBe('Search chats and messages');
+    expect(root.textContent).toContain('Alpha Session');
+    expect(findNode(root, (n) => String(n.props.className ?? '').includes('cmdk-filter'))).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(250);
+    await flushMicrotasks();
+    root = renderSettled();
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    expect(root.textContent).toContain('Alpha Deep Dive');
+
+    // Return to mobile: starts clean in Chats mode (actionsOnly was reset, not stale)
+    root = setMobile(true);
+    const chatsBtn = findNode(root, (n) => n.tagName === 'BUTTON' && n.textContent === 'Chats')!;
+    const mobileActionsBtn = findNode(root, (n) => n.tagName === 'BUTTON' && n.textContent === 'Actions')!;
+    expect(chatsBtn.props['aria-pressed']).toBe(true);
+    expect(mobileActionsBtn.props['aria-pressed']).toBe(false);
+    expect(root.textContent).toContain('Alpha Session');
+
+    // Reopening a kept-mounted mobile dialog also resets actionsOnly
+    (mobileActionsBtn.props.onClick as () => void)();
+    root = renderSettled();
+    expect(findNode(root, (n) => n.tagName === 'BUTTON' && n.textContent === 'Actions')!.props['aria-pressed']).toBe(true);
+    (store as { commandPaletteOpen: boolean }).commandPaletteOpen = false;
+    renderSettled();
+    (store as { commandPaletteOpen: boolean }).commandPaletteOpen = true;
+    root = renderSettled();
+    expect(findNode(root, (n) => n.tagName === 'BUTTON' && n.textContent === 'Chats')!.props['aria-pressed']).toBe(true);
+    expect(findNode(root, (n) => n.tagName === 'BUTTON' && n.textContent === 'Actions')!.props['aria-pressed']).toBe(false);
+
+    unmountHarness(h);
+  });
+
+  it('shows clear button for prefilled, typed, and whitespace queries, clears without mutating store, aborts pending search, and refocuses input', async () => {
+    setupFakeEnv();
+    vi.useFakeTimers();
+    const deferred = createDeferred<Response>();
+    const signals: AbortSignal[] = [];
+    globalThis.fetch = vi.fn((_url: unknown, init?: RequestInit) => {
+      if (init?.signal) signals.push(init.signal);
+      return deferred.promise;
+    }) as unknown as typeof fetch;
+
+    const store = makeStore({ sessionSearchQuery: 'prefilled' });
+    const { h, renderSettled, typeQuery } = mountPalette(store, false);
+
+    // Prefilled store.sessionSearchQuery immediately shows clear button before close button
+    let root = renderSettled();
+    const searchRow = findNode(root, (n) => String(n.props.className ?? '').includes('cmdk-search-row'))!;
+    const clearBtn = findNode(searchRow, (n) => String(n.props.className ?? '').includes('cmdk-search-clear'));
+    const closeBtn = findNode(searchRow, (n) => String(n.props.className ?? '').includes('remote-modal-close'));
+    expect(clearBtn).not.toBeNull();
+    expect(clearBtn!.props['aria-label']).toBe('Clear search');
+    expect(searchRow.children.indexOf(clearBtn!)).toBeLessThan(searchRow.children.indexOf(closeBtn!));
+
+    // Start in-flight search, then click clear
+    await vi.advanceTimersByTimeAsync(220);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(false);
+
+    const inputBeforeClear = findNode(root, (n) => n.tagName === 'INPUT' && n.props.type === 'search')!;
+    (clearBtn!.props.onClick as () => void)();
+    root = renderSettled();
+
+    expect(signals[0]!.aborted).toBe(true);
+    expect(findNode(root, (n) => n.tagName === 'INPUT' && n.props.type === 'search')!.props.value).toBe('');
+    expect(findNode(root, (n) => String(n.props.className ?? '').includes('cmdk-search-clear'))).toBeNull();
+    expect(inputBeforeClear.focusCalls).toEqual([{ preventScroll: true }]);
+    expect(store.setSessionSearchQuery).not.toHaveBeenCalled();
+    expect(store.sessionSearchQuery).toBe('prefilled');
+
+    // Whitespace-only query also displays clear button and clears cleanly
+    root = typeQuery(root, '   ');
+    const wsClear = findNode(root, (n) => String(n.props.className ?? '').includes('cmdk-search-clear'));
+    expect(wsClear).not.toBeNull();
+    const inputBeforeWsClear = findNode(root, (n) => n.tagName === 'INPUT' && n.props.type === 'search')!;
+    (wsClear!.props.onClick as () => void)();
+    root = renderSettled();
+    expect(findNode(root, (n) => n.tagName === 'INPUT' && n.props.type === 'search')!.props.value).toBe('');
+    expect(findNode(root, (n) => String(n.props.className ?? '').includes('cmdk-search-clear'))).toBeNull();
+    expect(inputBeforeWsClear.focusCalls).toEqual([{ preventScroll: true }]);
 
     unmountHarness(h);
   });

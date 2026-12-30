@@ -11,7 +11,7 @@
   overscroll-behavior: contain;
 }
 .remote-modal-card:not(dialog) { animation: ht-fade-in 0.1s ease-out both; }
-:where(.host-telemetry-dialog, .ah-image-lightbox):not([open]) { transition: none; }
+.ah-image-lightbox:not([open]) { transition: none; }
 dialog:modal, dialog::backdrop { overscroll-behavior: contain; }
 dialog::backdrop { overflow: hidden; }
 dialog.osmat-dialog:not([open]) { display: none; }
@@ -20,7 +20,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 /* Unified progressive top-layer <dialog> & ::backdrop entry/exit (@starting-style + allow-discrete) */
 :where(
   dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-  .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+  .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
 ) {
   opacity: 0;
   transition-property: opacity, display, overlay;
@@ -30,17 +30,17 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 }
 :where(
   dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-  .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+  .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
 )[open] { opacity: 1; }
 @starting-style {
   :where(
     dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-    .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+    .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
   )[open] { opacity: 0; }
 }
 :where(
   dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-  .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+  .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
 )::backdrop {
   opacity: 0;
   transition-property: opacity, display, overlay;
@@ -50,19 +50,19 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 }
 :where(
   dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-  .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+  .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
 )[open]::backdrop { opacity: 1; }
 @starting-style {
   :where(
     dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-    .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+    .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
   )[open]::backdrop { opacity: 0; }
 }
 @media (prefers-reduced-motion: no-preference) {
   .remote-modal-card:not(dialog) { animation: message-fade-up 0.2s var(--ease-out) both; }
   :where(
     dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-    .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+    .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
   ) {
     translate: 0 10px;
     scale: 0.985;
@@ -72,12 +72,12 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
   }
   :where(
     dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-    .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+    .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
   )[open] { translate: 0 0; scale: 1; }
   @starting-style {
     :where(
       dialog.osmat-dialog, dialog.v2-dialog, dialog.local-int-dialog, .ctx-collab-dialog,
-      .host-telemetry-dialog, .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
+      .ah-image-lightbox, .dev-detail-dialog, dialog.dovet-native-dialog
     )[open] { translate: 0 10px; scale: 0.985; }
   }
 }
@@ -248,6 +248,52 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 .ht-settings-search input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 0.84375rem; color: var(--remote-ink); }
 .ht-settings-search input::placeholder { color: var(--remote-muted); }
 
+.settings-md-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+.settings-md-nav {
+  width: 248px;
+  flex-shrink: 0;
+  padding: 16px 14px calc(24px + var(--safe-bottom));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-right: 1px solid var(--remote-line);
+  background: var(--remote-sidebar);
+}
+:root[data-glass-active="true"] .settings-md-nav {
+  background: var(--glass-chrome-bg);
+  border-right-color: var(--glass-border);
+  backdrop-filter: var(--glass-chrome-backdrop-filter, blur(var(--acrylic-blur, 22px)) saturate(175%));
+  -webkit-backdrop-filter: var(--glass-chrome-backdrop-filter, blur(var(--acrylic-blur, 22px)) saturate(175%));
+}
+.settings-nav-group { display: flex; flex-direction: column; gap: 6px; }
+.settings-nav-group + .settings-nav-group { margin-top: 10px; }
+.settings-md-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 20px calc(28px + var(--safe-right)) calc(44px + var(--safe-bottom)) 28px;
+}
+.settings-md-detail-inner {
+  width: 100%;
+  max-width: 688px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+.settings-md-detail-inner:focus {
+  outline: none;
+}
+
 .ht-account-card {
   width: 100%; display: flex; align-items: center; gap: 12px; padding: 12px 14px;
   border-radius: 20px; border: 1px solid var(--remote-line); background: var(--remote-surface);
@@ -312,7 +358,7 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 .ht-row-host > :not(.ht-row-stretch-btn) { position: relative; z-index: 2; pointer-events: none; }
 .ht-detail-help-anchor { display: inline-flex; align-items: center; flex-shrink: 0; pointer-events: auto; }
 .ht-detail-help-trigger {
-  display: inline-flex; align-items: center; justify-content: center;
+  position: relative; display: inline-flex; align-items: center; justify-content: center;
   width: 32px; height: 32px; padding: 0; border-radius: 50%;
   border: 0; background: transparent;
   color: var(--remote-muted); font-size: 10.5px; font-weight: 600; line-height: 1;
@@ -322,6 +368,12 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
 .ht-detail-help-trigger:hover,
 .ht-detail-help-trigger[aria-expanded="true"] {
   border-color: var(--cds-clay); color: var(--cds-clay-ink); background: var(--cds-clay-soft);
+}
+@media (pointer: coarse) {
+  .ht-detail-help-trigger::after {
+    content: ""; position: absolute; top: 50%; left: 50%;
+    width: var(--osmat-target-coarse); height: var(--osmat-target-coarse); transform: translate(-50%, -50%);
+  }
 }
 .ht-detail-help-popover {
   width: max-content; max-width: min(300px, calc(100vw / var(--osmat-css-zoom, 1) - 28px));
@@ -448,6 +500,27 @@ dialog.osmat-dialog::backdrop { background: rgba(10, 15, 13, 0.44); backdrop-fil
   .ht-settings-title-group h1 { font-size: 1rem; }
   .ht-settings-search { flex: 0 1 138px; min-width: 102px; height: 34px; padding: 0 10px; gap: 6px; }
   .ht-settings-search:focus-within { flex-basis: 186px; }
+}
+
+@media (max-width: 700px), (pointer: coarse) and (max-height: 700px) {
+  .settings-md-detail { padding: 14px calc(14px + var(--safe-right)) calc(32px + var(--safe-bottom)) calc(14px + var(--safe-left)); }
+}
+
+@media (max-width: 520px) {
+  .ht-seg-track.is-mobile-wrap {
+    flex-wrap: wrap;
+    overflow: visible;
+    scroll-snap-type: none;
+    overscroll-behavior-x: auto;
+    border-radius: 16px;
+  }
+  .ht-seg-track.is-mobile-wrap .ht-seg-btn {
+    flex: 1 0 auto;
+    min-width: 0;
+    min-height: 36px;
+    border-radius: 12px;
+    scroll-snap-align: none;
+  }
 }
 
 @media (max-width: 440px) {

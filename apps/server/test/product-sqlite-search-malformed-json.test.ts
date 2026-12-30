@@ -188,9 +188,10 @@ describe('ProductSqliteEngine malformed payload_json isolation in session search
         payload_json TEXT
       );
       CREATE VIRTUAL TABLE session_fts USING fts5(
-        session_id UNINDEXED,
-        entry_id UNINDEXED,
         body,
+        content = '',
+        contentless_delete = 1,
+        detail = none,
         tokenize = 'unicode61'
       );
     `);
@@ -212,16 +213,16 @@ describe('ProductSqliteEngine malformed payload_json isolation in session search
       'INSERT INTO session_entries (session_id, entry_id, seq, payload_json) VALUES (?, ?, ?, ?)',
     );
     const insertFts = db.prepare(
-      'INSERT INTO session_fts (rowid, session_id, entry_id, body) VALUES (?, ?, ?, ?)',
+      'INSERT INTO session_fts (rowid, body) VALUES (?, ?)',
     );
 
     const goodRes = insertEntry.run('sess_good', 'e_good', 0, JSON.stringify({ content: 'hello foo-bar 100% 🚀' }));
-    insertFts.run(Number(goodRes.lastInsertRowid), 'sess_good', 'e_good', tokenizeForFts('hello foo-bar 100% 🚀'));
+    insertFts.run(Number(goodRes.lastInsertRowid), tokenizeForFts('hello foo-bar 100% 🚀'));
 
     const malformedValues: Array<string | null> = [null, '', '{truncated-json', '123', '[1,2]', 'null'];
     malformedValues.forEach((val, idx) => {
       const res = insertEntry.run('sess_bad', `e_bad_${idx}`, idx, val);
-      insertFts.run(Number(res.lastInsertRowid), 'sess_bad', `e_bad_${idx}`, tokenizeForFts('hello foo-bar 100% 🚀'));
+      insertFts.run(Number(res.lastInsertRowid), tokenizeForFts('hello foo-bar 100% 🚀'));
     });
 
     for (const lowerFn of ['unicode_lower', 'lower'] as const) {

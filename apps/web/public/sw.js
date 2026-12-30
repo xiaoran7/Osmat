@@ -32,6 +32,7 @@ const OPEN_REMOTE_SESSION_MESSAGE = 'osmat:open-remote-session';
 const PUSH_SUBSCRIPTION_CHANGED_MESSAGE = 'osmat:push-subscription-changed';
 const PUSH_ROTATION_HANDOFF_CACHE = 'osmat-push-rotation-handoff-v1';
 const PUSH_ROTATION_HANDOFF_KEY = '/__osmat_push_rotation_handoff__';
+const PUSH_OWNER_CACHE_KEY = '/__osmat_push_owner__';
 
 function readTrimmedString(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -75,13 +76,86 @@ function buildNotificationDeepLink(raw) {
   return { url, runnerId, sessionId };
 }
 
-self.addEventListener('push', (event) => {
+async function readActivePushOwner() {
+  const storage = getHandoffCacheStorage();
+  if (!storage) return null;
+  try {
+    const cache = await storage.open(PUSH_ROTATION_HANDOFF_CACHE);
+    const res = await cache.match(PUSH_OWNER_CACHE_KEY);
+    if (!res) return null;
+    const parsed = await res.json();
+    const userId = readTrimmedString(parsed && parsed.userId);
+    const endpoint = readTrimmedString(parsed && parsed.endpoint);
+    return userId && endpoint ? { userId, endpoint } : null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeActivePushOwner(userId, endpoint) {
+  const storage = getHandoffCacheStorage();
+  if (!storage || !userId || !endpoint) return;
+  try {
+    const cache = await storage.open(PUSH_ROTATION_HANDOFF_CACHE);
+    await cache.put(
+      PUSH_OWNER_CACHE_KEY,
+      new Response(JSON.stringify({ userId, endpoint }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+  } catch {
+    // Best-effort owner cache persistence.
+  }
+}
+
+async function clearActivePushOwnerCache() {
+  const storage = getHandoffCacheStorage();
+  if (!storage) return;
+  try {
+    const cache = await storage.open(PUSH_ROTATION_HANDOFF_CACHE);
+    await cache.delete(PUSH_OWNER_CACHE_KEY);
+    await cache.delete(PUSH_ROTATION_HANDOFF_KEY);
+  } catch {
+    // Ignore cache storage restrictions during cleanup.
+  }
+}
+
+async function getActivePushSubscription() {
+  const pushManager = self.registration && self.registration.pushManager;
+  if (!pushManager || typeof pushManager.getSubscription !== 'function') return null;
+  try {
+    return await pushManager.getSubscription();
+  } catch {
+    return null;
+  }
+}
+
+async function cleanupStalePushSubscription(activeSub) {
+  await rollbackSubscription(activeSub);
+  await clearActivePushOwnerCache();
+}
+
+async function handlePushEvent(event) {
   let payload = {};
   try {
     payload = event.data ? event.data.json() : {};
   } catch {
     payload = {};
   }
+  if (!payload || typeof payload !== 'object') {
+    payload = {};
+  }
+
+  const activeSub = await getActivePushSubscription();
+  const activeEndpoint = readTrimmedString(activeSub && activeSub.endpoint);
+  if (!activeEndpoint) return;
+  const owner = await readActivePushOwner();
+  const payloadUserId = readTrimmedString(payload.user_id) || readTrimmedString(payload.userId);
+  if (!owner || owner.endpoint !== activeEndpoint || (payloadUserId && payloadUserId !== owner.userId)) {
+    await cleanupStalePushSubscription(activeSub);
+    return;
+  }
+
   const agent = AGENT_LABELS[payload.agent] || payload.agent || 'Osmat';
   const stateLabel = WAITING_TITLES[payload.status] || payload.title || '会话状态更新';
   const title = payload.title ? `${payload.title}` : `${agent} · ${stateLabel}`;
@@ -92,16 +166,18 @@ self.addEventListener('push', (event) => {
   const tag = payload.tag || payload.session_id || payload.hub_session_id || 'osmat-platform-alert';
   const deepLink = buildNotificationDeepLink(payload);
 
-  event.waitUntil(
-    self.registration.showNotification(title, {
-      body,
-      tag,
-      renotify: true,
-      icon: '/icons/osma-icon-192.png',
-      badge: '/icons/osma-icon-64.png',
-      data: deepLink,
-    }),
-  );
+  await self.registration.showNotification(title, {
+    body,
+    tag,
+    renotify: true,
+    icon: '/icons/osma-icon-192.png',
+    badge: '/icons/osma-icon-64.png',
+    data: deepLink,
+  });
+}
+
+self.addEventListener('push', (event) => {
+  event.waitUntil(handlePushEvent(event).catch(() => {}));
 });
 
 function isAuthSubRouteUrl(rawUrl) {
@@ -217,11 +293,12 @@ async function rollbackSubscription(sub) {
 }
 
 function getHandoffCacheStorage() {
-  const storage = typeof caches !== 'undefined' ? caches : self.caches;
-  if (!storage || typeof storage.open !== 'function' || typeof Response === 'undefined') {
+  try {
+    const storage = typeof caches !== 'undefined' ? caches : self.caches;
+    return storage && typeof storage.open === 'function' && typeof Response !== 'undefined' ? storage : null;
+  } catch {
     return null;
   }
-  return storage;
 }
 
 async function persistPendingPushRotation(endpoint, oldEndpoint) {
@@ -313,6 +390,10 @@ async function handlePushSubscriptionChange(event) {
   }
 
   await persistPendingPushRotation(endpoint, oldEndpoint);
+  const activeOwner = await readActivePushOwner();
+  if (activeOwner && (!oldEndpoint || activeOwner.endpoint === oldEndpoint)) {
+    await writeActivePushOwner(activeOwner.userId, endpoint);
+  }
 
   if (oldEndpoint && oldEndpoint !== endpoint) {
     await fetch('/v1/push/subscriptions', {

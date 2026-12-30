@@ -1,5 +1,5 @@
 // Author: Tanner
-// Osmat — Debounced Win32 Power-Resume Wake Primitive for Hub Watchdog
+// Osmat — Debounced Win32 Power-Resume Wake Primitives for Hub & Runner Watchdogs
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -85,17 +85,39 @@ impl PowerWakeSignal {
     }
 }
 
-pub fn global_wake() -> &'static PowerWakeSignal {
-    static GLOBAL: OnceLock<PowerWakeSignal> = OnceLock::new();
-    GLOBAL.get_or_init(|| PowerWakeSignal::new(DEFAULT_RESUME_DEBOUNCE))
+pub fn hub_wake() -> &'static PowerWakeSignal {
+    static HUB: OnceLock<PowerWakeSignal> = OnceLock::new();
+    HUB.get_or_init(|| PowerWakeSignal::new(DEFAULT_RESUME_DEBOUNCE))
+}
+
+pub fn runner_wake() -> &'static PowerWakeSignal {
+    static RUNNER: OnceLock<PowerWakeSignal> = OnceLock::new();
+    RUNNER.get_or_init(|| PowerWakeSignal::new(DEFAULT_RESUME_DEBOUNCE))
+}
+
+fn notify_system_resumed_with(hub: &PowerWakeSignal, runner: &PowerWakeSignal) -> bool {
+    if hub.notify_resume() {
+        runner.notify_immediate();
+        return true;
+    }
+    false
 }
 
 pub fn notify_system_resumed() -> bool {
-    global_wake().notify_resume()
+    notify_system_resumed_with(hub_wake(), runner_wake())
 }
 
-pub fn notify_watchdog_wake() {
-    global_wake().notify_immediate();
+pub fn notify_hub_watchdog_wake() {
+    hub_wake().notify_immediate();
+}
+
+pub fn notify_runner_watchdog_wake() {
+    runner_wake().notify_immediate();
+}
+
+pub fn notify_all_watchdogs_wake() {
+    hub_wake().notify_immediate();
+    runner_wake().notify_immediate();
 }
 
 fn system_resume_callback() -> &'static Mutex<Option<ResumeCallback>> {
@@ -125,11 +147,16 @@ fn dispatch_system_resume_callback() {
     }
 }
 
-fn handle_power_event_with<F>(event_type: u32, signal: &PowerWakeSignal, on_resume: F) -> bool
+fn handle_power_event_with<F>(
+    event_type: u32,
+    hub: &PowerWakeSignal,
+    runner: &PowerWakeSignal,
+    on_resume: F,
+) -> bool
 where
     F: FnOnce(),
 {
-    if is_power_resume_event(event_type) && signal.notify_resume() {
+    if is_power_resume_event(event_type) && notify_system_resumed_with(hub, runner) {
         on_resume();
         return true;
     }
@@ -137,7 +164,12 @@ where
 }
 
 pub fn handle_power_event(event_type: u32) -> bool {
-    handle_power_event_with(event_type, global_wake(), dispatch_system_resume_callback)
+    handle_power_event_with(
+        event_type,
+        hub_wake(),
+        runner_wake(),
+        dispatch_system_resume_callback,
+    )
 }
 
 struct PowerNotificationSlot {
@@ -308,48 +340,56 @@ mod tests {
 
     #[test]
     fn handle_power_event_filters_and_coalesces_callbacks_within_debounce() {
-        let signal = PowerWakeSignal::new(Duration::from_millis(80));
+        let hub = PowerWakeSignal::new(Duration::from_millis(80));
+        let runner = PowerWakeSignal::new(Duration::from_millis(80));
         let callback_hits = AtomicUsize::new(0);
 
         // Non-resume events must neither wake nor invoke callback.
-        assert!(!handle_power_event_with(0x0004, &signal, || {
+        assert!(!handle_power_event_with(0x0004, &hub, &runner, || {
             callback_hits.fetch_add(1, Ordering::SeqCst);
         }));
-        assert_eq!(signal.generation(), 0);
+        assert_eq!(hub.generation(), 0);
+        assert_eq!(runner.generation(), 0);
         assert_eq!(callback_hits.load(Ordering::SeqCst), 0);
 
-        // First resume event wakes signal and invokes callback.
+        // First resume event wakes both hub and runner channels and invokes callback.
         assert!(handle_power_event_with(
             PBT_APMRESUMEAUTOMATIC,
-            &signal,
+            &hub,
+            &runner,
             || {
                 callback_hits.fetch_add(1, Ordering::SeqCst);
             }
         ));
-        assert_eq!(signal.generation(), 1);
+        assert_eq!(hub.generation(), 1);
+        assert_eq!(runner.generation(), 1);
         assert_eq!(callback_hits.load(Ordering::SeqCst), 1);
 
-        // Back-to-back PBT_APMRESUMESUSPEND inside debounce window is coalesced.
+        // Back-to-back PBT_APMRESUMESUSPEND inside debounce window is coalesced for both channels.
         assert!(!handle_power_event_with(
             PBT_APMRESUMESUSPEND,
-            &signal,
+            &hub,
+            &runner,
             || {
                 callback_hits.fetch_add(1, Ordering::SeqCst);
             }
         ));
-        assert_eq!(signal.generation(), 1);
+        assert_eq!(hub.generation(), 1);
+        assert_eq!(runner.generation(), 1);
         assert_eq!(callback_hits.load(Ordering::SeqCst), 1);
 
-        // After debounce window elapses, next resume event fires again.
+        // After debounce window elapses, next resume event fires again on both channels.
         thread::sleep(Duration::from_millis(95));
         assert!(handle_power_event_with(
             PBT_APMRESUMESUSPEND,
-            &signal,
+            &hub,
+            &runner,
             || {
                 callback_hits.fetch_add(1, Ordering::SeqCst);
             }
         ));
-        assert_eq!(signal.generation(), 2);
+        assert_eq!(hub.generation(), 2);
+        assert_eq!(runner.generation(), 2);
         assert_eq!(callback_hits.load(Ordering::SeqCst), 2);
     }
 
@@ -482,5 +522,37 @@ mod tests {
         let woken = handle.join().expect("waiter thread");
         assert!(woken);
         assert!(trigger_at.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn watchdog_wake_channels_are_isolated_and_shared_events_wake_both() {
+        let hub0 = hub_wake().generation();
+        let runner0 = runner_wake().generation();
+
+        // Hub wake must wake only hub_wake().
+        notify_hub_watchdog_wake();
+        assert_eq!(hub_wake().generation(), hub0 + 1);
+        assert_eq!(runner_wake().generation(), runner0);
+
+        // Runner wake must wake only runner_wake().
+        notify_runner_watchdog_wake();
+        assert_eq!(hub_wake().generation(), hub0 + 1);
+        assert_eq!(runner_wake().generation(), runner0 + 1);
+
+        // Shutdown broadcast wakes both hub_wake() and runner_wake().
+        notify_all_watchdogs_wake();
+        assert_eq!(hub_wake().generation(), hub0 + 2);
+        assert_eq!(runner_wake().generation(), runner0 + 2);
+
+        // Win32 power resume wakes both channels and coalesces immediate duplicates.
+        let hub_before_resume = hub_wake().generation();
+        let runner_before_resume = runner_wake().generation();
+        assert!(handle_power_event(PBT_APMRESUMEAUTOMATIC));
+        assert_eq!(hub_wake().generation(), hub_before_resume + 1);
+        assert_eq!(runner_wake().generation(), runner_before_resume + 1);
+
+        assert!(!handle_power_event(PBT_APMRESUMESUSPEND));
+        assert_eq!(hub_wake().generation(), hub_before_resume + 1);
+        assert_eq!(runner_wake().generation(), runner_before_resume + 1);
     }
 }

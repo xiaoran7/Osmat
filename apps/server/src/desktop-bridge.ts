@@ -263,25 +263,30 @@ export class DesktopNativeBridge {
   async doctor(): Promise<DesktopHostDoctorReport> {
     const bin = this.resolveDriverBinaryPath();
     if (bin) {
-      const { json, errorMessage } = await this.runDriverSubcommand(bin, 'doctor');
-      if (json) {
+      const { json, errorMessage, timedOut } = await this.runDriverSubcommand(bin, 'doctor');
+      if (!errorMessage && !timedOut && json?.ok === true && json.driverAvailable === true) {
         return {
-          ok: Boolean(json.ok ?? true),
+          ok: true,
           platform: optStr(json.platform) ?? process.platform,
-          driverAvailable: Boolean(json.driverAvailable ?? true),
-          dpiAwareness: (json.dpiAwareness as DesktopHostDoctorReport['dpiAwareness']) ?? 'PerMonitorAwareV2',
+          driverAvailable: true,
+          dpiAwareness: (json.dpiAwareness as DesktopHostDoctorReport['dpiAwareness']) ?? 'Unavailable',
           pid: asNum(json.pid, process.pid),
-          integrityLevel: (json.integrityLevel as WindowsIntegrityLabel) ?? 'Medium',
-          integrityRid: asNum(json.integrityRid, 0x2000),
+          integrityLevel: (json.integrityLevel as WindowsIntegrityLabel) ?? 'Unknown',
+          integrityRid: asNum(json.integrityRid, 0),
           selfSetPids: Array.isArray(json.selfSetPids) ? (json.selfSetPids as number[]) : [process.pid],
-          floorJobKernelVerified: Boolean(json.floorJobKernelVerified),
-          antiFlashCloakSupported: Boolean(json.antiFlashCloakSupported ?? true),
-          snapLayoutsSupported: Boolean(json.snapLayoutsSupported ?? true),
+          floorJobKernelVerified: json.floorJobKernelVerified === true,
+          antiFlashCloakSupported: json.antiFlashCloakSupported === true,
+          snapLayoutsSupported: json.snapLayoutsSupported === true,
           webviewLoaded: typeof json.webviewLoaded === 'boolean' ? json.webviewLoaded : undefined,
           workingSetMb: optNum(json.workingSetMb),
           privateBytesMb: optNum(json.privateBytesMb),
         };
       }
+      const rawJsonError = optStr(json?.error);
+      const failError =
+        (rawJsonError && rawJsonError.trim().length > 0 ? rawJsonError : undefined) ??
+        errorMessage ??
+        (json ? 'Native osmat-win-driver doctor failed.' : 'Native osmat-win-driver returned malformed JSON.');
       return {
         ok: false,
         platform: process.platform,
@@ -294,7 +299,7 @@ export class DesktopNativeBridge {
         floorJobKernelVerified: false,
         antiFlashCloakSupported: false,
         snapLayoutsSupported: false,
-        error: errorMessage ?? 'Native osmat-win-driver returned malformed JSON.',
+        error: failError,
       };
     }
     const mem = process.memoryUsage();
@@ -447,18 +452,30 @@ export class DesktopNativeBridge {
         detail: DRIVER_NOT_FOUND_MSG,
       };
     }
-    const { json, errorMessage } = await this.runDriverSubcommand(bin, 'verify-floor-job');
+    const { json, errorMessage, timedOut } = await this.runDriverSubcommand(bin, 'verify-floor-job');
     if (json) {
+      const ok = !errorMessage && !timedOut && json.ok === true && json.jobKillOnCloseArmed === true &&
+        json.breakawayAllowed === false && json.survivingProcessesAfterClose === 0;
+      const rawDetail = optStr(json.detail);
+      const rawError = optStr(json.error);
+      const detail =
+        rawDetail && rawDetail.trim().length > 0
+          ? rawDetail
+          : !ok
+            ? (rawError && rawError.trim().length > 0 ? rawError : undefined) ??
+              errorMessage ??
+              'Native FloorJob verification failed.'
+            : 'Native FloorJob verification completed.';
       return {
-        ok: Boolean(json.ok) && json.breakawayAllowed !== true,
-        jobKillOnCloseArmed: Boolean(json.jobKillOnCloseArmed),
+        ok,
+        jobKillOnCloseArmed: json.jobKillOnCloseArmed === true,
         breakawayAllowed: false,
-        windowsHideApplied: Boolean(json.windowsHideApplied ?? true),
+        windowsHideApplied: json.windowsHideApplied === true,
         spawnedChildPid: asNum(json.spawnedChildPid, 0),
         spawnedGrandchildPid: optNum(json.spawnedGrandchildPid),
         survivingProcessesAfterClose: asNum(json.survivingProcessesAfterClose, 0),
         durationMs: asNum(json.durationMs, Math.round(performance.now() - startedAt)),
-        detail: optStr(json.detail) ?? 'Native FloorJob verification completed.',
+        detail,
       };
     }
     return {
@@ -549,7 +566,7 @@ export class DesktopNativeBridge {
       remoteDesktop: {
         openuu: {
           installed: Boolean(openuu.installed),
-          running: Boolean(openuu.running),
+          running: typeof openuu.running === 'boolean' ? openuu.running : null,
           serviceInstalled: Boolean(openuu.serviceInstalled),
           deviceCode: optStr(openuu.deviceCode) ?? null,
           coordUrl: normalizeHttpUrl(openuu.coordUrl),

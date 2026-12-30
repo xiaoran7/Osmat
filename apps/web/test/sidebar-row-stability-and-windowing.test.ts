@@ -393,7 +393,7 @@ describe('Sidebar row reference stability, store slice isolation, and windowing'
             agentHub: nextAgentHub,
             primaryStage: 'local',
             onSwitchStage,
-            onOpenRemoteSession,
+            onOpenRemoteSession: (runnerId: string, sessionId: string) => onOpenRemoteSession(frame, runnerId, sessionId),
             isMobile: false,
           }),
         );
@@ -414,6 +414,8 @@ describe('Sidebar row reference stability, store slice isolation, and windowing'
       }
     }
     expect(panelRerenders).toBe(0);
+    (capturedProps[0]!.onOpenRemoteSession as (runner: string, session: string) => void)('pc', 'thread');
+    expect(onOpenRemoteSession).toHaveBeenCalledWith(10, 'pc', 'thread');
     // Verify callbacks are memoized and identical across frames
     expect(capturedProps[0]!.onOpenLocalSession).toBe(capturedProps[9]!.onOpenLocalSession);
     expect(capturedProps[0]!.onOpenLocalSessionEntry).toBe(capturedProps[9]!.onOpenLocalSessionEntry);

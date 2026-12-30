@@ -25,7 +25,6 @@ export function resolveRuntimePermissionConfig(params: {
         : 'auto');
   const enableLiveApprovals =
     permissionPolicy !== 'plan'
-    && params.disableApprovals !== true
-    && (permissionPolicy === 'strict' || permissionPolicy === 'auto' || params.enableApprovals === true);
+    && params.disableApprovals !== true;
   return { permissionPolicy, enableLiveApprovals };
 }

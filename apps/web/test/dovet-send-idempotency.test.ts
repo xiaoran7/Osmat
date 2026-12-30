@@ -189,6 +189,27 @@ describe('Web Dovet idempotency client, store & DovetStage behavior', () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
       const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url.includes('/v1/plugins/dovet/config')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            config: {
+              enabled: true,
+              serverUrl: 'https://relay.example.com',
+              effectiveServerUrl: 'https://relay.example.com',
+              hasAuthCode: false,
+              authCodePreview: '',
+              defaultRoom: 'osmat',
+              senderId: 'osmat',
+              senderName: 'Osma',
+              autoDiscoverLocalConfig: true,
+              enableAgentTools: true,
+              configSource: 'saved',
+            },
+          }),
+          { status: 200 },
+        );
+      }
       if (url.includes('/v1/plugins/dovet/text')) {
         textKeys.push(headers['X-Dovet-Idempotency-Key'] ?? '');
         if (failFirstText) {
@@ -220,7 +241,9 @@ describe('Web Dovet idempotency client, store & DovetStage behavior', () => {
       });
     };
 
-    const store = renderStore();
+    let store = renderStore();
+    await store.reloadConfig();
+    store = renderStore();
     expect(await store.sendText('retry me', { room: 'osmat' })).toBe(false);
     expect(await store.sendText('retry me', { room: 'osmat' })).toBe(true);
     expect(await store.sendText('retry me', { room: 'osmat' })).toBe(true);

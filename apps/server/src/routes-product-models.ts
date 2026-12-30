@@ -88,6 +88,7 @@ export async function handleModelProbeRoute(
 
   const discovery = await discoverMagpieModelsReadOnly(store, effectiveBase, effectiveKey, options.fetchImpl, {
     useCache: false,
+    bypassCache: true,
     timeoutMs: 8_000,
     gatewayAdapter,
     omitDefaultPlaceholderKey: true,

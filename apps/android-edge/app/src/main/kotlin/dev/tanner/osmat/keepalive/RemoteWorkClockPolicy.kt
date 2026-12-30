@@ -1,17 +1,79 @@
 package dev.tanner.osmat.keepalive
 
 import android.os.SystemClock
+import dev.tanner.osmat.agenthub.NativeAgentHubStreamPolicy
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 /**
- * Clock-isolated expiry policy for uncontrolled Codex desktop previews.
+ * Clock-isolated expiry policy for uncontrolled Codex desktop previews and poll interval helpers.
  * Never subtracts remote workstation timestamps from local wall clock time.
  * Author: Tanner
  */
 internal const val CODEX_PREVIEW_LIFETIME_MS = 30 * 60_000L
+
+internal fun resolveRemoteWorkPollDelayMs(
+    status: Int,
+    retryAfter: String?,
+    fallbackIntervalMs: Long,
+    nowEpochMs: Long = System.currentTimeMillis(),
+): Long {
+    if (status == 429 || status == 503) {
+        NativeAgentHubStreamPolicy.parseRetryAfterMs(
+            retryAfterHeader = retryAfter,
+            minMs = NativeAgentHubStreamPolicy.MIN_RETRY_AFTER_MS,
+            maxMs = NativeAgentHubStreamPolicy.MAX_RETRY_AFTER_MS,
+            nowEpochMs = nowEpochMs,
+        )?.let { return it }
+    }
+    return fallbackIntervalMs
+}
+
+internal fun nextRemoteWorkPollIntervalMs(
+    currentIntervalMs: Long,
+    hasActiveWork: Boolean,
+    screenInteractive: Boolean,
+    fcmActive: Boolean,
+    persistentKeepAlive: Boolean,
+    overlayVisible: Boolean = false,
+): Long {
+    val maxCap = if (!screenInteractive) RemoteWorkMonitor.SCREEN_OFF_MAX_MS else RemoteWorkMonitor.MAX_RETRY_MS
+    if (!hasActiveWork) {
+        val base = currentIntervalMs.coerceAtLeast(RemoteWorkMonitor.STATUS_CHECK_MS)
+        return (base * 2).coerceAtMost(maxCap)
+    }
+    val shouldBackoff = !screenInteractive || (fcmActive && !persistentKeepAlive)
+    if (!shouldBackoff) return RemoteWorkMonitor.STATUS_CHECK_MS
+    val activeCap = if (screenInteractive && overlayVisible) RemoteWorkMonitor.OVERLAY_VISIBLE_MAX_MS else maxCap
+    return if (currentIntervalMs < RemoteWorkMonitor.BACKOFF_INITIAL_MS) {
+        RemoteWorkMonitor.BACKOFF_INITIAL_MS.coerceAtMost(activeCap)
+    } else {
+        (currentIntervalMs * 2).coerceAtMost(activeCap)
+    }
+}
+
+internal fun shouldSkipRemoteWorkInFlightPollUpdate(
+    requested: RemoteWork?,
+    latest: RemoteWork,
+    polled: RemoteWork,
+): Boolean {
+    if (!polled.active) return false
+    val reqApproval = requested?.approval
+    if (latest.approval != reqApproval) {
+        if (polled.approval == reqApproval) return true
+        if (latest.approval != null && polled.approval == null) return true
+    }
+    val reqQuestionId = requested?.questionId?.trim().orEmpty()
+    val latestQuestionId = latest.questionId.trim()
+    val polledQuestionId = polled.questionId.trim()
+    if (latestQuestionId != reqQuestionId) {
+        if (polledQuestionId == reqQuestionId) return true
+        if (latestQuestionId.isNotEmpty() && polledQuestionId.isEmpty()) return true
+    }
+    return false
+}
 
 private fun JsonObject.positiveLong(name: String): Long =
     (get(name) as? JsonPrimitive)?.contentOrNull?.trim()?.toLongOrNull()?.takeIf { it > 0L } ?: 0L

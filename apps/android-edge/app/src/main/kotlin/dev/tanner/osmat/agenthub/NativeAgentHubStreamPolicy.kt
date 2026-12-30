@@ -261,6 +261,96 @@ object NativeAgentHubStreamPolicy {
         return ((remainingNanos + 999_999_999L) / 1_000_000_000L).coerceAtLeast(1L)
     }
 
+    fun computeCooldownDeadlineNanos(
+        delayMs: Long,
+        nowNanos: Long = System.nanoTime(),
+    ): Long {
+        if (delayMs <= 0L) return 0L
+        return nowNanos + TimeUnit.MILLISECONDS.toNanos(delayMs)
+    }
+
+    fun remainingCooldownMs(
+        deadlineNanos: Long,
+        nowNanos: Long = System.nanoTime(),
+    ): Long {
+        if (deadlineNanos <= 0L) return 0L
+        val remainingNanos = deadlineNanos - nowNanos
+        if (remainingNanos <= 0L) return 0L
+        return ((remainingNanos + 999_999L) / 1_000_000L).coerceAtLeast(1L)
+    }
+
+    fun isCooldownActive(
+        deadlineNanos: Long,
+        nowNanos: Long = System.nanoTime(),
+    ): Boolean = remainingCooldownSeconds(deadlineNanos, nowNanos) != null
+
+    fun shouldWakeOnScreenInteractive(
+        interactive: Boolean,
+        prevInteractive: Boolean,
+        cooldownDeadlineNanos: Long,
+        nowNanos: Long = System.nanoTime(),
+    ): Boolean = interactive && !prevInteractive && !isCooldownActive(cooldownDeadlineNanos, nowNanos)
+
+    fun waitForCooldown(
+        deadlineNanos: Long,
+        nowNanos: () -> Long,
+        shouldContinue: () -> Boolean,
+        awaitMs: (Long) -> Unit,
+    ) {
+        while (shouldContinue()) {
+            val remainingMs = remainingCooldownMs(deadlineNanos, nowNanos())
+            if (remainingMs <= 0L) break
+            awaitMs(remainingMs)
+        }
+    }
+
+    fun waitBackoffOrCooldown(
+        delayMs: Long,
+        trackCooldown: Boolean,
+        nowNanos: () -> Long,
+        setCooldownDeadline: (Long) -> Unit,
+        getCooldownDeadline: () -> Long,
+        shouldContinue: () -> Boolean,
+        awaitMs: (Long) -> Unit,
+    ) {
+        if (!trackCooldown) {
+            awaitMs(delayMs)
+            return
+        }
+        val deadlineNanos = computeCooldownDeadlineNanos(delayMs, nowNanos())
+        setCooldownDeadline(deadlineNanos)
+        try {
+            waitForCooldown(
+                deadlineNanos = deadlineNanos,
+                nowNanos = nowNanos,
+                shouldContinue = { shouldContinue() && getCooldownDeadline() == deadlineNanos },
+                awaitMs = awaitMs,
+            )
+        } finally {
+            if (getCooldownDeadline() == deadlineNanos) setCooldownDeadline(0L)
+        }
+    }
+
+    fun elapsedMsSince(
+        sinceNanos: Long?,
+        nowNanos: Long = System.nanoTime(),
+    ): Long? {
+        val start = sinceNanos ?: return null
+        return TimeUnit.NANOSECONDS.toMillis((nowNanos - start).coerceAtLeast(0L))
+    }
+
+    fun computeClientPollTimeoutMs(
+        upstreamConnected: Boolean,
+        heartbeatIntervalMs: Long,
+        transientDisconnectedSinceNanos: Long?,
+        minGracePollMs: Long,
+        nowNanos: Long = System.nanoTime(),
+    ): Long {
+        if (upstreamConnected) return heartbeatIntervalMs
+        val elapsedMs = elapsedMsSince(transientDisconnectedSinceNanos, nowNanos) ?: return minGracePollMs
+        return remainingTransientGraceMs(elapsedMs).coerceAtLeast(minGracePollMs)
+    }
+
     fun jitteredDelayMs(baseMs: Long): Long = (baseMs * (0.5 + Math.random() * 0.5)).toLong()
 
     fun parseCursorComment(line: String): String? {
@@ -513,7 +603,7 @@ object NativeAgentHubStreamPolicy {
     fun openUpstreamSseConnection(
         targetUrl: String,
         connectTimeoutMs: Int,
-        readTimeoutMs: Int = AgentHubGatewayClient.SSE_PRE_HEADER_READ_TIMEOUT_MS,
+        readTimeoutMs: Int = AgentHubGatewayClient.SSE_READ_TIMEOUT_MS,
         sentCursor: String?,
         attachCredentials: (HttpURLConnection) -> Unit,
     ): HttpURLConnection = (URI(targetUrl).toURL().openConnection() as HttpURLConnection).apply {

@@ -99,6 +99,8 @@ import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarSessionRow } from '../src/components/SidebarSessionRow';
 import { SidebarVirtualList } from '../src/components/SidebarVirtualList';
 import { LOCAL_DEVICE, resolveDeviceFilter } from '../src/lib/conversationList';
+import { getRemotePreferenceScope, setRemotePreferenceScope } from '../src/state/remoteSessionPreferences';
+import { useRemoteSessionPins } from '../src/state/useRemoteSessionPins';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
@@ -243,6 +245,43 @@ afterEach(() => {
 });
 
 describe('SidebarAgentHubPanel endpoint key & scope state reset', () => {
+  it('persists workstation pins across remounts without leaking them to another runner, account or endpoint', () => {
+    const saved = new Map<string, string>();
+    const toast = vi.fn();
+    const previous = getRemotePreferenceScope();
+    const item = { runnerId: 'laptop', providerSessionId: 'Thread01', hubSessionId: 'chat1' };
+    const mount = () => {
+      harnessBox.current = createHarness();
+      return useRemoteSessionPins(toast, true);
+    };
+    vi.stubGlobal('window', { localStorage: {
+      getItem: (key: string) => saved.get(key) ?? null,
+      setItem: (key: string, value: string) => saved.set(key, value),
+    } });
+    try {
+      setRemotePreferenceScope('gateway-a::one');
+      mount().togglePin(item);
+      expect(mount().isPinned({ ...item, hubSessionId: 'chat2', providerSessionId: 'thread01' })).toBe(true);
+      expect(mount().isPinned({ ...item, providerSessionId: undefined })).toBe(true);
+      expect(mount().isPinned({ ...item, runnerId: 'desktop' })).toBe(false);
+      setRemotePreferenceScope('gateway-a::two');
+      expect(mount().isPinned(item)).toBe(false);
+      setRemotePreferenceScope('gateway-b::one');
+      expect(mount().isPinned(item)).toBe(false);
+      setRemotePreferenceScope('gateway-a::one');
+      mount().togglePin({ ...item, hubSessionId: 'chat2' });
+      expect(mount().isPinned(item)).toBe(false);
+      expect(mount().isPinned({ ...item, providerSessionId: undefined })).toBe(false);
+      expect(toast).not.toHaveBeenCalled();
+      vi.stubGlobal('window', {});
+      mount().togglePin(item);
+      expect(toast).toHaveBeenCalledOnce();
+      expect(mount().isPinned(item)).toBe(false);
+    } finally {
+      setRemotePreferenceScope(previous);
+    }
+  });
+
   it('keys SidebarAgentHubPanel by agentHub.endpointKey ?? "none" in OsmatRemoteSidebar', () => {
     const store = makeStore();
     const h = createHarness();

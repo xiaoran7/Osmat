@@ -2,9 +2,9 @@ import {
   Archive, ArchiveRestore, ArrowDown, ArrowLeft, ArrowUp, Bell, Blocks, ChartNoAxesColumnIncreasing,
   Check, ChevronDown, ChevronRight, CircleQuestionMark, Copy, CornerDownRight, Cpu, Download, Ellipsis, ExternalLink,
   Eye, EyeOff, FileText, Folder, FolderPlus, FolderX, GitBranch, Globe, HardDrive, Hash, History,
-  Image, Keyboard, Layers, ListEnd, LogOut, MemoryStick, Menu, MessageSquareText, Minimize2, Monitor, Moon, Music2,
+  Image, Keyboard, Languages, Layers, ListEnd, LogOut, MemoryStick, Menu, MessageSquareText, Minimize2, Monitor, Moon, Music2,
   Network, OctagonAlert, PanelLeftClose, PanelLeftOpen,
-  Paperclip, PencilLine, Play, Plug, Plus, Printer, Quote, RefreshCw, Search, Send, SendHorizontal,
+  Paperclip, PencilLine, Pin, Play, Plug, Plus, Printer, Quote, RefreshCw, Search, Send, SendHorizontal,
   ShieldCheck, ShoppingCart, Slash, SlidersHorizontal, Smartphone, Sparkles, Square,
   SquareCheck, SquareCode, Sun, Terminal, Trash2, Volume2, Workflow, X, type LucideIcon, type LucideProps,
 } from 'lucide-react';
@@ -54,6 +54,7 @@ export const IconHelp = icon(CircleQuestionMark);
 export const IconHistory = icon(History);
 export const IconImage = icon(Image);
 export const IconKeyboard = icon(Keyboard);
+export const IconLanguages = icon(Languages);
 export const IconLayers = icon(Layers);
 export const IconLogOut = icon(LogOut);
 export const IconMemory = icon(MemoryStick);
@@ -64,6 +65,7 @@ export const IconMoreHorizontal = icon(Ellipsis);
 export const IconMusic = icon(Music2);
 export const IconPaperclip = icon(Paperclip);
 export const IconPhone = icon(Smartphone);
+export const IconPin = icon(Pin);
 export const IconPlay = icon(Play);
 export const IconPlug = icon(Plug);
 export const IconPlugins = icon(Blocks);

@@ -1,5 +1,7 @@
 package dev.tanner.osmat.keepalive
 
+import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
+import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -19,6 +21,30 @@ internal object OnDeviceAgentEventSupport {
             usage.cacheWriteTokens != null ||
             usage.cacheInputTokens != null ||
             usage.totalInputTokens != null
+
+    fun resolveReportedPromptTokens(usage: PhoneDirectWireClient.AgentTokenUsage?): Int? {
+        if (usage == null || !hasUsageMetrics(usage)) return null
+        val totalInput = (usage.totalInputTokens ?: 0).coerceAtLeast(0)
+        if (totalInput > 0) return totalInput
+        val cacheInput = (usage.cacheInputTokens ?: 0).coerceAtLeast(0)
+        val input = (usage.inputTokens ?: 0).coerceAtLeast(0)
+        val cacheTotal = (usage.cacheReadTokens ?: 0).coerceAtLeast(0) +
+            (usage.cacheWriteTokens ?: 0).coerceAtLeast(0)
+        val resolved = maxOf(input, cacheInput, cacheTotal)
+        return resolved.takeIf { it > 0 }
+    }
+
+    fun estimateThresholdContextTokens(
+        currentEstimatedTokens: Int,
+        lastTurnUsage: PhoneDirectWireClient.AgentTokenUsage?,
+        lastUsageBaselineEstimated: Int?,
+    ): Int {
+        val currentEstimated = currentEstimatedTokens.coerceAtLeast(0)
+        val reportedPromptTokens = resolveReportedPromptTokens(lastTurnUsage) ?: return currentEstimated
+        val baseline = (lastUsageBaselineEstimated ?: currentEstimated).coerceAtLeast(0)
+        val postTurnDelta = (currentEstimated - baseline).coerceAtLeast(0)
+        return maxOf(currentEstimated, reportedPromptTokens + postTurnDelta)
+    }
 
     fun usageToJson(usage: PhoneDirectWireClient.AgentTokenUsage): JsonObject = buildJsonObject {
         usage.inputTokens?.let { put("inputTokens", it) }
@@ -53,10 +79,15 @@ internal object OnDeviceAgentEventSupport {
         var lastTurnUsage: PhoneDirectWireClient.AgentTokenUsage? = null
             private set
 
+        var thresholdUsage: PhoneDirectWireClient.AgentTokenUsage? = null
+            private set
+
+        private var thresholdBaselineEstimated: Int? = null
+
         var hasRecordedUsage: Boolean = false
             private set
 
-        fun record(usage: PhoneDirectWireClient.AgentTokenUsage) {
+        fun record(usage: PhoneDirectWireClient.AgentTokenUsage, baselineEstimated: Int? = null) {
             inputTokens = addOpt(inputTokens, usage.inputTokens)
             outputTokens = addOpt(outputTokens, usage.outputTokens)
             cacheInputTokens = addOpt(cacheInputTokens, usage.cacheInputTokens)
@@ -66,8 +97,27 @@ internal object OnDeviceAgentEventSupport {
             if (hasUsageMetrics(usage)) {
                 hasRecordedUsage = true
                 lastTurnUsage = usage
+                if (baselineEstimated != null) {
+                    thresholdUsage = usage
+                    thresholdBaselineEstimated = baselineEstimated.coerceAtLeast(0)
+                }
             }
         }
+
+        fun recordThresholdUsage(usage: PhoneDirectWireClient.AgentTokenUsage, baselineEstimated: Int) {
+            if (hasUsageMetrics(usage)) {
+                thresholdUsage = usage
+                thresholdBaselineEstimated = baselineEstimated.coerceAtLeast(0)
+            }
+        }
+
+        fun resetThresholdBaseline() {
+            thresholdUsage = null
+            thresholdBaselineEstimated = null
+        }
+
+        fun calibratedContextTokens(currentEstimatedTokens: Int): Int =
+            estimateThresholdContextTokens(currentEstimatedTokens, thresholdUsage, thresholdBaselineEstimated)
 
         fun totalUsage(): PhoneDirectWireClient.AgentTokenUsage = PhoneDirectWireClient.AgentTokenUsage(
             inputTokens = inputTokens,
@@ -145,5 +195,27 @@ internal object OnDeviceAgentEventSupport {
             put("status", status); put("ok", ok); put("isError", !ok); put("durationMs", durationMs)
             put("output", safeOutput); put("outputPreview", safeOutput.take(600))
         })
+    }
+
+    fun resolveMagpieHeadersAndMcp(
+        configStore: SecureConfigStore,
+        magpieClient: MagpieCloudGatewayClient?,
+        resolvedBaseUrl: String,
+        targetHeaders: MutableMap<String, String>,
+        sessionId: String? = null,
+    ): List<String> {
+        val mpCfg = configStore.getMagpiePluginConfig()
+        val client = magpieClient ?: return emptyList()
+        if (!mpCfg.enabled) return emptyList()
+        val effMp = client.resolveEffectiveConnection()
+        if (effMp.baseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(resolvedBaseUrl, effMp.baseUrl)) {
+            if (!sessionId.isNullOrBlank()) targetHeaders["X-Magpie-Session"] = sessionId.trim()
+            if (effMp.pinnedAccount.isNotBlank()) targetHeaders["X-Magpie-Account"] = effMp.pinnedAccount
+            if (resolvedBaseUrl.startsWith("https://", ignoreCase = true) && effMp.cfClientId.isNotBlank() && effMp.cfClientSecret.isNotBlank()) {
+                targetHeaders["CF-Access-Client-Id"] = effMp.cfClientId
+                targetHeaders["CF-Access-Client-Secret"] = effMp.cfClientSecret
+            }
+        }
+        return mpCfg.enabledMcpServers
     }
 }

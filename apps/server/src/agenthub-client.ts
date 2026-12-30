@@ -32,8 +32,10 @@ import {
   normalizeRemoteV3Path,
   parseJsonObject,
   readBoundedErrorBody,
+  readBufferedResponseWithKeepStatus,
   readFirstStreamChunkWithSignal,
   readResponseTextWithSignal,
+  resolveKeepStatusMeta,
   safeHostLabel,
   sanitizeRetryAfterHeader,
   stripOsmatTokenFromSearch,
@@ -311,9 +313,7 @@ export class AgentHubGatewayClient {
             return null;
           }
         }
-        const isAuthError = response.status === 401 || response.status === 403;
-        const retryAfter = isAuthError ? null : response.headers.get('retry-after');
-        const keepStatus = isAuthError || response.status === 429;
+        const { retryAfter, keepStatus } = resolveKeepStatusMeta(response);
         if (routeAbort && tailnetDeadlineMs !== undefined) {
           const bodyTimeoutMs = computeTailnetPhaseTimeoutMs(TAILNET_BODY_TIMEOUT_MS, tailnetDeadlineMs);
           if (bodyTimeoutMs <= 0) {
@@ -397,8 +397,7 @@ export class AgentHubGatewayClient {
       await fallback.body?.cancel().catch(() => undefined);
       return { ok: fallback.ok, status: fallback.status, contentType: fallbackContentType, retryAfter, text: '' };
     }
-    const text = await readResponseTextWithSignal(fallback, reqSignal);
-    return { ok: fallback.ok, status: fallback.status, contentType: fallbackContentType, retryAfter: fallback.headers.get('retry-after'), text };
+    return readBufferedResponseWithKeepStatus(fallback, reqSignal, callerSignal);
   }
 
   public getStatusSummary(): { configured: boolean; baseUrl: string; hasAuth: boolean; authFingerprint: string } {

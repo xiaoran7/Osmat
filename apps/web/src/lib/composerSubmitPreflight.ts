@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import type { MutableRefObject } from 'react';
-import { expandSlashCommandPrompt } from '@osmat/harness';
+import { expandSlashCommandPrompt } from '@osmat/harness/slash-commands';
 import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
 import { DEFAULT_PERMISSION, isComposerPermission, remotePermissionSettings, type ComposerPermission } from './composerPermissions';
 import { buildRemoteReservedSlashCommandIds, isCodexGoalCommand } from './agentSlashCommands';
@@ -13,8 +13,11 @@ import { resolveWireWorkspaceId } from './agenthubSessionTree';
 import { resolveRunnerRemoteAgents } from './agenthubWorkspaceFormat';
 import { exceedsUtf8Bytes, type RemoteRunnerInfo } from './agenthubRemoteClient';
 import { runningSendIntent } from './sendIntent';
+import { runWithDocumentSubmitPreflight, type DocumentSubmitModelLike } from './documentSubmitPreflight';
+import type { DocumentExtractFetchFn } from './documentAttachmentIntake';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
 import type { RemoteLaunchTarget } from '../components/ComposerRemoteTargetPicker';
+import { isSameWorkspacePath } from '../components/composerWorkspaceSelection';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { RunningSendMode } from '../state/uiPreferences';
 import type { ComposerImageAttachment, OsmatProductStore, QuotedSnippet } from '../types/product';
@@ -45,15 +48,15 @@ export function isWithinLocalImageBudget(images: ReadonlyArray<{ sizeBytes: numb
 
 export function resolveComposerGitBadgeState(params: {
   workspaces: OsmatProductStore['workspaces'];
-  selectedWorkspacePath: string;
   currentWsPath: string;
   hostCapabilities: OsmatProductStore['hostCapabilities'];
 }) {
-  const activeWorkspaceEntry =
-    params.workspaces.find(
-      (w) => w.path === params.selectedWorkspacePath || (params.currentWsPath && w.path.toLowerCase() === params.currentWsPath.toLowerCase()),
-    ) ?? null;
-  const matchesRoot = Boolean(params.currentWsPath && params.currentWsPath === params.hostCapabilities.workspaceRoot);
+  const { currentWsPath, hostCapabilities } = params;
+  const activeWorkspaceEntry = params.workspaces.find(
+    (entry) => isSameWorkspacePath(entry.path, currentWsPath, hostCapabilities.platform),
+  ) ?? null;
+  const matchesRoot = activeWorkspaceEntry?.isGitRepo !== false &&
+    isSameWorkspacePath(currentWsPath, hostCapabilities.workspaceRoot, hostCapabilities.platform);
   return {
     activeWorkspaceEntry,
     activeGitBranch: activeWorkspaceEntry?.gitBranch || (matchesRoot ? params.hostCapabilities.gitBranch : undefined),
@@ -150,6 +153,42 @@ export function canSteerRemoteDraft({
 }: CanSteerRemoteDraftOptions): boolean {
   if (!canSteer || isGoal || queueIntent || wasSlashCommand) return false;
   return !prompt.trimStart().startsWith('/');
+}
+
+export interface CanSteerQueuedEntryOptions {
+  canSteer: boolean;
+  prompt: string;
+  queueIndex: number;
+  queueHeadPaused?: boolean;
+  entryState?: 'waiting' | 'sending' | 'failed';
+  queueBusy?: boolean;
+  currentTurnId?: string | null;
+}
+
+export function canSteerQueuedEntry({
+  canSteer,
+  prompt,
+  queueIndex,
+  queueHeadPaused = false,
+  entryState,
+  queueBusy = false,
+  currentTurnId,
+}: CanSteerQueuedEntryOptions): boolean {
+  if (
+    queueIndex !== 0 ||
+    queueHeadPaused ||
+    entryState !== 'waiting' ||
+    queueBusy ||
+    !currentTurnId
+  ) {
+    return false;
+  }
+  return canSteerRemoteDraft({
+    canSteer,
+    prompt,
+    isGoal: isCodexGoalCommand(prompt),
+    queueIntent: false,
+  });
 }
 
 export function formatQuotedPrompt(
@@ -667,14 +706,8 @@ export function resolveComposerWorkspaceInfo(
   activeSession: OsmatProductStore['activeSession'],
   selectedWorkspacePath: string,
 ): { currentWsPath: string; currentWsLabel: string } {
-  let currentWsPath = '';
-  if (activeSession?.workspacePath) {
-    const raw = activeSession.workspacePath.trim();
-    currentWsPath = raw === '.' ? '' : raw;
-  } else if (!activeSession || activeSession.workspaceLabel !== '') {
-    const raw = (selectedWorkspacePath || '').trim();
-    currentWsPath = raw === '.' ? '' : raw;
-  }
+  const raw = activeSession?.workspacePath || (activeSession?.workspaceLabel === '' ? '' : selectedWorkspacePath);
+  const currentWsPath = raw?.trim() && raw.trim() !== '.' ? raw : '';
   let currentWsLabel = '';
   if (!currentWsPath) {
     const saved = (activeSession?.workspaceLabel ?? '').trim();
@@ -697,10 +730,14 @@ export function submitMidRunPrompt(params: {
   composerTextRef: MutableRefObject<string>;
   draftScopeKey: string;
   draftScopeKeyRef: MutableRefObject<string>;
+  activeModel?: DocumentSubmitModelLike | null;
+  docPreflightRef?: MutableRefObject<boolean>;
+  extractFetchImpl?: DocumentExtractFetchFn;
 }): void {
   const {
     rawText, alternate = false, alreadyExpanded = false, runningSend, locale, store,
     attachedImages, composerTextRef, draftScopeKey, draftScopeKeyRef,
+    activeModel, docPreflightRef, extractFetchImpl,
   } = params;
   const trimmed = rawText.trim();
   const text = trimmed ? (alreadyExpanded ? trimmed : expandSlashCommandPrompt(trimmed, store.commands ?? []).text) : '';
@@ -715,24 +752,39 @@ export function submitMidRunPrompt(params: {
   const submittedQuoteIds = store.quotes.map((q) => q.id);
   const submittedImageIds = attachedImages.map((img) => img.id);
   const documents = store.attachedDocuments ?? [];
-  const queuedDocs = documents.length
-    ? documents.map(({ mediaType, dataBase64, name, extractedText }) => ({ mediaType, dataBase64, name, extractedText }))
-    : undefined;
-  const clearSubmitted = () => {
-    const clearLiveText = draftScopeKeyRef.current === submittedScopeKey
-      && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
-    clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, draftScopeKeyRef.current, composerTextRef);
-    if (clearLiveText) store.setComposerText('');
-    if (submittedQuoteIds.length > 0) store.clearQuotes(submittedSessionId, submittedQuoteIds);
-    if (submittedImageIds.length > 0) store.clearImageAttachments?.(submittedSessionId, submittedImageIds);
-    if (queuedDocs) store.clearDocumentAttachments?.(submittedSessionId, documents.map(doc => doc.id));
-  };
-  if (runningSendIntent(runningSend, alternate) === 'queue') {
-    if (queuedDocs) store.enqueuePrompt(fullText, activeSid, queuedImgs, queuedDocs);
-    else store.enqueuePrompt(fullText, activeSid, queuedImgs);
-    clearSubmitted();
-    store.pushToast(locale === 'en' ? 'Queued for next turn' : '已排入下一轮自动发送');
-  } else {
-    void store.steerActiveRun(fullText, queuedImgs, { targetSessionId: activeSid, onAccepted: clearSubmitted, ...(queuedDocs ? { documents: queuedDocs } : {}) });
-  }
+  runWithDocumentSubmitPreflight({
+    documents,
+    activeModel,
+    connectionMode: store.connectionMode,
+    isEn: locale === 'en',
+    inFlightRef: docPreflightRef,
+    scopeKey: submittedScopeKey,
+    scopeKeyRef: draftScopeKeyRef,
+    fetchImpl: extractFetchImpl,
+    onError: store.pushToast,
+    onReady: (resolvedDocuments) => {
+      const queuedDocs = resolvedDocuments?.length
+        ? resolvedDocuments
+        : documents.length
+          ? documents.map(({ mediaType, dataBase64, name, extractedText }) => ({ mediaType, dataBase64, name, extractedText }))
+          : undefined;
+      const clearSubmitted = () => {
+        const clearLiveText = draftScopeKeyRef.current === submittedScopeKey
+          && shouldClearSubmittedDraft(composerTextRef.current, submittedDraft);
+        clearAcceptedLocalDraft(submittedScopeKey, submittedDraft, draftScopeKeyRef.current, composerTextRef);
+        if (clearLiveText) store.setComposerText('');
+        if (submittedQuoteIds.length > 0) store.clearQuotes(submittedSessionId, submittedQuoteIds);
+        if (submittedImageIds.length > 0) store.clearImageAttachments?.(submittedSessionId, submittedImageIds);
+        if (queuedDocs) store.clearDocumentAttachments?.(submittedSessionId, documents.map(doc => doc.id));
+      };
+      if (runningSendIntent(runningSend, alternate) === 'queue') {
+        if (queuedDocs) store.enqueuePrompt(fullText, activeSid, queuedImgs, queuedDocs);
+        else store.enqueuePrompt(fullText, activeSid, queuedImgs);
+        clearSubmitted();
+        store.pushToast(locale === 'en' ? 'Queued for next turn' : '已排入下一轮自动发送');
+      } else {
+        void store.steerActiveRun(fullText, queuedImgs, { targetSessionId: activeSid, onAccepted: clearSubmitted, ...(queuedDocs ? { documents: queuedDocs } : {}) });
+      }
+    },
+  });
 }

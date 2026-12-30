@@ -229,11 +229,11 @@ class NativeAgentHubScreenOffBackoffTest {
             interactiveMaxBackoffMs = 400L,
             screenOffMaxBackoffMs = 30_000L,
         )
-        val firstAttemptDone = CountDownLatch(1)
-        val secondAttemptSeen = CountDownLatch(1)
-        val thirdAttemptSeen = CountDownLatch(1)
-        val secondAttemptNanos = AtomicReference<Long>(0L)
-        val thirdAttemptNanos = AtomicReference<Long>(0L)
+        val longSleepAttemptDone = CountDownLatch(1)
+        val wokenAttemptSeen = CountDownLatch(1)
+        val resetAttemptSeen = CountDownLatch(1)
+        val wokenAttemptNanos = AtomicReference<Long>(0L)
+        val resetAttemptNanos = AtomicReference<Long>(0L)
 
         withStreamHarness(
             prefix = "osmat-screen-on-wake-",
@@ -242,27 +242,28 @@ class NativeAgentHubScreenOffBackoffTest {
             handler = { s, idx, stopServer ->
                 readHttpRequestHeaders(s)
                 val out = s.getOutputStream()
-                when (idx) {
-                    1 -> {
+                when {
+                    idx <= 5 -> {
+                        // Non-cooldown HTTP 502 grows screen-off backoff (100 -> 200 -> 400 -> 800 -> 1600ms)
                         out.write(
-                            "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 30\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                                 .toByteArray(StandardCharsets.UTF_8),
                         )
                         out.flush()
-                        firstAttemptDone.countDown()
+                        if (idx == 5) longSleepAttemptDone.countDown()
                     }
-                    2 -> {
-                        secondAttemptNanos.set(System.nanoTime())
-                        secondAttemptSeen.countDown()
+                    idx == 6 -> {
+                        wokenAttemptNanos.set(System.nanoTime())
+                        wokenAttemptSeen.countDown()
                         out.write(
-                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+                            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                                 .toByteArray(StandardCharsets.UTF_8),
                         )
                         out.flush()
                     }
                     else -> {
-                        thirdAttemptNanos.set(System.nanoTime())
-                        thirdAttemptSeen.countDown()
+                        resetAttemptNanos.set(System.nanoTime())
+                        resetAttemptSeen.countDown()
                         out.write(
                             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-AgentHub-Replay-Epoch: ep-wake\r\n\r\n"
                                 .toByteArray(StandardCharsets.UTF_8),
@@ -273,22 +274,22 @@ class NativeAgentHubScreenOffBackoffTest {
                 }
             },
         ) { stream ->
-            assertTrue("First 503 attempt should complete", firstAttemptDone.await(3, TimeUnit.SECONDS))
+            assertTrue("Fifth 502 attempt should enter 1600ms screen-off backoff", longSleepAttemptDone.await(5, TimeUnit.SECONDS))
             Thread.sleep(150)
 
             val wakeStartNanos = System.nanoTime()
             stream.setScreenInteractive(true)
 
-            assertTrue("Screen-on should wake 30s sleep immediately", secondAttemptSeen.await(1_500, TimeUnit.MILLISECONDS))
-            val wakeLatencyMs = TimeUnit.NANOSECONDS.toMillis(secondAttemptNanos.get() - wakeStartNanos)
-            assertTrue("Expected immediate screen-on wakeup < 1000ms, got ${wakeLatencyMs}ms", wakeLatencyMs < 1_000L)
+            assertTrue("Screen-on should wake non-cooldown sleep immediately", wokenAttemptSeen.await(1_000, TimeUnit.MILLISECONDS))
+            val wakeLatencyMs = TimeUnit.NANOSECONDS.toMillis(wokenAttemptNanos.get() - wakeStartNanos)
+            assertTrue("Expected immediate screen-on wakeup < 600ms, got ${wakeLatencyMs}ms", wakeLatencyMs < 600L)
 
-            assertTrue("Third attempt should connect quickly with reset backoff", thirdAttemptSeen.await(1_500, TimeUnit.MILLISECONDS))
-            val resetGapMs = TimeUnit.NANOSECONDS.toMillis(thirdAttemptNanos.get() - secondAttemptNanos.get())
+            assertTrue("Next attempt should connect quickly with reset backoff", resetAttemptSeen.await(1_500, TimeUnit.MILLISECONDS))
+            val resetGapMs = TimeUnit.NANOSECONDS.toMillis(resetAttemptNanos.get() - wokenAttemptNanos.get())
             assertTrue("Expected reset initial backoff (~50-100ms), got ${resetGapMs}ms", resetGapMs < 500L)
 
-            assertTrue("Stream should connect on attempt 3", waitUntil(2_000L) { stream.telemetry().upstreamConnected })
-            assertEquals(2, stream.telemetry().reconnectCount)
+            assertTrue("Stream should connect on attempt 7", waitUntil(2_000L) { stream.telemetry().upstreamConnected })
+            assertEquals(6, stream.telemetry().reconnectCount)
         }
     }
 

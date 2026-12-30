@@ -7,9 +7,12 @@ let appChunkPromise: Promise<{ default: typeof import('./App').App }> | null = n
 
 export function preloadGatewayApp(): Promise<{ default: typeof import('./App').App }> {
   if (!appChunkPromise) {
+    const locale = readStoredLocale();
     appChunkPromise = Promise.all([
       import('./App'),
-      import('./i18n/messages').then((i18n) => i18n.ensureCoreLocaleMessages(readStoredLocale())),
+      import('./i18n/messages')
+        .then((i18n) => i18n.ensureCoreLocaleMessages(locale))
+        .then(() => import('./i18n/storeToastMessages').then((m) => m.ensureStoreToastMessages(locale))),
     ])
       .then(([mod]) => ({ default: mod.App }))
       .catch((err) => {

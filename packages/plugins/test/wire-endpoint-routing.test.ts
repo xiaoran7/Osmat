@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { classifyModel, resolveModelListUrl, streamWireModelTurn } from '../src/index.js';
+import {
+  classifyModel,
+  normalizeWireEndpointBase,
+  resolveModelListUrl,
+  resolveWireEndpointUrl,
+  streamWireModelTurn,
+} from '../src/index.js';
 
 function sseResponse(payload: string): Response {
   const bytes = new TextEncoder().encode(payload);
@@ -156,5 +162,92 @@ describe('Wire client direct native vs OpenAI-compatible endpoint routing', () =
     expect(geminiNonThinking.reasoningUnknown).toBeUndefined();
     expect(geminiNonThinking.supportedEffortsUnknown).toBeUndefined();
     expect(geminiNonThinking.preferredWireApi).toBe('gemini-generate-content');
+  });
+
+  it('preserves versioned non-/v1 provider prefixes (/v2, /v3, /v4) across normalization, turn routing, and model discovery', async () => {
+    const providerCases = [
+      {
+        base: 'https://ark.cn-beijing.volces.com/api/v3',
+        chat: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
+        responses: 'https://ark.cn-beijing.volces.com/api/v3/responses',
+        messages: 'https://ark.cn-beijing.volces.com/api/v3/messages',
+        models: 'https://ark.cn-beijing.volces.com/api/v3/models',
+      },
+      {
+        base: 'https://open.bigmodel.cn/api/paas/v4',
+        chat: 'https://open.bigmodel.cn/api/paas/v4/chat/completions',
+        responses: 'https://open.bigmodel.cn/api/paas/v4/responses',
+        messages: 'https://open.bigmodel.cn/api/paas/v4/messages',
+        models: 'https://open.bigmodel.cn/api/paas/v4/models',
+      },
+      {
+        base: 'https://qianfan.baidubce.com/v2',
+        chat: 'https://qianfan.baidubce.com/v2/chat/completions',
+        responses: 'https://qianfan.baidubce.com/v2/responses',
+        messages: 'https://qianfan.baidubce.com/v2/messages',
+        models: 'https://qianfan.baidubce.com/v2/models',
+      },
+    ];
+
+    for (const c of providerCases) {
+      expect(normalizeWireEndpointBase(`${c.base}/`)).toBe(c.base);
+      expect(normalizeWireEndpointBase(`${c.chat}?foo=1#frag`)).toBe(c.base);
+      expect(normalizeWireEndpointBase(`${c.responses}/?trace=1`)).toBe(c.base);
+      expect(normalizeWireEndpointBase(`${c.messages}#top`)).toBe(c.base);
+      expect(normalizeWireEndpointBase(`${c.models}?page=1`)).toBe(c.base);
+
+      expect(resolveWireEndpointUrl(c.base, 'openai-completions')).toBe(c.chat);
+      expect(resolveWireEndpointUrl(`${c.chat}?foo=1#frag`, 'openai-completions')).toBe(c.chat);
+      expect(resolveWireEndpointUrl(c.base, 'openai-responses')).toBe(c.responses);
+      expect(resolveWireEndpointUrl(`${c.responses}/?trace=1`, 'openai-responses')).toBe(c.responses);
+      expect(resolveWireEndpointUrl(c.base, 'anthropic-messages')).toBe(c.messages);
+      expect(resolveWireEndpointUrl(`${c.messages}?beta=true`, 'anthropic-messages')).toBe(c.messages);
+
+      expect(resolveModelListUrl(c.base)).toBe(c.models);
+      expect(resolveModelListUrl(`${c.chat}?foo=1#frag`)).toBe(c.models);
+      expect(resolveModelListUrl(`${c.models}#list`)).toBe(c.models);
+    }
+
+    // Host-only URL like https://v2 must not be treated as a path-level version prefix
+    expect(normalizeWireEndpointBase('https://v2/')).toBe('https://v2');
+    expect(resolveWireEndpointUrl('https://v2', 'openai-completions')).toBe('https://v2/v1/chat/completions');
+    expect(resolveWireEndpointUrl('https://v2', 'openai-responses')).toBe('https://v2/v1/responses');
+    expect(resolveWireEndpointUrl('https://v2', 'anthropic-messages')).toBe('https://v2/v1/messages');
+    expect(resolveModelListUrl('https://v2')).toBe('https://v2/v1/models');
+
+    // Existing /v1, /v1beta, and /openai behavior stays unchanged
+    expect(resolveWireEndpointUrl('https://api.openai.com/v1', 'openai-completions')).toBe(
+      'https://api.openai.com/v1/chat/completions',
+    );
+    expect(resolveWireEndpointUrl('https://gemini-proxy.example/v1beta', 'openai-completions')).toBe(
+      'https://gemini-proxy.example/v1/chat/completions',
+    );
+    expect(
+      resolveWireEndpointUrl('https://gemini-proxy.example/v1beta', 'gemini-generate-content', 'gemini-2.5-pro'),
+    ).toBe('https://gemini-proxy.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse');
+    expect(resolveWireEndpointUrl('https://gateway.example/openai', 'openai-completions')).toBe(
+      'https://gateway.example/openai/chat/completions',
+    );
+
+    // End-to-end streamWireModelTurn sends requests to the preserved versioned URL
+    const model = classifyModel({ id: 'doubao-seed-1-6', owned_by: 'volcengine' });
+    const seenUrls: string[] = [];
+    const res = await streamWireModelTurn({
+      endpointBase: 'https://ark.cn-beijing.volces.com/api/v3/chat/completions?foo=1',
+      apiKey: 'sk-synthetic-ark-test',
+      sessionId: 'sess_ark_v3',
+      model,
+      systemBlocks: [],
+      messages: [{ role: 'user', content: 'ping' }],
+      tools: [],
+      fetchImpl: async (url) => {
+        seenUrls.push(String(url));
+        return sseResponse(
+          'data: {"choices":[{"delta":{"content":"pong"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        );
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(seenUrls).toEqual(['https://ark.cn-beijing.volces.com/api/v3/chat/completions']);
   });
 });

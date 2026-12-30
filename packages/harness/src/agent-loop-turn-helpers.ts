@@ -18,7 +18,7 @@ import type {
 } from '@osmat/protocol';
 import { accumulateUsage } from './agent-context.js';
 import type { PrefetchedSubagentMap } from './agent-loop-subagents.js';
-import { evaluateToolApprovalRequirement, isReadonlyToolCall } from './agent-loop-approval.js';
+import { evaluateToolApprovalRequirement, isReadonlyToolCall, resolveEffectiveSessionAllowedTools } from './agent-loop-approval.js';
 import {
   resolveEffectiveLeafId,
   validateToolCallArguments,
@@ -69,6 +69,7 @@ export interface PrefetchGuardParams {
   permissionPolicy: PermissionPolicy;
   autoApprove?: AutoApproveSettings;
   sessionAllowedTools: Set<string>;
+  getSessionAllowedTools?: () => readonly string[] | ReadonlySet<string>;
 }
 
 // Simulate the serial guards without advancing the actual repeat counter.
@@ -77,7 +78,8 @@ export function readonlySegmentEnd(
   eligible: (call: WireToolCall) => boolean,
   limit = params.toolCalls.length,
 ): number {
-  const { callIdx, toolCalls, toolSchemaMap, permissionPolicy, autoApprove, sessionAllowedTools } = params;
+  const { callIdx, toolCalls, toolSchemaMap, permissionPolicy, autoApprove, sessionAllowedTools, getSessionAllowedTools } = params;
+  const effectiveSessionAllowedTools = resolveEffectiveSessionAllowedTools(sessionAllowedTools, getSessionAllowedTools);
   const deferredToolPool = params.deferredToolPool ?? [];
   if (callIdx + 1 >= toolCalls.length || !eligible(toolCalls[callIdx]!)) return callIdx;
   let simLastName = params.lastCallName;
@@ -93,7 +95,7 @@ export function readonlySegmentEnd(
       !eligible(cand) ||
       (permissionPolicy === 'plan' && !isReadonlyToolCall(cand)) ||
       validateToolCallArguments(cand, candSchema) ||
-      evaluateToolApprovalRequirement({ call: cand, policy: permissionPolicy, autoApprove, sessionAllowedTools })
+      evaluateToolApprovalRequirement({ call: cand, policy: permissionPolicy, autoApprove, sessionAllowedTools: effectiveSessionAllowedTools })
     ) {
       break;
     }
@@ -299,6 +301,22 @@ export function skipRemainingBatchToolCalls(params: {
     emitToolStart(skipped);
     emitToolExchange(skipped, 'blocked', detail, isError);
     emitToolEnd(skipped, 'blocked', isError, detail, prefetchedStartMs ?? Date.now());
+  }
+}
+
+export function rejectTruncatedToolCalls(params: {
+  toolCalls: readonly WireToolCall[];
+  rejectMsg: string;
+  emitToolStart: (call: WireToolCall) => void;
+  emitToolExchange: (call: WireToolCall, status: 'blocked', content: string, isError: boolean) => void;
+  emitToolEnd: (call: WireToolCall, status: 'blocked', isError: boolean, content: string, startedMs: number) => void;
+}): void {
+  const { toolCalls, rejectMsg, emitToolStart, emitToolExchange, emitToolEnd } = params;
+  for (const call of toolCalls) {
+    const startedMs = Date.now();
+    emitToolStart(call);
+    emitToolExchange(call, 'blocked', rejectMsg, true);
+    emitToolEnd(call, 'blocked', true, rejectMsg, startedMs);
   }
 }
 

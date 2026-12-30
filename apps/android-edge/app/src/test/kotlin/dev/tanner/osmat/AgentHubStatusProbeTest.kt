@@ -462,4 +462,137 @@ class AgentHubStatusProbeTest {
             tempRoot.deleteRecursively()
         }
     }
+
+    @Test
+    fun burstProbesRespectBoundedExecutorConcurrencyAndRejectExcessCleanly() {
+        val tempRoot = Files.createTempDirectory("osmat-status-burst-").toFile()
+        val active = AtomicInteger(0)
+        val peakActive = AtomicInteger(0)
+        val started = CountDownLatch(AgentHubStatusProbe.MAX_CONCURRENT_PROBES)
+        val release = CountDownLatch(1)
+        val totalCalls = 18
+        val callerDone = CountDownLatch(totalCalls)
+        val results = java.util.concurrent.CopyOnWriteArrayList<AgentHubStatusProbe.StatusProbeResult>()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            store.saveAgentHubConfig(baseUrl = "http://127.0.0.1:4399", token = "tok-burst")
+
+            val threads = (0 until totalCalls).map {
+                Thread {
+                    try {
+                        val res = AgentHubStatusProbe.probe(
+                            configStore = store,
+                            json = json,
+                            totalTimeoutMs = 2_000L,
+                            executeProbe = { _, _, _, _ ->
+                                val cur = active.incrementAndGet()
+                                peakActive.accumulateAndGet(cur, ::maxOf)
+                                started.countDown()
+                                try {
+                                    release.await(2, TimeUnit.SECONDS)
+                                    AgentHubGatewayClient.GatewayCallResult(
+                                        ok = true,
+                                        status = 200,
+                                        bodyJson = """{"runners":[{"id":"r1"}],"sessions":[]}""",
+                                    )
+                                } finally {
+                                    active.decrementAndGet()
+                                }
+                            },
+                        )
+                        results.add(res)
+                    } finally {
+                        callerDone.countDown()
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+
+            assertTrue("Expected worker pool to reach max concurrency", started.await(2, TimeUnit.SECONDS))
+            Thread.sleep(150L)
+            assertTrue(
+                "Expected peak concurrency <= ${AgentHubStatusProbe.MAX_CONCURRENT_PROBES}, got ${peakActive.get()}",
+                peakActive.get() <= AgentHubStatusProbe.MAX_CONCURRENT_PROBES,
+            )
+            release.countDown()
+            assertTrue("All burst callers should complete promptly", callerDone.await(5, TimeUnit.SECONDS))
+            threads.forEach { it.join(1_000) }
+
+            assertEquals(totalCalls, results.size)
+            val busyCount = results.count { it.body["code"]?.jsonPrimitive?.content == "STATUS_PROBE_BUSY" }
+            assertTrue("Expected excess burst probes to fast-fail with STATUS_PROBE_BUSY, got $busyCount", busyCount >= 1)
+            assertTrue("Expected at least ${AgentHubStatusProbe.MAX_CONCURRENT_PROBES} probes to succeed", results.count { it.body["connected"]?.jsonPrimitive?.booleanOrNull == true } >= AgentHubStatusProbe.MAX_CONCURRENT_PROBES)
+        } finally {
+            release.countDown()
+            tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun midFlightAccountOrConfigChangeDiscardsStaleProbeResultBeforeNormalize() {
+        val tempRoot = Files.createTempDirectory("osmat-status-fence-").toFile()
+        try {
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+            store.saveAgentHubConfig(baseUrl = "https://acct-a.example.org", token = "tok-a")
+
+            // 1. Account generation changes mid-flight
+            val gen = java.util.concurrent.atomic.AtomicLong(1L)
+            val genSwitched = AgentHubStatusProbe.probe(
+                configStore = store,
+                json = json,
+                accountGenerationProvider = { gen.get() },
+                executeProbe = { _, _, _, _ ->
+                    gen.incrementAndGet()
+                    AgentHubGatewayClient.GatewayCallResult(
+                        ok = true,
+                        status = 200,
+                        bodyJson = """{"runners":[{"id":"r-stale"}],"sessions":[{"hub_session_id":"s-stale"}]}""",
+                    )
+                },
+            )
+            assertEquals(false, genSwitched.body["connected"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(499, genSwitched.body["statusCode"]?.jsonPrimitive?.intOrNull)
+            assertEquals("CLIENT_ABORTED", genSwitched.body["code"]?.jsonPrimitive?.content)
+            assertEquals(0, genSwitched.body["runnersCount"]?.jsonPrimitive?.intOrNull)
+            assertEquals(0, genSwitched.body["sessionsCount"]?.jsonPrimitive?.intOrNull)
+
+            // 2. Config identity changes mid-flight (switch to account B without bumping gen)
+            val cfgSwitched = AgentHubStatusProbe.probe(
+                configStore = store,
+                json = json,
+                executeProbe = { _, _, _, _ ->
+                    store.saveAgentHubConfig(baseUrl = "https://acct-b.example.org", token = "tok-b")
+                    AgentHubGatewayClient.GatewayCallResult(
+                        ok = true,
+                        status = 200,
+                        bodyJson = """{"runners":[{"id":"r-a1"},{"id":"r-a2"}],"sessions":[{"hub_session_id":"s-a1"}]}""",
+                    )
+                },
+            )
+            assertEquals(false, cfgSwitched.body["connected"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("https://acct-b.example.org", cfgSwitched.body["baseUrl"]?.jsonPrimitive?.content)
+            assertEquals(499, cfgSwitched.body["statusCode"]?.jsonPrimitive?.intOrNull)
+            assertEquals("CLIENT_ABORTED", cfgSwitched.body["code"]?.jsonPrimitive?.content)
+            assertEquals(0, cfgSwitched.body["runnersCount"]?.jsonPrimitive?.intOrNull)
+            assertEquals(0, cfgSwitched.body["sessionsCount"]?.jsonPrimitive?.intOrNull)
+
+            // 3. Config cleared mid-flight -> returns unconfigured instead of stale connected status
+            val cleared = AgentHubStatusProbe.probe(
+                configStore = store,
+                json = json,
+                executeProbe = { _, _, _, _ ->
+                    store.saveAgentHubConfig(baseUrl = "", clearAuth = true)
+                    AgentHubGatewayClient.GatewayCallResult(
+                        ok = true,
+                        status = 200,
+                        bodyJson = """{"runners":[{"id":"r-old"}],"sessions":[]}""",
+                    )
+                },
+            )
+            assertEquals(false, cleared.body["configured"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals(false, cleared.body["connected"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("AGENTHUB_NOT_CONFIGURED", cleared.body["code"]?.jsonPrimitive?.content)
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
 }

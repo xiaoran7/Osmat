@@ -12,6 +12,7 @@ import type {
 } from '@osmat/protocol';
 import { fetchWithAndroidLoopbackAuth, LOCAL_HUB_ORIGIN, resolveHubApiUrl } from '../state/productApiClient';
 import type { OsmatLocale } from '../i18n/messages';
+import { createBoundedAbort, raceWithAbortSignal } from './boundedAbort';
 import { invokeTauriCommand, isTauriDesktopHost } from './tauriHostBridge';
 
 export type DesktopTelemetrySource = 'tauri-ipc' | 'http-hub' | 'disconnected';
@@ -73,6 +74,7 @@ export async function probeDesktopControl(
     base + '/v1/desktop/control-status' + query,
     { method: 'POST', ...(signal ? { signal } : {}) },
     22_000,
+    locale,
   );
   if (aborted || signal?.aborted) {
     return { ok: false, aborted: true };
@@ -95,37 +97,33 @@ type TauriCandidateOutcome<T> =
 interface TauriCandidateOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
+  locale?: OsmatLocale;
 }
 
 const DEFAULT_TAURI_IPC_TIMEOUT_MS = 2_400;
-const TAURI_IPC_TIMEOUT_ERROR = '请求超时，请确认本机桌面服务正在运行。';
 
-function createTauriIpcAbort(options?: TauriCandidateOptions) {
-  const callerSignal = options?.signal;
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TAURI_IPC_TIMEOUT_MS;
-  const ctrl = new AbortController();
-  let timedOut = false;
-  let callerAborted = Boolean(callerSignal?.aborted);
-  const onCallerAbort = () => {
-    callerAborted = true;
-    ctrl.abort();
-  };
-  if (callerSignal) {
-    if (callerSignal.aborted) ctrl.abort();
-    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+function getDriverClientMessages(locale: OsmatLocale = 'zh') {
+  if (locale === 'en') {
+    return {
+      cancelled: 'Request cancelled',
+      timeout: 'Request timed out. Verify the local desktop service is running.',
+      invalidJson: 'Failed to parse JSON response',
+      nonJson: 'Invalid response format (non-JSON)',
+      connectFailed: 'Unable to connect to the local desktop service.',
+      windowListFailed: 'Failed to fetch desktop window list.',
+      windowListUnavailable: 'Unable to fetch desktop window list.',
+      tauriCommandFailed: (cmd: string) => `Tauri command ${cmd} failed.`,
+    };
   }
-  const timer = globalThis.setTimeout(() => {
-    timedOut = true;
-    ctrl.abort();
-  }, timeoutMs);
   return {
-    signal: ctrl.signal,
-    isCallerAborted: () => callerAborted || Boolean(callerSignal?.aborted),
-    isTimedOut: () => timedOut,
-    cleanup: () => {
-      globalThis.clearTimeout(timer);
-      callerSignal?.removeEventListener('abort', onCallerAbort);
-    },
+    cancelled: '请求已取消',
+    timeout: '请求超时，请确认本机桌面服务正在运行。',
+    invalidJson: '响应 JSON 解析失败',
+    nonJson: '响应格式无效（非 JSON）',
+    connectFailed: '无法连接本机桌面服务。',
+    windowListFailed: '桌面窗口列表获取失败。',
+    windowListUnavailable: '无法获取桌面窗口列表。',
+    tauriCommandFailed: (cmd: string) => `Tauri 命令 ${cmd} 执行失败。`,
   };
 }
 
@@ -151,27 +149,28 @@ async function tryTauriCandidatesDetailed<T>(
 ): Promise<TauriCandidateOutcome<T>> {
   if (!isTauriDesktopHost()) return { kind: 'unavailable' };
   if (options?.signal?.aborted) return { kind: 'aborted' };
-  const bound = createTauriIpcAbort(options);
+  const bound = createBoundedAbort(options?.timeoutMs ?? DEFAULT_TAURI_IPC_TIMEOUT_MS, options?.signal);
+  const copy = getDriverClientMessages(options?.locale);
   try {
     for (const cmd of commands) {
       if (bound.isCallerAborted()) return { kind: 'aborted' };
       if (bound.isTimedOut() || bound.signal.aborted) {
-        return { kind: 'error', error: TAURI_IPC_TIMEOUT_ERROR };
+        return { kind: 'error', error: copy.timeout };
       }
       try {
-        const res = await raceBodyWithSignal(invokeTauriCommand<T>(cmd, args), bound.signal);
+        const res = await raceWithAbortSignal(invokeTauriCommand<T>(cmd, args), bound.signal);
         if (bound.isCallerAborted()) return { kind: 'aborted' };
         if (res !== undefined && res !== null) return { kind: 'ok', value: res };
       } catch (err) {
         if (bound.isCallerAborted()) return { kind: 'aborted' };
         if (bound.isTimedOut() || bound.signal.aborted) {
-          return { kind: 'error', error: TAURI_IPC_TIMEOUT_ERROR };
+          return { kind: 'error', error: copy.timeout };
         }
         const msg = formatUnknownError(err);
         if (isTauriCommandMissingError(msg)) {
           continue;
         }
-        return { kind: 'error', error: msg ?? `Tauri 命令 ${cmd} 执行失败。` };
+        return { kind: 'error', error: msg ?? copy.tauriCommandFailed(cmd) };
       }
     }
     return { kind: 'unavailable' };
@@ -187,14 +186,14 @@ async function tryTauriCandidates<T>(
 ): Promise<T | null> {
   if (!isTauriDesktopHost()) return null;
   if (options?.signal?.aborted) return null;
-  const bound = createTauriIpcAbort(options);
+  const bound = createBoundedAbort(options?.timeoutMs ?? DEFAULT_TAURI_IPC_TIMEOUT_MS, options?.signal);
   try {
     for (const cmd of commands) {
       if (bound.isCallerAborted() || bound.isTimedOut() || bound.signal.aborted) {
         return null;
       }
       try {
-        const res = await raceBodyWithSignal(invokeTauriCommand<T>(cmd, args), bound.signal);
+        const res = await raceWithAbortSignal(invokeTauriCommand<T>(cmd, args), bound.signal);
         if (bound.isCallerAborted()) return null;
         if (res !== undefined && res !== null) return res;
       } catch {
@@ -242,68 +241,34 @@ function extractDesktopError(data: unknown, fallback: string): string {
   return fallback;
 }
 
-function raceBodyWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    return Promise.reject(new DOMException('Aborted', 'AbortError'));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 async function fetchDesktopJson(
   path: string,
   init?: RequestInit,
   timeoutMs = 2_400,
+  locale: OsmatLocale = 'zh',
 ): Promise<DesktopJsonResponse> {
+  const copy = getDriverClientMessages(locale);
   const callerSignal = init?.signal ?? undefined;
   if (callerSignal?.aborted) {
-    return { ok: false, status: 0, data: null, aborted: true, error: '请求已取消' };
+    return { ok: false, status: 0, data: null, aborted: true, error: copy.cancelled };
   }
   const url = resolveHubApiUrl(path);
-  const ctrl = new AbortController();
-  let timedOut = false;
-  let callerAborted = false;
-  const onCallerAbort = () => {
-    callerAborted = true;
-    ctrl.abort();
-  };
-  if (callerSignal) {
-    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-  }
-  const timer = globalThis.setTimeout(() => {
-    timedOut = true;
-    ctrl.abort();
-  }, timeoutMs);
+  const bound = createBoundedAbort(timeoutMs, callerSignal);
   try {
-    const res = await fetchWithAndroidLoopbackAuth(url, { ...init, signal: ctrl.signal });
+    const res = await fetchWithAndroidLoopbackAuth(url, { ...init, signal: bound.signal });
     const ctype = (res.headers.get('content-type') ?? '').toLowerCase();
     let data: Record<string, unknown> | unknown[] | null = null;
     if (ctype.includes('application/json')) {
       try {
-        data = (await raceBodyWithSignal(res.json(), ctrl.signal)) as Record<string, unknown> | unknown[];
+        data = (await raceWithAbortSignal(res.json(), bound.signal)) as Record<string, unknown> | unknown[];
       } catch (jsonErr) {
-        if (callerAborted || callerSignal?.aborted || timedOut || ctrl.signal.aborted) {
+        if (bound.isCallerAborted() || bound.isTimedOut() || bound.signal.aborted) {
           throw jsonErr;
         }
-        return { ok: false, status: res.status, data: null, error: res.ok ? '响应 JSON 解析失败' : `HTTP ${res.status}` };
+        return { ok: false, status: res.status, data: null, error: res.ok ? copy.invalidJson : `HTTP ${res.status}` };
       }
     }
-    if (callerAborted || callerSignal?.aborted || timedOut || ctrl.signal.aborted) {
+    if (bound.isCallerAborted() || bound.isTimedOut() || bound.signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     if (res.ok && data !== null) {
@@ -313,22 +278,19 @@ async function fetchDesktopJson(
       ok: false,
       status: res.status,
       data,
-      error: !res.ok ? `HTTP ${res.status}` : '响应格式无效（非 JSON）',
+      error: !res.ok ? `HTTP ${res.status}` : copy.nonJson,
     };
   } catch (err) {
-    if (callerAborted || callerSignal?.aborted) {
-      return { ok: false, status: 0, data: null, aborted: true, error: '请求已取消' };
+    if (bound.isCallerAborted()) {
+      return { ok: false, status: 0, data: null, aborted: true, error: copy.cancelled };
     }
-    const isTimeoutAbort = timedOut || ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+    const isTimeoutAbort = bound.isTimedOut() || bound.signal.aborted || (err instanceof Error && err.name === 'AbortError');
     const error = isTimeoutAbort
-      ? '请求超时，请确认本机桌面服务正在运行。'
-      : (err instanceof Error && err.message ? err.message : '无法连接本机桌面服务。');
+      ? copy.timeout
+      : (err instanceof Error && err.message ? err.message : copy.connectFailed);
     return { ok: false, status: 0, data: null, error };
   } finally {
-    globalThis.clearTimeout(timer);
-    if (callerSignal) {
-      callerSignal.removeEventListener('abort', onCallerAbort);
-    }
+    bound.cleanup();
   }
 }
 
@@ -352,11 +314,13 @@ function unwrapWindowsResult(
   raw: unknown,
   httpOk = true,
   fallbackError?: string,
+  locale: OsmatLocale = 'zh',
 ): ParsedWindowsResult | null {
+  const copy = getDriverClientMessages(locale);
   if (Array.isArray(raw)) {
     return httpOk
       ? { ok: true, windows: raw as LiveDesktopWindowInfo[] }
-      : { ok: false, windows: [], error: fallbackError ?? '桌面窗口列表获取失败。' };
+      : { ok: false, windows: [], error: fallbackError ?? copy.windowListFailed };
   }
   if (!raw || typeof raw !== 'object') return null;
   const bag = raw as Record<string, unknown>;
@@ -369,7 +333,7 @@ function unwrapWindowsResult(
     return {
       ok: false,
       windows: [],
-      error: extractDesktopError(bag, fallbackError ?? '桌面窗口列表获取失败。'),
+      error: extractDesktopError(bag, fallbackError ?? copy.windowListFailed),
     };
   }
   if (hasList) {
@@ -388,27 +352,31 @@ function unwrapWindowsResult(
   return null;
 }
 
-export async function fetchDesktopSnapshot(signal?: AbortSignal): Promise<DesktopSnapshotBundle> {
+export async function fetchDesktopSnapshot(
+  signal?: AbortSignal,
+  locale: OsmatLocale = 'zh',
+): Promise<DesktopSnapshotBundle> {
+  const copy = getDriverClientMessages(locale);
   if (signal?.aborted) {
-    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: '请求已取消' };
+    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: copy.cancelled };
   }
   const ipcHost = unwrapHostStatus(
     await tryTauriCandidates(['osmat_desktop_host_status', 'osmat_host_doctor'], undefined, { signal }),
   );
   if (signal?.aborted) {
-    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: '请求已取消' };
+    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: copy.cancelled };
   }
   const ipcWinsOutcome = await tryTauriCandidatesDetailed<unknown>(
     ['osmat_desktop_windows', 'osmat_list_windows'],
     undefined,
-    { signal },
+    { signal, locale },
   );
   if (signal?.aborted || ipcWinsOutcome.kind === 'aborted') {
-    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: '请求已取消' };
+    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: copy.cancelled };
   }
   const ipcWins: ParsedWindowsResult | null =
     ipcWinsOutcome.kind === 'ok'
-      ? unwrapWindowsResult(ipcWinsOutcome.value, true)
+      ? unwrapWindowsResult(ipcWinsOutcome.value, true, undefined, locale)
       : ipcWinsOutcome.kind === 'error'
         ? { ok: false, windows: [], error: ipcWinsOutcome.error }
         : null;
@@ -424,15 +392,15 @@ export async function fetchDesktopSnapshot(signal?: AbortSignal): Promise<Deskto
 
   const reqInit = signal ? { signal } : undefined;
   const [httpHostRes, httpWinsRes] = await Promise.all([
-    ipcHost ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/host-status', reqInit),
-    ipcWins ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/windows', reqInit),
+    ipcHost ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/host-status', reqInit, undefined, locale),
+    ipcWins ? Promise.resolve(null) : fetchDesktopJson('/v1/desktop/windows', reqInit, undefined, locale),
   ]);
   if (signal?.aborted || httpHostRes?.aborted || httpWinsRes?.aborted) {
-    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: '请求已取消' };
+    return { source: 'disconnected', hostStatus: null, windows: [], windowsOk: false, aborted: true, error: copy.cancelled };
   }
   const httpHost = httpHostRes ? unwrapHostStatus(httpHostRes.data) : null;
   const httpWins = httpWinsRes
-    ? unwrapWindowsResult(httpWinsRes.data, httpWinsRes.ok, httpWinsRes.error)
+    ? unwrapWindowsResult(httpWinsRes.data, httpWinsRes.ok, httpWinsRes.error, locale)
     : null;
   const resolvedHost = ipcHost ?? httpHost;
   const resolvedWins = ipcWins ?? httpWins;
@@ -441,7 +409,7 @@ export async function fetchDesktopSnapshot(signal?: AbortSignal): Promise<Deskto
     const windowsOk = resolvedWins ? resolvedWins.ok : false;
     const windowsError = resolvedWins
       ? resolvedWins.error
-      : (httpWinsRes?.error ?? '无法获取桌面窗口列表。');
+      : (httpWinsRes?.error ?? copy.windowListUnavailable);
     return {
       source: isTauriDesktopHost() ? 'tauri-ipc' : 'http-hub',
       hostStatus: resolvedHost,
@@ -461,10 +429,14 @@ export async function fetchDesktopSnapshot(signal?: AbortSignal): Promise<Deskto
   };
 }
 
-export async function verifyDesktopFloorJob(signal?: AbortSignal): Promise<{
+export async function verifyDesktopFloorJob(
+  signal?: AbortSignal,
+  locale: OsmatLocale = 'zh',
+): Promise<{
   source: DesktopTelemetrySource;
   result: FloorJobVerificationResult;
 }> {
+  const copy = getDriverClientMessages(locale);
   if (!signal?.aborted) {
     const ipc = await tryTauriCandidates<FloorJobVerificationResult>(
       ['osmat_verify_floor_job', 'osmat_floor_job_verify'],
@@ -486,7 +458,7 @@ export async function verifyDesktopFloorJob(signal?: AbortSignal): Promise<{
         spawnedChildPid: 0,
         survivingProcessesAfterClose: 0,
         durationMs: 0,
-        detail: '请求已取消',
+        detail: copy.cancelled,
       },
     };
   }
@@ -495,11 +467,12 @@ export async function verifyDesktopFloorJob(signal?: AbortSignal): Promise<{
     '/v1/desktop/floor-job-verify',
     { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', ...(signal ? { signal } : {}) },
     4_000,
+    locale,
   );
   const source: DesktopTelemetrySource = res.status > 0
     ? (isTauriDesktopHost() ? 'tauri-ipc' : 'http-hub')
     : 'disconnected';
-  const fallbackDetail = res.error ?? '无法连接本机桌面服务。';
+  const fallbackDetail = res.error ?? copy.connectFailed;
 
   if (res.data && !Array.isArray(res.data)) {
     const candidate = (res.data.result ?? res.data.verification ?? res.data) as Partial<FloorJobVerificationResult>;
@@ -536,7 +509,9 @@ export async function verifyDesktopFloorJob(signal?: AbortSignal): Promise<{
 export async function inspectDesktopWindowUia(
   win: LiveDesktopWindowInfo,
   signal?: AbortSignal,
+  locale: OsmatLocale = 'zh',
 ): Promise<DesktopUiaInspectionResult> {
+  const copy = getDriverClientMessages(locale);
   if (!signal?.aborted) {
     const ipc = await tryTauriCandidates<DesktopUiaInspectionResult>(
       ['osmat_inspect_uia', 'osmat_desktop_inspect_uia'],
@@ -553,7 +528,7 @@ export async function inspectDesktopWindowUia(
       foregroundUnchanged: true,
       nodeCount: 0,
       nodes: [],
-      error: '请求已取消',
+      error: copy.cancelled,
     };
   }
 
@@ -562,8 +537,8 @@ export async function inspectDesktopWindowUia(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hwnd: win.hwnd, maxNodes: 12 }),
     ...(signal ? { signal } : {}),
-  });
-  const fallbackError = res.error ?? '无法连接本机桌面服务。';
+  }, undefined, locale);
+  const fallbackError = res.error ?? copy.connectFailed;
 
   if (res.data && !Array.isArray(res.data)) {
     const candidate = (res.data.result ?? res.data.inspection ?? res.data) as Partial<DesktopUiaInspectionResult>;
@@ -593,7 +568,9 @@ export async function inspectDesktopWindowUia(
 export async function captureDesktopWindowPrint(
   win: LiveDesktopWindowInfo,
   signal?: AbortSignal,
+  locale: OsmatLocale = 'zh',
 ): Promise<DesktopPrintWindowResult> {
+  const copy = getDriverClientMessages(locale);
   if (!signal?.aborted) {
     const ipc = await tryTauriCandidates<DesktopPrintWindowResult>(
       ['osmat_capture_window', 'osmat_print_window'],
@@ -611,7 +588,7 @@ export async function captureDesktopWindowPrint(
       bytesWritten: 0,
       outputPath: '',
       foregroundUnchanged: true,
-      error: '请求已取消',
+      error: copy.cancelled,
     };
   }
 
@@ -620,8 +597,8 @@ export async function captureDesktopWindowPrint(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ hwnd: win.hwnd }),
     ...(signal ? { signal } : {}),
-  });
-  const fallbackError = res.error ?? '无法连接本机桌面服务。';
+  }, undefined, locale);
+  const fallbackError = res.error ?? copy.connectFailed;
 
   if (res.data && !Array.isArray(res.data)) {
     const candidate = (res.data.result ?? res.data.capture ?? res.data) as Partial<DesktopPrintWindowResult>;

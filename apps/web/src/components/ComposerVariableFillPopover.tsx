@@ -6,7 +6,7 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { substitutePromptVariables, substituteSlashCommandTemplate } from '@osmat/harness';
+import { substitutePromptVariables, substituteSlashCommandTemplate } from '@osmat/harness/prompt-variables';
 import type { PromptVariableDescriptor } from '@osmat/protocol';
 import { canAutoFocusInput, useImeCompositionGuard, type ImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { IconCheck, IconClose } from './Icons';

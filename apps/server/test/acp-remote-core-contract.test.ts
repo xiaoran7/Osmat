@@ -4,7 +4,6 @@
  * the official AgentHub Runner ACP Schema v1 specification.
  * Author: Tanner
  */
-import { spawn } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -27,6 +26,7 @@ import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
 import { mergeDedupedRemoteSessions } from '../src/local-runner-merge.js';
 import { buildOsmatAcpBridgeScript } from '../src/osmat-acp-plugin-bridge.js';
 import { SERVER_VERSION } from '../src/routes-v2.js';
+import { spawnAcpBridgeClient, startAcpBridgeMockHub } from './acp-bridge-test-utils.js';
 
 describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp', () => {
   it('validates Osmat ACP plugin manifest against Schema v1', () => {
@@ -392,50 +392,47 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect(res2.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
       expect(res3.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
       expect(streamCalls).toBe(1);
+
+      // 2) Pre-run workspace failure must not pollute session.history
+      const session = acp.getSession(rawSid)!;
+      const historyLenBeforeFail = session.history.length;
+      const origCwd = session.cwd;
+      session.cwd = join(tmpdir(), 'osmat-nonexistent-cwd-acp-test-9999');
+      const [wsFailLine] = await acp.handleRpcLine(
+        JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: rawSid, prompt: 'Should not pollute' } }),
+      );
+      expect((JSON.parse(wsFailLine!) as { error?: { code?: number } }).error?.code).toBe(-32602);
+      expect(session.history).toHaveLength(historyLenBeforeFail);
+      session.cwd = origCwd;
+
+      // 3) _meta.model / _meta.effort applied + mid-run error syncs partial entries to session.history
+      const midErrLines = await acp.handleRpcLine(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 6,
+          method: 'session/prompt',
+          params: {
+            sessionId: rawSid,
+            prompt: 'Run with meta and fail turn 2',
+            _meta: { model: 'anthropic/claude-opus-4-6', effort: 'high' },
+          },
+        }),
+      );
+      expect(capturedCalls[1]).toEqual({ modelId: 'anthropic/claude-opus-4-6', effort: 'high' });
+      expect((JSON.parse(midErrLines.at(-1)!) as { error?: { code?: number; message?: string } }).error).toMatchObject({
+        code: -32010,
+        message: 'Mid-run upstream timeout',
+      });
+      const [histAfterErr] = await acp.handleRpcLine(
+        JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'agenthub/history', params: { sessionId: rawSid } }),
+      );
+      expect(histAfterErr).toContain('Run with meta and fail turn 2');
+      expect(histAfterErr).toContain('Step 1 before error');
+      expect(histAfterErr).toContain('list_dir');
     } finally {
       rl.close();
       input.end();
     }
-    const newMsg = emitted.find((m) => m.id === 1)!;
-    const fullSid = (newMsg.result as { sessionId: string }).sessionId;
-    const rawSid = fullSid.slice('osmat_'.length);
-
-    // 2) Pre-run workspace failure must not pollute session.history
-    const session = acp.getSession(rawSid)!;
-    const historyLenBeforeFail = session.history.length;
-    const origCwd = session.cwd;
-    session.cwd = join(tmpdir(), 'osmat-nonexistent-cwd-acp-test-9999');
-    const [wsFailLine] = await acp.handleRpcLine(
-      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: rawSid, prompt: 'Should not pollute' } }),
-    );
-    expect((JSON.parse(wsFailLine!) as { error?: { code?: number } }).error?.code).toBe(-32602);
-    expect(session.history).toHaveLength(historyLenBeforeFail);
-    session.cwd = origCwd;
-
-    // 3) _meta.model / _meta.effort applied + mid-run error syncs partial entries to session.history
-    const midErrLines = await acp.handleRpcLine(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 6,
-        method: 'session/prompt',
-        params: {
-          sessionId: rawSid,
-          prompt: 'Run with meta and fail turn 2',
-          _meta: { model: 'anthropic/claude-opus-4-6', effort: 'high' },
-        },
-      }),
-    );
-    expect(capturedCalls[1]).toEqual({ modelId: 'anthropic/claude-opus-4-6', effort: 'high' });
-    expect((JSON.parse(midErrLines.at(-1)!) as { error?: { code?: number; message?: string } }).error).toMatchObject({
-      code: -32010,
-      message: 'Mid-run upstream timeout',
-    });
-    const [histAfterErr] = await acp.handleRpcLine(
-      JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'agenthub/history', params: { sessionId: rawSid } }),
-    );
-    expect(histAfterErr).toContain('Run with meta and fail turn 2');
-    expect(histAfterErr).toContain('Step 1 before error');
-    expect(histAfterErr).toContain('list_dir');
   });
 
   it('plugin bridge echoes wire sessionId, folds history through remote-core, aborts owned stalled pre-header runs, flushes EOF SSE, and errors on messageless run_error', async () => {
@@ -519,34 +516,8 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
     const port = (mockHub.address() as AddressInfo).port;
     const scriptPath = join(tmpDir, 'bridge.mjs');
     await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, tmpDir), 'utf8');
-    const child = spawn(process.execPath, [scriptPath], {
-      env: { ...process.env, OSMAT_LOCAL_HUB_URL: `http://127.0.0.1:${port}`, OSMAT_DATA_DIR: tmpDir },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const received: Array<Record<string, unknown>> = [];
-    const waiters: Array<() => void> = [];
-    let buf = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      buf += chunk.toString('utf8');
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const ln of lines) {
-        if (!ln.trim()) continue;
-        received.push(JSON.parse(ln) as Record<string, unknown>);
-        while (waiters.length > 0) waiters.shift()!();
-      }
-    });
-    const waitFor = async (pred: () => boolean, timeoutMs = 4500) => {
-      const deadline = Date.now() + timeoutMs;
-      while (!pred()) {
-        if (Date.now() > deadline) throw new Error('Timed out waiting for bridge RPC');
-        await new Promise<void>((r) => {
-          const t = setTimeout(r, 40);
-          waiters.push(() => { clearTimeout(t); r(); });
-        });
-      }
-    };
-    const send = (obj: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+    const br = spawnAcpBridgeClient(scriptPath, `http://127.0.0.1:${port}`, tmpDir);
+    const { received, waitFor, send } = br;
 
     try {
       // 1) Wire sessionId echo + EOF trailing SSE line flush
@@ -592,14 +563,13 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect(activeQueryCount).toBe(0);
       expect(abortedRunIds).toEqual([stalledRequestedRunId]);
     } finally {
-      if (!child.killed) child.kill();
+      br.close();
       await new Promise<void>((r) => mockHub.close(() => r()));
       await rm(tmpDir, { recursive: true, force: true });
     }
   });
 
   it('plugin bridge only cancels owned runs and preserves other-client active runs across old active run, pre-header failure, and late cancel', async () => {
-    const tmpDir = await mkdtemp(join(tmpdir(), 'osmat-bridge-owned-cancel-'));
     const foreignRunId = 'run_other_client_active';
     const abortRequests: string[] = [];
     let activeQueryCount = 0;
@@ -611,88 +581,53 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
     let releaseLateHeader!: () => void;
     const lateHeaderGate = new Promise<void>((r) => { releaseLateHeader = r; });
 
-    const mockHub = createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
-      req.on('end', () => {
-        const url = req.url ?? '/';
-        if (req.method === 'GET' && url.startsWith('/v1/runs/active')) {
-          activeQueryCount += 1;
+    const { br, cleanup } = await startAcpBridgeMockHub('osmat-bridge-owned-cancel-', (req, res) => {
+      const url = req.url ?? '/';
+      if (req.method === 'GET' && url.startsWith('/v1/runs/active')) {
+        activeQueryCount += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, runs: [{ runId: foreignRunId, sessionId: 'sess_shared_1' }], active: { runId: foreignRunId, sessionId: 'sess_shared_1' } }));
+        return;
+      }
+      const abortMatch = url.match(/^\/v1\/runs\/([^/]+)\/abort$/);
+      if (req.method === 'POST' && abortMatch) {
+        const targetId = decodeURIComponent(abortMatch[1]!);
+        abortRequests.push(targetId);
+        if (targetId === 'run_server_owned_late') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, runs: [{ runId: foreignRunId, sessionId: 'sess_shared_1' }], active: { runId: foreignRunId, sessionId: 'sess_shared_1' } }));
+          res.end(JSON.stringify({ ok: true }));
           return;
         }
-        const abortMatch = url.match(/^\/v1\/runs\/([^/]+)\/abort$/);
-        if (req.method === 'POST' && abortMatch) {
-          const targetId = decodeURIComponent(abortMatch[1]!);
-          abortRequests.push(targetId);
-          if (targetId === 'run_server_owned_late') {
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: true }));
-            return;
-          }
-          res.writeHead(404, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: 'run_not_active' }));
-          return;
-        }
-        if (req.method === 'POST' && url === '/v1/runs/stream') {
-          streamCount += 1;
-          if (streamCount === 1) {
-            // Case 1: old task running on another end; this request is never accepted and stalls past 1500ms
-            markUnacceptedReceived();
-            return;
-          }
-          if (streamCount === 2) {
-            // Case 2: current request fails before response headers (HTTP 503, no x-osmat-run-id)
-            res.writeHead(503, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ ok: false, error: 'hub_busy' }));
-            return;
-          }
-          // Case 4: server responds late with its own x-osmat-run-id after pre-header cancel
-          markLateHeaderReceived();
-          void lateHeaderGate.then(() => {
-            if (res.writableEnded || res.destroyed) return;
-            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_server_owned_late' });
-            res.end('event: text_delta\ndata: {"delta":"too-late"}\n\n');
-          });
-          return;
-        }
-        res.writeHead(404);
-        res.end();
-      });
-    });
-    await new Promise<void>((r) => mockHub.listen(0, '127.0.0.1', r));
-    const port = (mockHub.address() as AddressInfo).port;
-    const scriptPath = join(tmpDir, 'bridge.mjs');
-    await writeFile(scriptPath, buildOsmatAcpBridgeScript(SERVER_VERSION, tmpDir), 'utf8');
-    const child = spawn(process.execPath, [scriptPath], {
-      env: { ...process.env, OSMAT_LOCAL_HUB_URL: `http://127.0.0.1:${port}`, OSMAT_DATA_DIR: tmpDir },
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const received: Array<Record<string, unknown>> = [];
-    const waiters: Array<() => void> = [];
-    let buf = '';
-    child.stdout.on('data', (chunk: Buffer) => {
-      buf += chunk.toString('utf8');
-      const lines = buf.split('\n');
-      buf = lines.pop() ?? '';
-      for (const ln of lines) {
-        if (!ln.trim()) continue;
-        received.push(JSON.parse(ln) as Record<string, unknown>);
-        while (waiters.length > 0) waiters.shift()!();
+        res.writeHead(404, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: 'run_not_active' }));
+        return;
       }
-    });
-    const waitFor = async (pred: () => boolean, timeoutMs = 4500) => {
-      const deadline = Date.now() + timeoutMs;
-      while (!pred()) {
-        if (Date.now() > deadline) throw new Error('Timed out waiting for bridge RPC');
-        await new Promise<void>((r) => {
-          const t = setTimeout(r, 40);
-          waiters.push(() => { clearTimeout(t); r(); });
+      if (req.method === 'POST' && url === '/v1/runs/stream') {
+        streamCount += 1;
+        if (streamCount === 1) {
+          // Case 1: old task running on another end; this request is never accepted and stalls past 1500ms
+          markUnacceptedReceived();
+          return;
+        }
+        if (streamCount === 2) {
+          // Case 2: current request fails before response headers (HTTP 503, no x-osmat-run-id)
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, error: 'hub_busy' }));
+          return;
+        }
+        // Case 4: server responds late with its own x-osmat-run-id after pre-header cancel
+        markLateHeaderReceived();
+        void lateHeaderGate.then(() => {
+          if (res.writableEnded || res.destroyed) return;
+          res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': 'run_server_owned_late' });
+          res.end('event: text_delta\ndata: {"delta":"too-late"}\n\n');
         });
+        return;
       }
-    };
-    const send = (obj: Record<string, unknown>) => child.stdin.write(`${JSON.stringify(obj)}\n`);
+      res.writeHead(404);
+      res.end();
+    });
+    const { received, waitFor, send } = br;
 
     try {
       // 1) Old task running on same session while this bridge request is unaccepted before headers
@@ -710,14 +645,15 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect((received.find((m) => m.id === 12)?.error as { message?: string })?.message).toContain('HTTP 503');
       expect(abortRequests.length).toBe(abortsBeforeFail);
 
-      // 3) Late cancel after request failed / no owned active run must not abort foreign run
+      // 3) Cancel with no owned active run queries /v1/runs/active for the session and aborts external Hub runs (404 tolerated)
       send({ jsonrpc: '2.0', id: 13, method: 'session/cancel', params: { sessionId: 'sess_shared_1' } });
       await waitFor(() => received.some((m) => m.id === 13));
       expect(received.find((m) => m.id === 13)?.result).toMatchObject({ cancelled: true, stopReason: 'cancelled' });
-      expect(abortRequests.length).toBe(abortsBeforeFail);
-      expect(abortRequests).not.toContain(foreignRunId);
+      expect(activeQueryCount).toBe(1);
+      expect(abortRequests).toContain(foreignRunId);
 
       // 4) Pre-header cancel followed by late x-osmat-run-id header aborts only that owned run and prevents queued prompt from resurrecting
+      const foreignAbortsBeforeCase4 = abortRequests.filter((id) => id === foreignRunId).length;
       send({ jsonrpc: '2.0', id: 14, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'late-header' } });
       await lateHeaderReceived;
       send({ jsonrpc: '2.0', id: 16, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'queued-must-not-run' } });
@@ -728,13 +664,82 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect(received.find((m) => m.id === 14)?.result).toMatchObject({ stopReason: 'cancelled' });
       expect(received.find((m) => m.id === 16)?.result).toMatchObject({ stopReason: 'cancelled' });
       expect(abortRequests).toContain('run_server_owned_late');
-      expect(abortRequests).not.toContain(foreignRunId);
+      expect(abortRequests.filter((id) => id === foreignRunId).length).toBe(foreignAbortsBeforeCase4);
       expect(streamCount).toBe(3);
-      expect(activeQueryCount).toBe(0);
+      expect(activeQueryCount).toBe(1);
     } finally {
-      if (!child.killed) child.kill();
-      await new Promise<void>((r) => mockHub.close(() => r()));
-      await rm(tmpDir, { recursive: true, force: true });
+      await cleanup();
+    }
+  });
+
+  it('plugin bridge buffers provisional turn_start deltas into mid-turn agenthub/history and session/load and clears on run_done/run_error', async () => {
+    const sessionGetPaths: string[] = [];
+    let finishStream!: (mode: 'done' | 'error') => void;
+    let streamCount = 0;
+    const { br, cleanup } = await startAcpBridgeMockHub('osmat-bridge-live-buf-', (req, res) => {
+      const url = req.url ?? '/';
+      if (req.method === 'POST' && url === '/v1/runs/stream') {
+        streamCount += 1;
+        const entryId = `asst_live_${streamCount}`;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'X-Osmat-Run-Id': `run_live_${streamCount}` });
+        res.write(`event: turn_start\ndata: ${JSON.stringify({ type: 'turn_start', turn: 1, assistantEntryId: entryId })}\n\n`);
+        res.write(`event: thinking_delta\ndata: ${JSON.stringify({ delta: `Plan ${streamCount}` })}\n\n`);
+        res.write(`event: text_delta\ndata: ${JSON.stringify({ delta: `Draft ${streamCount}` })}\n\n`);
+        finishStream = (mode) => {
+          if (mode === 'done') res.write(`event: run_done\ndata: ${JSON.stringify({ ok: true })}\n\n`);
+          else res.write(`event: run_error\ndata: ${JSON.stringify({ error: 'boom' })}\n\n`);
+          res.end();
+        };
+        return;
+      }
+      if (req.method === 'GET' && url.startsWith('/v1/sessions/')) {
+        sessionGetPaths.push(url);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          session: {
+            sessionId: 'sess_live_1', workspacePath: '/tmp/ws', modelId: 'm1',
+            entries: [{ id: 'u1', kind: 'user', content: 'Active branch prompt' }],
+          },
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      br.send({ jsonrpc: '2.0', id: 1, method: 'session/prompt', params: { sessionId: 'sess_live_1', prompt: 'Active branch prompt' } });
+      await br.waitFor(() => br.received.filter((m) => m.method === 'session/update').length >= 2);
+      br.send({ jsonrpc: '2.0', id: 2, method: 'agenthub/history', params: { sessionId: 'sess_live_1' } });
+      br.send({ jsonrpc: '2.0', id: 3, method: 'session/load', params: { sessionId: 'sess_live_1' } });
+      await br.waitFor(() => br.received.some((m) => m.id === 2) && br.received.some((m) => m.id === 3));
+      const histItems = (br.received.find((m) => m.id === 2)?.result as { items: Array<Record<string, unknown>> }).items;
+      const loadItems = (br.received.find((m) => m.id === 3)?.result as { items: Array<Record<string, unknown>> }).items;
+      for (const items of [histItems, loadItems]) {
+        expect(items).toEqual([
+          { id: 'u1', role: 'user', kind: 'message', text: 'Active branch prompt', content: 'Active branch prompt', status: 'completed' },
+          { id: 'asst_live_1_th', role: 'assistant', kind: 'thinking', text: 'Plan 1', content: 'Plan 1', status: 'running' },
+          { id: 'asst_live_1', role: 'assistant', kind: 'message', text: 'Draft 1', content: 'Draft 1', status: 'running' },
+        ]);
+      }
+      expect(sessionGetPaths).toEqual(['/v1/sessions/sess_live_1?branch=active', '/v1/sessions/sess_live_1?branch=active']);
+      const folded = conversationItems([{ seq: 1, event_id: 'ev_live', payload: { event: { kind: 'history/snapshot', raw: { params: { items: histItems } } } } } as unknown as RemoteEvent], [], 'scope-live', null, false);
+      expect(folded.some((i) => i.kind === 'assistant' && i.text.includes('Plan 1') && i.text.includes('Draft 1'))).toBe(true);
+
+      finishStream('done');
+      await br.waitFor(() => br.received.some((m) => m.id === 1));
+      br.send({ jsonrpc: '2.0', id: 4, method: 'agenthub/history', params: { sessionId: 'sess_live_1' } });
+      await br.waitFor(() => br.received.some((m) => m.id === 4));
+      expect((br.received.find((m) => m.id === 4)?.result as { items: Array<Record<string, unknown>> }).items.map((i) => i.id)).toEqual(['u1']);
+
+      br.send({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: 'sess_live_1', prompt: 'err turn' } });
+      await br.waitFor(() => br.received.filter((m) => m.method === 'session/update').length >= 4);
+      finishStream('error');
+      await br.waitFor(() => br.received.some((m) => m.id === 5));
+      br.send({ jsonrpc: '2.0', id: 6, method: 'session/load', params: { sessionId: 'sess_live_1' } });
+      await br.waitFor(() => br.received.some((m) => m.id === 6));
+      expect((br.received.find((m) => m.id === 6)?.result as { items: Array<Record<string, unknown>> }).items.map((i) => i.id)).toEqual(['u1']);
+    } finally {
+      await cleanup();
     }
   });
 

@@ -192,6 +192,7 @@ async function setupHookTestEnv() {
     const actual = await vi.importActual<typeof import('react')>('react');
     return {
       ...actual,
+      useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
       memo: <T,>(comp: T) => comp,
       useId: () => `:test-${h.idIdx++}:`,
       useState: <T,>(init: T | (() => T)) => {

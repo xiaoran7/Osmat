@@ -3,13 +3,13 @@
  * Author: Tanner
  */
 import { useCallback, useRef, useState } from 'react';
-import { hasTodoWriteEntries, resolveBranchTodos, truncateSessionTreeEntries } from '@osmat/protocol';
+import { hasTodoWriteEntries, resolveBranchTodos, resolveSessionAssistantInstruction, truncateSessionTreeEntries } from '@osmat/protocol';
 import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
 import { readPromptSuggestionText, type NativePromptSuggestion } from '../lib/promptSuggestion';
 import { resolveModelPriceFromCatalog } from '../lib/usageCost';
-import { expandSlashCommandPrompt } from '@osmat/harness';
+import { expandSlashCommandPrompt } from '@osmat/harness/slash-commands';
 import type {
   PersistentChatSession, ResolvedHarnessMode, SessionTreeEntry, WireDocumentAttachment, WireImageAttachment,
 } from '@osmat/protocol';
@@ -52,28 +52,25 @@ import {
   type SendPromptOptions,
 } from './productRunBranchActions';
 import { captureGatewayScopeGuard } from './productGatewaySwitch';
-import type {
-  ProductRunActionsDeps,
-  ReattachActiveSessionRunOptions,
-  SteerActiveRunOptions,
+import {
+  buildExpectedSteerRunConfig,
+  type ProductRunActionsDeps,
+  type ReattachActiveSessionRunOptions,
+  type SteerActiveRunOptions,
 } from './productRunActionTypes';
 
 export { tagCompiledPromptPreview };
-export type {
-  ProductRunActionsDeps,
-  ReattachActiveSessionRunOptions,
-  SendPromptOptions,
-  SteerActiveRunOptions,
-};
+export type { ProductRunActionsDeps, ReattachActiveSessionRunOptions, SendPromptOptions, SteerActiveRunOptions };
 
 export function useProductRunActions(deps: ProductRunActionsDeps) {
   const liveEntriesRef = useRef<SessionTreeEntry[]>([]);
   const {
-    connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId,
-    strengthProfile, selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams,
+    connectionMode, settings, hostCapabilities, models, selectedWorkspacePath, selectedAgentId, selectedAssistantId,
+    strengthProfile, selectedModelId, harnessMode, permissionPolicy, webSearchMode, executionPlane, effortLevel,
+    generationParams, setDraftGenerationParams,
     quotesByScopeRef, imagesByScopeRef, documentsByScopeRef, clearQuotes, clearImageAttachments, clearDocumentAttachments,
     pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
-    setSessions, setStreamingRun, setLastRunAborted, setLastRunOutcome, setQueuedBySession, setCheckpoints,
+    setSessions, markSessionHistoryComplete, setStreamingRun, setLastRunAborted, setLastRunOutcome, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, onOpenModelSettings, refreshAgentHub,
     refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, gatewayScopeSeqRef, activeRunSettledRef,
@@ -175,8 +172,11 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       pushToast(getActiveStoreMessages().toastAnotherRunActive);
       return false;
     }
+    let sid = initialSid;
     const acceptSubmittedInputs = () => {
-      if (overrideText === undefined && shouldClearSubmittedDraft(getComposerText(), submittedDraft)) {
+      const active = activeSessionIdRef.current;
+      const ownsDraft = active === sid || (!initialSid && !active);
+      if (overrideText === undefined && ownsDraft && shouldClearSubmittedDraft(getComposerText(), submittedDraft)) {
         setComposerTextValue('');
       }
       if (!targetSessionId && scopedQuotes.length > 0) clearQuotes(initialSid, scopedQuotes.map((q) => q.id));
@@ -193,7 +193,6 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
 
     const autoTitle = firstPromptTitle(rawBody || fullPrompt) || '新建对话';
     startingRunRef.current = true;
-    let sid = initialSid;
     let myEpoch = 0;
     let runId = '';
     let retryBranch: PersistentChatSession | undefined;
@@ -201,6 +200,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     let fallbackMode: ResolvedHarnessMode = 'pi-sovereign';
     let userEntry!: SessionTreeEntry;
     let preRunEntryIds = new Set<string>();
+    let preRunActiveLeafId: string | null = null;
     let abortCtrl!: AbortController;
     let resolveRunSettled!: () => void;
     let runSettledPromise!: Promise<void>;
@@ -221,10 +221,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sid = branch.sessionId;
         setActiveSessionId(sid);
       } else if (!sid) {
+        const pickedPersona = settings.assistantPersonas?.find((persona) => persona.id === selectedAssistantId);
         const created = await createProductSession({
           title: autoTitle, workspacePath: selectedWorkspacePath || undefined,
           agentId: selectedAgentId || 'osmat', strengthProfile,
-          modelId: selectedModelId, effort: effortLevel, ...(generationParams ? { generationParams } : {}), harnessMode, executionPlane,
+          ...(pickedPersona ? { assistantId: pickedPersona.id, assistantInstruction: pickedPersona.systemInstruction } : {}),
+          modelId: selectedModelId, effort: effortLevel, ...(generationParams ? { generationParams } : {}),
+          harnessMode, ...(permissionPolicy ? { permissionPolicy } : {}), executionPlane,
         });
         if (runEpochRef.current !== entryEpoch) return false;
         if (!created) {
@@ -233,13 +236,14 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         }
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
+        setDraftGenerationParams?.(undefined);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
         if (activeSessionIdRef.current === initialSid) setActiveSessionId(sid);
       }
       if (deletedSessionIdsRef.current.has(sid)) return false;
-      acceptSubmittedInputs();
       if (!targetSessionId && activeSessionIdRef.current === sid) setActivePageState('chat');
       if (streamingRunRef.current) {
+        acceptSubmittedInputs();
         enqueuePrompt(fullPrompt, sid, useImages.length > 0 ? useImages : undefined, useDocs.length > 0 ? useDocs : undefined);
         pushToast(getActiveStoreMessages().toastReplyQueuedNext);
         return true;
@@ -284,6 +288,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const curSession = retryBranch ?? sessionsRef.current.find((s) => s.sessionId === sid);
       const baseEntries = curSession?.entries ?? [];
       preRunEntryIds = new Set(baseEntries.map((e) => e.id));
+      preRunActiveLeafId = curSession?.activeLeafId ?? baseEntries.at(-1)?.id ?? null;
       const rawBranch = curSession ? getSessionActiveBranchEntries(baseEntries, curSession.activeLeafId) : [];
       const activeBranchEntries = (() => {
         if (!truncateBefore) return rawBranch;
@@ -339,6 +344,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const initRun: ActiveStreamingRun = {
         runId, sessionId: sid, startedAtMs: Date.now(), thinkingText: '', assistantText: '',
         submittedEntryId: opts?.queuedId ? undefined : userEntry.id,
+        submissionToken: opts?.queuedId ? undefined : runId,
         activeTools: [], todos: initialRunTodos,
       };
       streamingRunRef.current = initRun;
@@ -362,13 +368,15 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const runProfile = targetSession?.strengthProfile ?? strengthProfile;
     const runHarness = targetSession?.harnessMode ?? harnessMode;
     const runPlane = targetSession?.executionPlane ?? executionPlane;
-    const runPermissionPolicy = permissionPolicy === 'plan' ? 'plan' : mapHarnessToPermissionPolicy(runHarness);
+    const effectivePolicy = targetSession ? (targetSession.permissionPolicy ?? null) : permissionPolicy;
+    const runPermissionPolicy = effectivePolicy === 'plan' ? 'plan' : mapHarnessToPermissionPolicy(runHarness);
 
     const promptScopeKey = buildCompiledPromptScopeKey({
       sessionId: sid,
       modelId: runModelId,
       strengthProfile: runProfile,
       harnessMode: runHarness,
+      permissionPolicy: runPermissionPolicy,
       executionPlane: runPlane,
       workspacePath: runWsPath,
     });
@@ -384,20 +392,27 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         connectionMode, streamUrl: resolveHubApiUrl('/v1/runs/stream'), runId, sessionId: sid,
         prompt: fullPrompt, ...(useImages.length > 0 ? { images: useImages } : {}), ...(useDocs.length > 0 ? { documents: useDocs } : {}),
         modelId: runModelId, ...(opts?.persistModel !== undefined ? { persistModel: opts.persistModel } : {}),
-        agentId: runAgentId, workspacePath: runWsPath, strengthProfile: runProfile,
-        harnessMode: runHarness, permissionPolicy: runPermissionPolicy, executionPlane: runPlane, effort: runEffort,
+        agentId: runAgentId, workspacePath: runWsPath, strengthProfile: runProfile, assistantId: targetSession?.assistantId,
+        assistantInstruction: resolveSessionAssistantInstruction(targetSession, settings.assistantPersonas) || undefined,
+        harnessMode: runHarness, permissionPolicy: runPermissionPolicy, webSearchMode, executionPlane: runPlane, effort: runEffort,
         generationParams: targetSession?.generationParams ?? generationParams,
         ...(truncateBefore ? { truncateBeforeEntryId: truncateBefore } : {}),
         ...(opts?.branchParentId !== undefined ? { branchParentId: opts.branchParentId } : {}),
         settings, hostCapabilities, models, signal: abortCtrl.signal,
-        onReplayGap: () => resyncSessionSnapshotOnReplayGap({
-          connectionMode, captureRunPage,
-          resolveBaseUrl: () => getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, ''),
-          sessionId: sid, runIds: [processor.getState().effectiveRunId, runId],
-          myEpoch, runEpochRef, deletedSessionIdsRef, signal: abortCtrl.signal, setSessions,
-          pausePendingDelta: processor.pausePendingDelta, resyncFromSnapshot: processor.resyncFromSnapshot,
-          approvalSnapshotRef, upsertApproval, clearRunApproval,
-        }),
+        onResponseAccepted: () => {
+          if (myEpoch === runEpochRef.current) acceptSubmittedInputs();
+        },
+        onReplayGap: async (info) => {
+          await resyncSessionSnapshotOnReplayGap({
+            connectionMode, captureRunPage,
+            resolveBaseUrl: () => getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, ''),
+            sessionId: sid, runIds: [processor.getState().effectiveRunId, runId],
+            myEpoch, runEpochRef, deletedSessionIdsRef, signal: abortCtrl.signal, setSessions,
+            pausePendingDelta: processor.pausePendingDelta, resyncFromSnapshot: processor.resyncFromSnapshot,
+            approvalSnapshotRef, upsertApproval, clearRunApproval,
+          });
+          if (info.finished && myEpoch === runEpochRef.current && !abortCtrl.signal.aborted) sawTerminal = true;
+        },
         onEvent: event => {
           if (myEpoch !== runEpochRef.current) return;
           if (!sawTerminal && event.type === 'run_done' && event.turnsExecuted > 0) {
@@ -413,22 +428,26 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     } catch (err) {
       streamError = err;
     } finally {
-      const { effectiveRunId, sawRunError: processorSawRunError } = processor.getState();
-      const { keepActiveState, abortedAfterProbe } = await reconcileDetachedRunDisconnect({
-        connectionMode,
+      const { effectiveRunId, sawRunError: processorSawRunError, adoptedUserEntryId: preReconcileUserEntryId } = processor.getState();
+      const { keepActiveState, abortedAfterProbe, canonicalSession, snapshotStatus, sawRunError: reconciledSawRunError } = await reconcileDetachedRunDisconnect({
+        connectionMode, captureRunPage,
         resolveBaseUrl: () => getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, ''),
         sessionId: sid, runIds: [effectiveRunId, runId],
         myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
         sawTerminal, sawRunError: processorSawRunError, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
         setLastRunAborted, setLastRunOutcome, approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
+        snapshotCheck: { preRunEntryIds, preRunActiveLeafId, userEntry, adoptedUserEntryId: preReconcileUserEntryId },
       });
+      if (opts?.queuedId && snapshotStatus === 'completed') removeQueuedPrompt(opts.queuedId);
       const { liveEntries, accTodos, mutatedStateTools, sawRunError, adoptedUserEntryId } = processor.getState();
+      const effectiveSawRunError = reconciledSawRunError || sawRunError;
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(sid)) {
           await settlePostRunSession({
             connectionMode, sessionId: sid, myEpoch, runEpochRef, deletedSessionIdsRef, captureRunPage,
-            liveEntries, accTodos, autoTitle, mutatedStateTools, sawRunError, userEntry,
-            adoptedUserEntryId, preRunEntryIds, runAgentId, setSessions, refreshAgentHub, refreshBootstrap,
+            liveEntries, accTodos, autoTitle, mutatedStateTools, sawRunError: effectiveSawRunError, userEntry,
+            adoptedUserEntryId, preRunEntryIds, runAgentId, prefetchedCanonical: canonicalSession,
+            setSessions, markSessionHistoryComplete, refreshAgentHub, refreshBootstrap,
           });
         }
       } finally {
@@ -436,16 +455,16 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
       if (myEpoch === runEpochRef.current) {
-        const paused = keepActiveState || abortedAfterProbe || sawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
+        const paused = keepActiveState || abortedAfterProbe || effectiveSawRunError || (!!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId);
         await dequeueAndSendNext(sid, paused, myEpoch);
       }
     }
     return true;
   }, [
     quotesByScopeRef, imagesByScopeRef, documentsByScopeRef, clearQuotes, clearImageAttachments, clearDocumentAttachments,
-    dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath, selectedAgentId, strengthProfile,
-    selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams, connectionMode, settings, hostCapabilities, models,
-    setActiveSessionId, setActivePageState, setSessions, setStreamingRun, setLastRunAborted, setLastRunOutcome,
+    dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath, selectedAgentId, selectedAssistantId, strengthProfile, webSearchMode,
+    selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams, setDraftGenerationParams, connectionMode, settings, hostCapabilities, models,
+    setActiveSessionId, setActivePageState, setSessions, markSessionHistoryComplete, setStreamingRun, setLastRunAborted, setLastRunOutcome,
     clearRunApproval, upsertApproval, refreshAgentHub, refreshBootstrap, createStreamEventProcessor,
     activeSessionIdRef, sessionsRef, streamingRunRef, runAbortRef, manualAbortedRef, startingRunRef, runEpochRef,
     fetchPromptSuggestion, activeRunSettledRef, deletedSessionIdsRef, approvalSnapshotRef, captureRunPage,
@@ -521,6 +540,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     activeRunSettledRef.current = runSettledPromise;
 
     const curSession = sessionsRef.current.find((s) => s.sessionId === cleanId);
+    const preReattachEntryIds = new Set((curSession?.entries ?? []).map((e) => e.id));
+    const preReattachActiveLeafId = curSession?.activeLeafId ?? curSession?.entries.at(-1)?.id ?? null;
     const initRun: ActiveStreamingRun = {
       runId: live.runId,
       sessionId: cleanId,
@@ -551,11 +572,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         modelId: reattachModelId,
         strengthProfile: reattachProfile,
         harnessMode: reattachHarness,
+        permissionPolicy: permissionPolicy === 'plan' ? 'plan' : mapHarnessToPermissionPolicy(reattachHarness),
         executionPlane: reattachPlane,
         workspacePath: reattachWsPath,
       }),
     });
     let sawTerminal = false;
+    let streamError: unknown = null;
     try {
       const eventsUrl = `${base}/v1/runs/${encodeURIComponent(live.runId)}/events?after=0`;
       const reachedTerminal = await attachActiveProductRunStream({
@@ -578,18 +601,20 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         },
       });
       if (reachedTerminal) sawTerminal = true;
-    } catch {
-      // Non-terminal transport failure; reconcile against server active runs below.
+    } catch (err) {
+      streamError = err;
     } finally {
-      const { keepActiveState, abortedAfterProbe } = await reconcileDetachedRunDisconnect({
-        connectionMode, baseUrl: base, sessionId: cleanId, runIds: [live.runId],
+      const { sawRunError: processorSawRunError, adoptedUserEntryId } = processor.getState();
+      const { keepActiveState, abortedAfterProbe, canonicalSession, sawRunError: reconciledSawRunError } = await reconcileDetachedRunDisconnect({
+        connectionMode, baseUrl: base, sessionId: cleanId, runIds: [live.runId], captureRunPage,
         myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
-        sawTerminal, sawRunError: processor.getState().sawRunError, processor, streamingRunRef, runAbortRef, setStreamingRun,
+        sawTerminal, sawRunError: processorSawRunError, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
         setLastRunAborted, setLastRunOutcome, approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
+        snapshotCheck: { preRunEntryIds: preReattachEntryIds, preRunActiveLeafId: preReattachActiveLeafId, adoptedUserEntryId },
       });
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(cleanId)) {
-          const canonical = await fetchRunSnapshot({
+          const canonical = canonicalSession !== undefined ? canonicalSession : await fetchRunSnapshot({
             sessionId: cleanId, myEpoch, runEpochRef, deletedSessionIdsRef, captureRunPage,
           });
           if (myEpoch === runEpochRef.current) {
@@ -598,6 +623,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
               setSessions((prev) => sortSessionsList(
                 prev.some((s) => s.sessionId === cleanId) ? prev.map((s) => (s.sessionId === cleanId ? canonical : s)) : [canonical, ...prev],
               ));
+              if (!captureRunPage && !canonical.entries[0]?.parentId) {
+                markSessionHistoryComplete?.(cleanId, canonical.entries.length);
+              }
             }
             if (processor.getState().mutatedStateTools) void refreshBootstrap();
           }
@@ -607,13 +635,14 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
       if (myEpoch === runEpochRef.current) {
-        await dequeueAndSendNext(cleanId, keepActiveState || abortedAfterProbe || processor.getState().sawRunError, myEpoch);
+        const effectiveSawRunError = reconciledSawRunError || processor.getState().sawRunError;
+        await dequeueAndSendNext(cleanId, keepActiveState || abortedAfterProbe || effectiveSawRunError, myEpoch);
       }
     }
     return true;
   }, [
     activeSessionIdRef, approvalSnapshotRef, clearRunApproval, clearSessionApproval, connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, executionPlane, harnessMode, pushToast,
-    fetchPromptSuggestion, refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, selectedWorkspacePath, sessionsRef, setLastRunAborted, setLastRunOutcome, setPendingApprovals, setSessions,
+    fetchPromptSuggestion, refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, selectedWorkspacePath, sessionsRef, setLastRunAborted, setLastRunOutcome, setPendingApprovals, setSessions, markSessionHistoryComplete,
     queuedBySessionRef, setQueuedBySession, setStreamingRun, startingRunRef, streamingRunRef, strengthProfile, upsertApproval, activeRunSettledRef, manualAbortedRef, captureRunPage,
   ]);
 
@@ -624,10 +653,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
   ): Promise<boolean> => {
     const opts = typeof optsOrQueuedId === 'string' ? { queuedId: optsOrQueuedId } : optsOrQueuedId;
     const queuedId = opts?.queuedId;
-    const docs = opts?.documents;
+    const cur = streamingRunRef.current;
+    const queuedItem = queuedId && cur
+      ? (queuedBySessionRef.current[cur.sessionId] ?? []).find((entry) => entry.id === queuedId)
+      : undefined;
+    const docs = opts?.documents ?? queuedItem?.documents;
     const clean = text.trim() || (docs?.length && !images?.length ? '请分析附带的文档。' : images?.length ? '请分析附带的图片。' : '');
     if (!clean || promoting.current) return false;
-    const cur = streamingRunRef.current;
     if (!cur) {
       const targetSid = opts?.targetSessionId ?? activeSessionIdRef.current;
       if (queuedId || !targetSid) return false;
@@ -638,29 +670,47 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const sid = cur.sessionId;
     if (opts?.targetSessionId && opts.targetSessionId !== sid) return false;
     const items = queuedBySessionRef.current[sid] ?? [];
-    const item = queuedId ? items.find((entry) => entry.id === queuedId) : createQueuedFollowUpItem(sid, clean, images, docs);
+    const item = queuedId ? queuedItem : createQueuedFollowUpItem(sid, clean, images, docs);
     if (!item || (item.steerRunId && !item.paused)) return false;
     // Register before POST: the stream receipt can arrive before the HTTP response.
     const pending = { ...item, paused: false, steerRunId: cur.runId };
-    const next = queuedId ? items.map(entry => entry === item ? pending : entry) : [...items, pending];
-    queuedBySessionRef.current = { ...queuedBySessionRef.current, [sid]: next };
-    setQueuedBySession(queuedBySessionRef.current);
+    const updateQueue = (next: QueuedFollowUpItem[]) => {
+      queuedBySessionRef.current = { ...queuedBySessionRef.current, [sid]: next };
+      setQueuedBySession(queuedBySessionRef.current);
+    };
+    updateQueue(queuedId ? items.map(entry => entry === item ? pending : entry) : [...items, pending]);
     const epoch = runEpochRef.current;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
+    const expectedConfig = buildExpectedSteerRunConfig({
+      models, targetSession: sessionsRef.current.find((s) => s.sessionId === sid),
+      selectedModelId, effortLevel, fallbackModelId: settings.defaultModelId,
+      strengthProfile, harnessMode, permissionPolicy,
+    });
+    let rejectedError: string | undefined;
     const work = (async (): Promise<boolean> => {
-      const ok = await steerActiveProductRun(base, connectionMode, cur.runId, clean, images, item.id, docs);
+      const outcome = await steerActiveProductRun(base, connectionMode, cur.runId, clean, images, item.id, docs, {
+        expectedConfig,
+        onRejected: (errorCode) => { rejectedError = errorCode; },
+      });
       if (epoch !== runEpochRef.current || deletedSessionIdsRef.current.has(sid)) return false;
       const matchesPending = (entry: QueuedFollowUpItem) => entry.id === pending.id && entry.steerRunId === cur.runId;
-      if (ok !== false || !queuedBySessionRef.current[sid]?.some(matchesPending)) {
+      const current = queuedBySessionRef.current[sid] ?? [];
+      if (outcome === 'payload_too_large') {
+        updateQueue(queuedId
+          ? current.map(entry => matchesPending(entry) ? { ...item, paused: true } : entry)
+          : current.filter(entry => !matchesPending(entry)));
+        pushToast(getActiveStoreMessages().toastPayloadTooLarge);
+        return false;
+      }
+      if (outcome !== false || !current.some(matchesPending)) {
         opts?.onAccepted?.();
         return true;
       }
       // An explicit rejection can fall back to the normal queue.
-      const restored = queuedBySessionRef.current[sid]!.map(entry => matchesPending(entry) ? item : entry);
-      queuedBySessionRef.current = { ...queuedBySessionRef.current, [sid]: restored };
-      setQueuedBySession(queuedBySessionRef.current);
+      updateQueue(current.map(entry => matchesPending(entry) ? item : entry));
       if (!queuedId) opts?.onAccepted?.();
-      pushToast(getActiveStoreMessages().toastSteerKeptInQueue);
+      const messages = getActiveStoreMessages();
+      pushToast(rejectedError === 'steer_config_mismatch' ? messages.toastSteerConfigChangedQueued : messages.toastSteerKeptInQueue);
       return !queuedId;
     })();
     promoting.current = work;
@@ -669,7 +719,11 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     } finally {
       if (promoting.current === work) promoting.current = null;
     }
-  }, [activeSessionIdRef, connectionMode, deletedSessionIdsRef, pushToast, queuedBySessionRef, runEpochRef, sendPromptRef, setQueuedBySession, streamingRunRef]);
+  }, [
+    activeSessionIdRef, connectionMode, deletedSessionIdsRef, effortLevel, harnessMode, models,
+    permissionPolicy, pushToast, queuedBySessionRef, runEpochRef, selectedModelId, sendPromptRef,
+    sessionsRef, setQueuedBySession, settings.defaultModelId, streamingRunRef, strengthProfile,
+  ]);
 
   const abortRun = useCallback(async () => {
     const cur = streamingRunRef.current;

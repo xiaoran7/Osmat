@@ -19,6 +19,7 @@ import {
 } from '@osmat/plugins';
 import {
   AcpSessionStore,
+  buildAcpCompactionUsageUpdatePayload,
   buildAcpUsageUpdatePayload,
   formatDiscoverSessionRow,
   hydratePersistedAcpSession,
@@ -31,11 +32,15 @@ import {
   type AcpUpdateKind,
 } from './acp-session-store.js';
 import { createAcpLoopStreamGuard } from './acp-stream-guard.js';
+import { createServerHookRunner } from './hooks-runner.js';
 import {
   DEFAULT_ACP_IMAGE_PROMPT,
   asObject,
   attachAcpStdioServer,
   extractPromptPayload,
+  formatRpcError,
+  formatRpcResult,
+  hasSameUrlOrigin,
   isCancelRpcLine,
   normalizeAcpSessionId,
   readAcpMetaString,
@@ -54,6 +59,7 @@ import { createMultiProtocolWireStreamer, createServerHostToolHandlers } from '.
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { CollabRuntime, parseDispatchMode, parseWriteScopeInput } from './routes-collab.js';
 import { SERVER_VERSION } from './routes-v2.js';
+import { parseRequestedPermissionPolicy } from './runtime-permission-policy.js';
 import { NodeWorkspaceOperations } from './workspace-ops.js';
 
 export interface OsmatAcpServerOptions {
@@ -87,25 +93,6 @@ interface JsonRpcRequest {
   id?: string | number | null;
   method?: unknown;
   params?: unknown;
-}
-
-function formatRpcResult(id: string | number | null, result: unknown): string {
-  return JSON.stringify({ jsonrpc: '2.0', id, result });
-}
-
-function formatRpcError(id: string | number | null, code: number, message: string): string {
-  return JSON.stringify({ jsonrpc: '2.0', id, error: { code, message } });
-}
-
-function hasSameUrlOrigin(candidateUrl: string | undefined, storedUrl: string | undefined): boolean {
-  const a = candidateUrl?.trim();
-  const b = storedUrl?.trim();
-  if (!a || !b) return false;
-  try {
-    return new URL(a).origin.toLowerCase() === new URL(b).origin.toLowerCase();
-  } catch {
-    return false;
-  }
 }
 
 const MAX_ACP_SESSIONS = 256;
@@ -285,6 +272,13 @@ export class OsmatAcpServer {
     const method = parsed.method;
     const params = asObject(parsed.params);
 
+    if (this.disposePromise) {
+      if (hasId) {
+        emit(formatRpcError(reqId, -32000, 'ACP server is disposed.'));
+      }
+      return out;
+    }
+
     try {
       if (method === 'initialized' || method === 'notifications/initialized') return out;
 
@@ -442,6 +436,10 @@ export class OsmatAcpServer {
     expectedCancelGen: number,
   ): Promise<string[]> {
     const sid = readStringParam(params, 'sessionId', 'session_id');
+    if (this.disposePromise) {
+      emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: normalizeAcpSessionId(sid) }));
+      return out;
+    }
     const session = this.resolveOrLoadSession(sid)?.session;
     if (!session) {
       emit(formatRpcError(reqId, -32004, `ACP session not found: ${sid}`));
@@ -464,6 +462,17 @@ export class OsmatAcpServer {
     }
     if (!rawPromptText && !promptImages?.length) {
       emit(formatRpcError(reqId, -32602, 'Invalid params: non-empty prompt is required.'));
+      return out;
+    }
+    const requestedPermissionPolicy = parseRequestedPermissionPolicy(params.permissionPolicy);
+    if (params.permissionPolicy !== undefined && !requestedPermissionPolicy) {
+      emit(
+        formatRpcError(
+          reqId,
+          -32602,
+          'Invalid params: permissionPolicy must be one of "plan", "strict", "auto", or "full".',
+        ),
+      );
       return out;
     }
     const promptText = rawPromptText || DEFAULT_ACP_IMAGE_PROMPT;
@@ -599,10 +608,13 @@ export class OsmatAcpServer {
         harnessMode: decision.resolvedMode,
         modelId: model.id,
       });
-      session.memoryStore = session.context.reloadMemoryFromDisk();
       session.liveHistory = streamGuard.snapshot;
-      session.context.refreshDiskSkills(prep.workspace.rootDir);
-      const refreshed = session.context.refreshWorkspaceContext(prep.workspace.rootDir);
+      const [reloadedMemory, , refreshed] = await Promise.all([
+        session.context.reloadMemoryFromDiskAsync(),
+        session.context.refreshDiskSkillsAsync(prep.workspace.rootDir),
+        session.context.refreshWorkspaceContextAsync(prep.workspace.rootDir),
+      ]);
+      session.memoryStore = reloadedMemory;
       const hostHandlers = createServerHostToolHandlers({
         shellError: prep.shellError,
         workspace: prep.workspace,
@@ -630,6 +642,7 @@ export class OsmatAcpServer {
           readonly: prep.mode === 'readonly',
         }),
       ]);
+      const coordinationContext = prep.coordinationContext?.trim();
       const loopRes = await runAdaptiveAgentLoop({
         prompt: promptText,
         ...(promptImages ? { images: promptImages } : {}),
@@ -639,16 +652,19 @@ export class OsmatAcpServer {
         availableModels: [model],
         diy: this.diyProfile,
         streamTurn: this.streamTurn,
-        tieredTools: true,
+        tieredTools: params.tieredTools !== false,
         contextPolicy: parseContextPolicy(params.contextPolicy),
+        ...(requestedPermissionPolicy ? { permissionPolicy: requestedPermissionPolicy } : {}),
         promptCache: this.promptCache,
         memoryStore: session.memoryStore,
         skillsRegistry: session.skillsRegistry,
+        ...(coordinationContext ? { coordinationContext } : {}),
         ...(refreshed.agentsMdContent ? { agentsMdContent: refreshed.agentsMdContent } : {}),
         workspace: prep.workspace,
         hostHandlers,
         extraTools: acpExtras.extraTools,
         extraToolExecutor: acpExtras.extraToolExecutor,
+        hookRunner: createServerHookRunner({ osmatHomeDir: session.context.osmatHomeDir, workspaceRoot: prep.effectiveRoot }),
         // Non-interactive ACP safety fence: fail closed on all tool approval requests.
         awaitToolApproval: async (approvalReq) => ({
           approved: false,
@@ -679,7 +695,7 @@ export class OsmatAcpServer {
         session.cancelled ||
         abort.signal.aborted ||
         (this.cancelGenerations.get(session.sessionId) ?? 0) !== expectedCancelGen;
-      settleCompletedAcpTurn({
+      const persistedTurn = settleCompletedAcpTurn({
         session,
         store: this.sessionStore,
         snap: preTurnSnap,
@@ -687,7 +703,7 @@ export class OsmatAcpServer {
         resolvedMode: decision.resolvedMode,
         fallbackModelId: loopRes.resolvedModel || model.id,
         wasCancelled,
-        partial: wasCancelled ? streamGuard.partial() : undefined,
+        partial: wasCancelled || !loopRes.ok ? streamGuard.partial() : undefined,
         settledAt: nowIso(),
       });
       if (!wasCancelled && !loopRes.ok) {
@@ -695,7 +711,19 @@ export class OsmatAcpServer {
         return out;
       }
 
-      pushUpdate('usage_update', buildAcpUsageUpdatePayload(loopRes, model.contextWindow));
+      if (!wasCancelled || persistedTurn) {
+        if (loopRes.turnsExecuted > 0) {
+          pushUpdate('usage_update', buildAcpUsageUpdatePayload(loopRes, model.contextWindow));
+        } else {
+          const compactionUsage = buildAcpCompactionUsageUpdatePayload(
+            loopRes.entries.slice(preTurnSnap.priorEntryCount),
+            model.contextWindow,
+          );
+          if (compactionUsage) {
+            pushUpdate('usage_update', compactionUsage);
+          }
+        }
+      }
 
       if (wasCancelled) {
         emit(formatRpcResult(reqId, { stopReason: 'cancelled', sessionId: session.sessionId }));

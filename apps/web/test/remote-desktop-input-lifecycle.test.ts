@@ -300,6 +300,8 @@ function makeFakeCanvas(): HTMLCanvasElement {
     height: 1080,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 360, height: 202.5, right: 360, bottom: 202.5, x: 0, y: 0, toJSON: () => ({}) }),
     focus: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
   } as unknown as HTMLCanvasElement;
 }
 
@@ -436,9 +438,15 @@ describe('Remote Desktop IME composition reset & touch flush cancellation', () =
       ok: true,
       data: [{ hwnd: 101, title: 'Notepad', processName: 'notepad.exe' }],
     });
-    // Resolve first frame check so stage transitions to connected=true, then park subsequent polls
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    globalThis.createImageBitmap = (async () => ({
+      width: 1920,
+      height: 1080,
+      close: () => {},
+    }) as unknown as ImageBitmap) as typeof createImageBitmap;
+    // Resolve first frame with a valid JPEG so stage transitions to connected=true, then park subsequent polls
     mockCaptureFrame
-      .mockResolvedValueOnce({ ok: true, data: { unchanged: true } })
+      .mockResolvedValueOnce({ ok: true, data: { unchanged: false, jpegBase64: btoa('init'), hash: 'h-init' } })
       .mockImplementation(() => new Promise(() => {}));
     mockFocusWindow.mockResolvedValue({ ok: true, data: { focused: true } });
     const sentPayloads: Array<RunnerDesktopInputPayload & { hwnd?: number }> = [];
@@ -456,10 +464,9 @@ describe('Remote Desktop IME composition reset & touch flush cancellation', () =
 
     const renderStage = () => renderWithHooks(stageInst, () => RemoteDesktopStage(stageProps));
     renderStage();
-    // Resolve screen info + windows promises so stage transitions to connected=true
-    await Promise.resolve();
-    await Promise.resolve();
-    await Promise.resolve();
+    // Resolve screen info + initial JPEG verify promises so stage transitions to connected=true
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    globalThis.createImageBitmap = origCreateImageBitmap;
 
     let stageTree = renderStage();
     const overlayRef = (stageTree as ReactElement<{ ref?: { current: unknown } }>).props.ref;

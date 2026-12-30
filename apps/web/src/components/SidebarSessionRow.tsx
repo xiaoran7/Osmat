@@ -1,10 +1,12 @@
-import { memo, type ReactNode } from 'react';
+import { memo, useEffect, useId, useRef, type ReactNode } from 'react';
 import type { SessionGroup } from '@osmat/protocol';
 import type { AgentHubSidebarItem } from '../lib/agenthubSessionTree';
 import { conversationSelectionKey, type ClusterGroup, type Conversation } from '../lib/conversationList';
 import { subagentLabels } from '../lib/agenthubSubagentHelpers';
 import type { SessionExportAction } from '../lib/sessionExport';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
+import { useHoverTooltip } from './HoverTooltip';
+import { SessionPreview, type ReadSessionPreview } from './SessionPreview';
 import { IconCheck, IconChevronRight, IconSwarm } from './Icons';
 import { LocalSessionActions, SessionRenameInput, type LocalSessionStoreActions } from './LocalSessionActions';
 import { RemoteSessionRowMenu } from './SessionExportMenu';
@@ -25,12 +27,16 @@ export interface SidebarSessionRowProps {
   showDeviceTagOnRow: boolean;
   isEn: boolean;
   filterPinnedLabel: string;
+  pinned: boolean;
+  onTogglePin: (item: AgentHubSidebarItem) => void;
+  onStartBatch: (key: string) => void;
   localActions: LocalSessionStoreActions;
   selectedChildKey?: string | null;
   onOpenSubagents: (parentKey: string) => void;
   onOpen: (item: Conversation) => void;
   onWarm: (item: Conversation, immediate?: boolean) => void;
   onCancelWarm: () => void;
+  readPreview?: ReadSessionPreview;
   onToggleArchive: (item: AgentHubSidebarItem) => void;
   onExportRemote?: (item: AgentHubSidebarItem, action: SessionExportAction) => void | Promise<unknown>;
   groups?: readonly SessionGroup[];
@@ -100,12 +106,16 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
   showDeviceTagOnRow,
   isEn,
   filterPinnedLabel,
+  pinned,
+  onTogglePin,
+  onStartBatch,
   localActions,
   selectedChildKey = null,
   onOpenSubagents,
   onOpen,
   onWarm,
   onCancelWarm,
+  readPreview,
   onToggleArchive,
   onExportRemote,
   groups,
@@ -116,15 +126,27 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
   onCloseRename,
   onForkSession,
 }: SidebarSessionRowProps) {
-  const { status, pendingCount } = item.kind === 'local' || batchMode ? item : item.ownActivity ?? item;
+  const { status } = item.kind === 'local' || batchMode ? item : item.ownActivity ?? item;
   const isRunning = !showArchived && !reconnecting && status.dotClass === 'running';
   const isLiveItem = !showArchived && (status.dotClass === 'running' || status.dotClass === 'waiting');
-  const pinned = item.kind === 'local' && item.session.pinned;
+  const press = useRef<{ timer: number; left: number; top: number } | null>(null);
+  const suppressClick = useRef(false);
+  const cancelPress = () => {
+    if (press.current) window.clearTimeout(press.current.timer);
+    press.current = null;
+  };
+  useEffect(() => cancelPress, [batchMode, isRenaming]);
   const parent = item.kind === 'local' ? item.mirror : item;
   const childItems = parent?.childItems ?? [];
   const activity = showArchived ? '' : taskCounts(childItems, isEn);
   const childLabel = [isEn ? `${childItems.length} subagents` : `${childItems.length} 子代理`, activity].filter(Boolean).join(' · ');
   const hasSelectedChild = Boolean(selectedChildKey);
+  const rowId = useId();
+  const rowRef = useRef<HTMLDivElement>(null);
+  const preview = useHoverTooltip({ disabled: !readPreview || batchMode || isRenaming, openDelayMs: 240, closeDelayMs: 140 });
+  const progress = isRunning && !isRenaming && (
+    <TurnProgressIndicator activity={hasSelectedChild ? undefined : runningTool} isEn={isEn} fallback={status.badgeLabel} />
+  );
   const showMetaRow = pinned || reconnecting ||
     status.badgeKind === 'waiting' ||
     status.badgeKind === 'reconnecting' ||
@@ -133,23 +155,64 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
   return (
     <div className="ah-tree-slot">
       <div
-        className={`ah-tree-row${isSelected ? ' selected' : ''}${hasSelectedChild && !isSelected ? ' has-selected-child' : ''}${isChecked ? ' is-batch-checked' : ''}${isLiveItem ? ' is-live-active' : ''}${pendingCount > 0 ? ' has-pending' : ''}`}
+        ref={rowRef}
+        onPointerEnter={preview.triggerProps.onPointerEnter}
+        onPointerLeave={preview.triggerProps.onPointerLeave}
+        onPointerDownCapture={preview.closeImmediately}
+        className={`ah-tree-row${isSelected ? ' selected' : ''}${hasSelectedChild && !isSelected ? ' has-selected-child' : ''}${isChecked ? ' is-batch-checked' : ''}${isLiveItem ? ' is-live-active' : ''}`}
       >
         {item.kind === 'local' && isRenaming ? (
           <SessionRenameInput session={item.session} store={localActions} onClose={onCloseRename} />
         ) : (
           <button
+            id={rowId}
             type="button"
             className="ah-tree-row-main"
+            aria-labelledby={progress && !batchMode ? `${rowId}-copy ${rowId}-progress` : undefined}
+            aria-describedby={preview.open ? `${rowId}-preview` : undefined}
+            aria-description={!batchMode && !item.canOpen ? (isEn ? 'Active on PC (preview unavailable)' : '电脑端运行中（暂不支持预览）') : undefined}
             aria-current={isSelected ? 'page' : undefined}
-            disabled={!batchMode && !item.canOpen}
+            aria-disabled={!batchMode && !item.canOpen || undefined}
             aria-pressed={batchMode ? isChecked : undefined}
-            title={!batchMode && !item.canOpen ? (isEn ? 'Active on PC (preview unavailable)' : '电脑端运行中（暂不支持预览）') : undefined}
-            onPointerEnter={(e) => { if (e.pointerType !== 'touch') onWarm(item, false); }}
-            onPointerLeave={onCancelWarm}
-            onFocus={() => onWarm(item, false)}
-            onBlur={onCancelWarm}
-            onClick={() => onOpen(item)}
+            aria-keyshortcuts={batchMode ? undefined : 'Shift+Space'}
+            onPointerEnter={event => { if (event.pointerType !== 'touch') onWarm(item, false); }}
+            onPointerDown={event => {
+              cancelPress();
+              suppressClick.current = false;
+              if (batchMode || !event.isPrimary || event.button !== 0) return;
+              press.current = {
+                left: event.clientX, top: event.clientY,
+                timer: window.setTimeout(() => {
+                  press.current = null;
+                  onCancelWarm();
+                  onStartBatch(conversationSelectionKey(item));
+                }, 480),
+              };
+            }}
+            onPointerMove={event => {
+              const start = press.current;
+              if (start && Math.hypot(event.clientX - start.left, event.clientY - start.top) > 8) {
+                cancelPress();
+                suppressClick.current = true;
+              }
+            }}
+            onPointerCancel={cancelPress}
+            onPointerUp={cancelPress}
+            onPointerLeave={() => { cancelPress(); onCancelWarm(); }}
+            onContextMenu={event => event.preventDefault()}
+            onKeyDown={event => {
+              if (!batchMode && event.shiftKey && event.key === ' ' && !event.repeat) {
+                event.preventDefault();
+                onStartBatch(conversationSelectionKey(item));
+              }
+            }}
+            onFocus={event => { onWarm(item, false); preview.triggerProps.onFocus(event); }}
+            onBlur={() => { cancelPress(); onCancelWarm(); preview.triggerProps.onBlur(); }}
+            onClick={event => {
+              preview.closeImmediately();
+              if (!suppressClick.current || !event.detail) onOpen(item);
+              suppressClick.current = false;
+            }}
           >
             {batchMode ? (
               <span className={`ah-tree-check${isChecked ? ' is-checked' : ''}`} aria-hidden="true">
@@ -163,11 +226,8 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
               </span>
             )}
 
-            <span className="ah-tree-copy">
-              <span
-                className={`ah-tree-title${isRunning ? ' is-running-shimmer' : ''}`}
-                title={`${item.title}${item.workspacePath ? ` · ${item.workspacePath}` : ''}`}
-              >
+            <span id={`${rowId}-copy`} className="ah-tree-copy">
+              <span className={`ah-tree-title${isRunning ? ' is-running-shimmer' : ''}`}>
                 {taskLabel || item.title}
               </span>
               {showMetaRow ? (
@@ -187,9 +247,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
             {!isRunning && !showArchived && (item.kind === 'local' || item.hubSessionId) && (
               <SessionUnreadDot isEn={isEn} sessionKey={item.kind === 'local' ? item.session.sessionId : `ah:${item.runnerId}::${item.hubSessionId}`} />
             )}
-            {isRunning && (
-              <TurnProgressIndicator activity={hasSelectedChild ? undefined : runningTool} isEn={isEn} fallback={status.badgeLabel} />
-            )}
+            {batchMode && progress}
           </button>
         )}
 
@@ -203,17 +261,14 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
                 <IconSwarm size={15} /><span className="tabular">{childItems.length}</span>
               </button>
             )}
-            {pendingCount > 0 ? (
-              <span className="ah-tree-pending-dot tabular" title={isEn ? 'Needs attention' : '待处理'}>
-                {pendingCount}
-              </span>
-            ) : null}
+            {progress && <label id={`${rowId}-progress`} htmlFor={rowId} className="ah-tree-progress">{progress}</label>}
             {item.kind === 'local' ? (
               <LocalSessionActions
                 session={item.session}
                 store={localActions}
                 onFork={onForkSession ? () => onForkSession(item.session.sessionId) : undefined}
                 groups={groups}
+                currentGroupId={currentGroupId}
                 onMoveToGroup={onMoveToGroup ? (gid) => onMoveToGroup(item, gid) : undefined}
                 onCreateGroup={onCreateGroupForItem ? () => onCreateGroupForItem(item) : undefined}
                 onRename={() => onStartRename(item.session.sessionId)}
@@ -222,6 +277,8 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
               <RemoteSessionRowMenu
                 title={item.title}
                 showArchived={showArchived}
+                pinned={pinned}
+                onTogglePin={() => onTogglePin(item)}
                 groups={groups}
                 currentGroupId={currentGroupId}
                 onMoveToGroup={onMoveToGroup ? (gid) => onMoveToGroup(item, gid) : undefined}
@@ -233,7 +290,11 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
           </div>
         ) : null}
       </div>
-
+      {preview.open && readPreview && (
+        <SessionPreview id={`${rowId}-preview`} anchor={rowRef} item={item} read={readPreview} isEn={isEn}
+          running={isRunning} activity={hasSelectedChild ? undefined : runningTool} reconnecting={reconnecting}
+          tooltipProps={preview.tooltipProps} onDismiss={preview.closeImmediately} />
+      )}
     </div>
   );
 });

@@ -6,6 +6,7 @@
  * Author: Tanner
  */
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { stripLeadingSlashWindowsDrivePath } from '@osmat/harness';
 import { useI18n } from '../i18n/messages';
 import { annotateUnifiedLines } from '../lib/universalDiffParser';
 import { hasChatFindMatch } from '../utils/chatFindMatch';
@@ -53,11 +54,12 @@ export const RemoteLinkContext = createContext<{ runnerId: string; showPage: (ur
 function SessionLink({ href, children }: { href: string; children: ReactNode }) {
   const remote = useContext(RemoteLinkContext);
   const { locale } = useI18n();
-  if (/^\/?[a-z]:[\\/]/i.test(href)) {
-    const path = windowsFilePath(href);
-    return path
-      ? <MarkdownFileLink path={path} runnerId={remote?.runnerId} copy={copyTextUniversal}>{children}</MarkdownFileLink>
-      : <span>{children}</span>;
+  const winPath = windowsFilePath(href);
+  if (winPath) {
+    return <MarkdownFileLink path={winPath} runnerId={remote?.runnerId} copy={copyTextUniversal}>{children}</MarkdownFileLink>;
+  }
+  if (/^[a-z]:[\\/]/i.test(stripLeadingSlashWindowsDrivePath(href))) {
+    return <span>{children}</span>;
   }
   const posixPath = posixFilePath(href);
   if (posixPath) {
@@ -188,7 +190,7 @@ export function renderInlineMarkdown(
         break;
       case 'link': {
         const href = extra ?? '';
-        if (!inLink && (isSafeHref(href) || /^[a-z]:[\\/]/i.test(href))) {
+        if (!inLink && (isSafeHref(href) || windowsFilePath(href) !== null)) {
           nodes.push(
             <SessionLink key={`${keyPrefix}-a-${seq++}`} href={href}>
               {renderInlineMarkdown(value, findQuery, `${keyPrefix}-ai-${seq}`, depth + 1, true)}

@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AGENTS_MD_MAX_CHARS, truncateAgentsMdSmart } from '@osmat/harness';
 import type { ProjectRulesSummary } from '@osmat/protocol';
 import { bootstrapScopedAgentContext } from '../src/context-bootstrap.js';
@@ -13,6 +13,10 @@ import {
   resolveEnabledProjectRules,
   updateProjectRule,
 } from '../src/rules-sync.js';
+import {
+  invalidateProjectRulesCache,
+  resolveEnabledProjectRulesAsync,
+} from '../src/rules-sync-async.js';
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -22,6 +26,8 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
+  invalidateProjectRulesCache();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
@@ -365,5 +371,292 @@ describe('project rules discovery, /v1/rules HTTP API, and prompt assembly', () 
     expect(recreatedFalse.ok).toBe(true);
     if (recreatedFalse.ok) expect(recreatedFalse.rule?.enabled).toBe(false);
     expect(resolveEnabledProjectRules(homeDir, wsDir).content).toBeUndefined();
+  });
+
+  it('matches synchronous resolveEnabledProjectRules byte-for-byte including truncation, reserved exclusions, and sameRealPath dedup', async () => {
+    const homeDir = makeTempDir('osmat-rules-async-home-');
+    const wsDir = makeTempDir('osmat-rules-async-ws-');
+    mkdirSync(join(homeDir, 'rules'), { recursive: true });
+    mkdirSync(join(wsDir, '.Osmat', 'rules'), { recursive: true });
+
+    writeFileSync(join(homeDir, 'rules', 'MEMORY.md'), 'Ignored reserved file\n', 'utf8');
+    writeFileSync(join(homeDir, 'rules', 'README.md'), 'Ignored readme\n', 'utf8');
+    writeFileSync(join(homeDir, 'rules', 'b-global.md'), 'Global B\r\nLine 2\r\n', 'utf8');
+    writeFileSync(join(homeDir, 'rules', 'a-global.md'), 'Global A\n', 'utf8');
+    writeFileSync(join(wsDir, 'AGENTS.md'), '# Root\n' + 'X'.repeat(25_000) + '\n## Omitted Section\nTail\n', 'utf8');
+    writeFileSync(join(wsDir, 'CLAUDE.md'), 'Claude root\n', 'utf8');
+    writeFileSync(join(wsDir, '.Osmat', 'rules', 'z-ws.md'), 'Workspace Z\n', 'utf8');
+    writeFileSync(join(wsDir, '.Osmat', 'rules', 'a-ws.md'), 'Workspace A\n', 'utf8');
+
+    updateProjectRule({ osmatHomeDir: homeDir, workspaceRoot: wsDir, id: 'global:b-global.md', enabled: false });
+
+    const syncRes = resolveEnabledProjectRules(homeDir, wsDir);
+    const asyncRes = await resolveEnabledProjectRulesAsync(homeDir, wsDir);
+    expect(asyncRes).toEqual(syncRes);
+
+    // When workspaceRoot/.Osmat/rules points to the same real directory as homeDir/rules, workspace rules are deduplicated
+    const sharedParent = makeTempDir('osmat-rules-shared-');
+    const sharedHome = join(sharedParent, '.Osmat');
+    mkdirSync(join(sharedHome, 'rules'), { recursive: true });
+    writeFileSync(join(sharedHome, 'rules', 'only-once.md'), 'Only once\n', 'utf8');
+    const syncDedup = resolveEnabledProjectRules(sharedHome, sharedParent);
+    const asyncDedup = await resolveEnabledProjectRulesAsync(sharedHome, sharedParent);
+    expect(asyncDedup).toEqual(syncDedup);
+    expect(asyncDedup.summary.rules.map((r) => r.id)).toEqual(['global:only-once.md']);
+  });
+
+  it('enforces symlink guards in resolveEnabledProjectRulesAsync for dirs, modular files, and root files', async () => {
+    const homeDir = makeTempDir('osmat-rules-sym-home-');
+    const wsDir = makeTempDir('osmat-rules-sym-ws-');
+    const outside = makeTempDir('osmat-rules-sym-out-');
+    writeFileSync(join(outside, 'secret.md'), 'OUTSIDE_SECRET\n', 'utf8');
+
+    // Linked root AGENTS.md and linked modular rule file must be rejected
+    mkdirSync(join(wsDir, '.Osmat', 'rules'), { recursive: true });
+    symlinkSync(join(outside, 'secret.md'), join(wsDir, 'AGENTS.md'));
+    symlinkSync(join(outside, 'secret.md'), join(wsDir, '.Osmat', 'rules', 'leak.md'));
+    writeFileSync(join(wsDir, '.Osmat', 'rules', 'safe.md'), 'SAFE_RULE\n', 'utf8');
+
+    const res = await resolveEnabledProjectRulesAsync(homeDir, wsDir);
+    expect(res.summary.rules.map((r) => r.id)).toEqual(['workspace:safe.md']);
+    expect(res.content).toContain('SAFE_RULE');
+    expect(res.content).not.toContain('OUTSIDE_SECRET');
+
+    // Linked .Osmat directory must also be rejected
+    const linkedWs = makeTempDir('osmat-rules-sym-ws2-');
+    const outsideRules = join(outside, 'rules');
+    mkdirSync(outsideRules, { recursive: true });
+    writeFileSync(join(outsideRules, 'escape.md'), 'ESCAPED\n', 'utf8');
+    symlinkSync(outside, join(linkedWs, '.Osmat'), process.platform === 'win32' ? 'junction' : 'dir');
+    const linkedRes = await resolveEnabledProjectRulesAsync(homeDir, linkedWs);
+    expect(linkedRes.summary.rules).toEqual([]);
+  });
+
+  it('caches results within the 2s TTL window and refreshes after TTL expiry or explicit invalidation', async () => {
+    const homeDir = makeTempDir('osmat-rules-ttl-home-');
+    const wsDir = makeTempDir('osmat-rules-ttl-ws-');
+    const agentsFile = join(wsDir, 'AGENTS.md');
+    writeFileSync(agentsFile, 'INITIAL_TTL_RULE\n', 'utf8');
+
+    const nowSpy = vi.spyOn(Date, 'now');
+    let fakeNow = 10_000;
+    nowSpy.mockImplementation(() => fakeNow);
+
+    try {
+      const first = await resolveEnabledProjectRulesAsync(homeDir, wsDir);
+      expect(first.content).toBe('INITIAL_TTL_RULE');
+
+      // External disk edit within 2s TTL returns cached value
+      writeFileSync(agentsFile, 'UPDATED_TTL_RULE\n', 'utf8');
+      fakeNow += 1_000;
+      const cached = await resolveEnabledProjectRulesAsync(homeDir, wsDir);
+      expect(cached.content).toBe('INITIAL_TTL_RULE');
+
+      // After 2s TTL expires, resolver re-reads fresh disk state
+      fakeNow += 1_500;
+      const refreshed = await resolveEnabledProjectRulesAsync(homeDir, wsDir);
+      expect(refreshed.content).toBe('UPDATED_TTL_RULE');
+
+      // Explicit invalidation bypasses TTL immediately
+      writeFileSync(agentsFile, 'INVALIDATED_RULE\n', 'utf8');
+      invalidateProjectRulesCache(homeDir, wsDir);
+      const afterInvalidate = await resolveEnabledProjectRulesAsync(homeDir, wsDir);
+      expect(afterInvalidate.content).toBe('INVALIDATED_RULE');
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('coalesces concurrent calls onto one in-flight scan and isolates caller disconnects', async () => {
+    const homeDir = makeTempDir('osmat-rules-flight-home-');
+    const wsDir = makeTempDir('osmat-rules-flight-ws-');
+    mkdirSync(join(wsDir, '.Osmat', 'rules'), { recursive: true });
+    for (let i = 0; i < 12; i += 1) {
+      writeFileSync(join(wsDir, '.Osmat', 'rules', `rule-${String(i).padStart(2, '0')}.md`), `Rule ${i}\n`, 'utf8');
+    }
+
+    // Launch concurrent callers; race caller 0 with an immediate abort while callers 1..7 await normally
+    const p0 = resolveEnabledProjectRulesAsync(homeDir, wsDir);
+    const others = Array.from({ length: 7 }, () => resolveEnabledProjectRulesAsync(homeDir, wsDir));
+
+    const ac = new AbortController();
+    const abortedCaller = Promise.race([
+      p0,
+      new Promise<never>((_resolve, reject) => {
+        ac.signal.addEventListener('abort', () => reject(new Error('caller_aborted')), { once: true });
+      }),
+    ]);
+    ac.abort();
+    await expect(abortedCaller).rejects.toThrow('caller_aborted');
+
+    const results = await Promise.all(others);
+    const firstResult = results[0]!;
+    expect(firstResult.summary.totalCount).toBe(12);
+    for (const res of results) {
+      // Exact same object reference confirms in-flight promise deduplication
+      expect(res).toBe(firstResult);
+    }
+  });
+
+  it('immediately invalidates async cache on createProjectRule, updateProjectRule, and deleteProjectRule (workspace and global)', async () => {
+    const homeDir = makeTempDir('osmat-rules-mut-home-');
+    const wsA = makeTempDir('osmat-rules-mut-wsa-');
+    const wsB = makeTempDir('osmat-rules-mut-wsb-');
+
+    // Warm cache for both workspaces
+    expect((await resolveEnabledProjectRulesAsync(homeDir, wsA)).summary.totalCount).toBe(0);
+    expect((await resolveEnabledProjectRulesAsync(homeDir, wsB)).summary.totalCount).toBe(0);
+
+    // Create workspace rule in wsA -> immediately visible in wsA without waiting for TTL
+    const createdWs = createProjectRule({
+      osmatHomeDir: homeDir,
+      workspaceRoot: wsA,
+      scope: 'workspace',
+      name: 'ws-only.md',
+      content: 'WS_A_RULE',
+    });
+    expect(createdWs.ok).toBe(true);
+    expect((await resolveEnabledProjectRulesAsync(homeDir, wsA)).content).toContain('WS_A_RULE');
+
+    // Create global rule -> invalidates BOTH wsA and wsB caches immediately
+    const createdGlobal = createProjectRule({
+      osmatHomeDir: homeDir,
+      scope: 'global',
+      name: 'shared.md',
+      content: 'GLOBAL_V1',
+    });
+    expect(createdGlobal.ok).toBe(true);
+    expect((await resolveEnabledProjectRulesAsync(homeDir, wsA)).content).toContain('GLOBAL_V1');
+    expect((await resolveEnabledProjectRulesAsync(homeDir, wsB)).content).toContain('GLOBAL_V1');
+
+    // Update global rule -> immediately visible across workspaces
+    const updatedGlobal = updateProjectRule({
+      osmatHomeDir: homeDir,
+      id: 'global:shared.md',
+      content: 'GLOBAL_V2',
+    });
+    expect(updatedGlobal.ok).toBe(true);
+    expect((await resolveEnabledProjectRulesAsync(homeDir, wsB)).content).toContain('GLOBAL_V2');
+
+    // Delete global rule -> immediately removed across workspaces
+    const deletedGlobal = deleteProjectRule({ osmatHomeDir: homeDir, id: 'global:shared.md' });
+    expect(deletedGlobal.ok).toBe(true);
+    expect((await resolveEnabledProjectRulesAsync(homeDir, wsB)).content).toBeUndefined();
+  });
+
+  it('refreshes memory, disk skills, and workspace rules asynchronously on ScopedAgentContext', async () => {
+    const homeDir = makeTempDir('osmat-ctx-async-home-');
+    const wsDir = makeTempDir('osmat-ctx-async-ws-');
+    mkdirSync(join(homeDir, 'memory'), { recursive: true });
+    mkdirSync(join(wsDir, '.Osmat', 'skills'), { recursive: true });
+    writeFileSync(join(homeDir, 'memory', 'MEMORY.md'), 'Initial memory\n', 'utf8');
+    writeFileSync(join(wsDir, 'AGENTS.md'), 'INITIAL_ASYNC_RULE\n', 'utf8');
+
+    const ctx = bootstrapScopedAgentContext({ osmatHomeDir: homeDir, workspaceDir: wsDir });
+    writeFileSync(join(homeDir, 'memory', 'MEMORY.md'), 'Updated async memory\n', 'utf8');
+    writeFileSync(
+      join(wsDir, '.Osmat', 'skills', 'async-skill.md'),
+      '---\nid: async-skill\nname: Async Skill\nsummary: Loaded async\n---\nBody\n',
+      'utf8',
+    );
+    updateProjectRule({
+      osmatHomeDir: homeDir,
+      workspaceRoot: wsDir,
+      id: 'workspace-root:AGENTS.md',
+      content: 'UPDATED_ASYNC_RULE\n',
+    });
+
+    const [reloadedMemory, , refreshedWs] = await Promise.all([
+      ctx.reloadMemoryFromDiskAsync(),
+      ctx.refreshDiskSkillsAsync(wsDir),
+      ctx.refreshWorkspaceContextAsync(wsDir),
+    ]);
+    expect(reloadedMemory.serialize('MEMORY.md')).toContain('Updated async memory');
+    expect(ctx.skillsRegistry.view('async-skill')?.source).toBe('project');
+    expect(refreshedWs.agentsMdContent).toBe('UPDATED_ASYNC_RULE');
+  });
+
+  it('keeps disabled workspace rules disabled when opening the workspace through a symlink', () => {
+    const homeDir = makeTempDir('osmat-rules-symlink-home-');
+    const parentDir = makeTempDir('osmat-rules-symlink-parent-');
+    const realWs = join(parentDir, 'real-ws');
+    const symlinkWs = join(parentDir, 'link-ws');
+    mkdirSync(join(realWs, '.Osmat', 'rules'), { recursive: true });
+    writeFileSync(join(realWs, '.Osmat', 'rules', 'strict.md'), 'Always run tests.\n', 'utf8');
+    symlinkSync(realWs, symlinkWs, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const disabled = updateProjectRule({
+      osmatHomeDir: homeDir,
+      workspaceRoot: realWs,
+      id: 'workspace:strict.md',
+      enabled: false,
+    });
+    expect(disabled.ok).toBe(true);
+
+    const viaReal = resolveEnabledProjectRules(homeDir, realWs);
+    const viaSymlink = resolveEnabledProjectRules(homeDir, symlinkWs);
+    expect(viaReal.summary.enabledCount).toBe(0);
+    expect(viaSymlink.summary.enabledCount).toBe(0);
+    expect(viaSymlink.content).toBeUndefined();
+
+    const reenabled = updateProjectRule({
+      osmatHomeDir: homeDir,
+      workspaceRoot: symlinkWs,
+      id: 'workspace:strict.md',
+      enabled: true,
+    });
+    expect(reenabled.ok).toBe(true);
+    expect(resolveEnabledProjectRules(homeDir, realWs).summary.enabledCount).toBe(1);
+  });
+
+  it('migrates legacy symlink workspace keys in rules-state.json and merges duplicate entries', () => {
+    const homeDir = makeTempDir('osmat-rules-legacy-home-');
+    const parentDir = makeTempDir('osmat-rules-legacy-parent-');
+    const realWs = join(parentDir, 'real-ws');
+    const symlinkWs = join(parentDir, 'link-ws');
+    const missingWs = join(parentDir, 'deleted-ws');
+    mkdirSync(join(realWs, '.Osmat', 'rules'), { recursive: true });
+    writeFileSync(join(realWs, '.Osmat', 'rules', 'a.md'), 'Rule A\n', 'utf8');
+    writeFileSync(join(realWs, '.Osmat', 'rules', 'b.md'), 'Rule B\n', 'utf8');
+    symlinkSync(realWs, symlinkWs, process.platform === 'win32' ? 'junction' : 'dir');
+
+    writeFileSync(
+      join(homeDir, 'rules-state.json'),
+      JSON.stringify({
+        version: 1,
+        disabledGlobal: [],
+        disabledWorkspaces: {
+          [symlinkWs]: ['workspace:a.md', 'workspace:b.md'],
+          [realWs]: ['workspace:b.md'],
+          [missingWs]: ['workspace:ghost.md'],
+        },
+      }),
+      'utf8',
+    );
+
+    const resolved = resolveEnabledProjectRules(homeDir, realWs);
+    expect(resolved.summary.enabledCount).toBe(0);
+    expect(resolved.content).toBeUndefined();
+
+    const updated = updateProjectRule({
+      osmatHomeDir: homeDir,
+      workspaceRoot: realWs,
+      id: 'workspace:b.md',
+      enabled: true,
+    });
+    expect(updated.ok).toBe(true);
+
+    const persisted = JSON.parse(readFileSync(join(homeDir, 'rules-state.json'), 'utf8')) as {
+      version: number;
+      disabledWorkspaces: Record<string, string[]>;
+    };
+    const canonicalKey = process.platform === 'win32'
+      ? realpathSync.native(realWs).toLowerCase()
+      : realpathSync.native(realWs);
+    const missingKey = process.platform === 'win32' ? missingWs.toLowerCase() : missingWs;
+    expect(persisted.version).toBe(1);
+    expect(persisted.disabledWorkspaces[canonicalKey]).toEqual(['workspace:a.md']);
+    expect(persisted.disabledWorkspaces[symlinkWs]).toBeUndefined();
+    expect(persisted.disabledWorkspaces[missingKey]).toEqual(['workspace:ghost.md']);
   });
 });

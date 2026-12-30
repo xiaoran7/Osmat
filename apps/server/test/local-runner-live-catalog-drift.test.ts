@@ -5,9 +5,11 @@
  */
 import { describe, expect, it } from 'vitest';
 import { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
+import { mergeDedupedRemoteSessions } from '../src/local-runner-merge.js';
 import {
   getFreshCachedLiveCatalog,
   isCacheableLocalLiveSnapshot,
+  reconcileLocalLiveCatalogMismatch,
   type LocalRunnerLiveSnapshot,
 } from '../src/local-runner-snapshot-helpers.js';
 
@@ -356,5 +358,155 @@ describe('LocalOsmatRunnerDirectClient full live catalog reconciliation on drift
     };
     expect(isCacheableLocalLiveSnapshot(mismatchedBindings)).toBe(false);
     expect(getFreshCachedLiveCatalog({ at: 1_000, snap: mismatchedBindings }, base, 1_500)).toBeUndefined();
+  });
+
+  it('filters retryParsed.sessions against retryParsed.hostGeneration on gen-1 -> gen-2 -> gen-3 drift and preserves running sessions in mergeDedupedRemoteSessions', async () => {
+    const runnerId = 'runner_rapid_restart';
+    const initialStatus = {
+      running: true,
+      port: 41001,
+      deviceId: runnerId,
+      deviceName: 'Workstation Rapid Restart',
+      hostGeneration: 'gen-1',
+    };
+    const refreshedStatus = {
+      ...initialStatus,
+      port: 41002,
+      hostGeneration: 'gen-2',
+    };
+    const initialParsed: LocalRunnerLiveSnapshot = {
+      runnerId,
+      deviceName: initialStatus.deviceName,
+      port: 41001,
+      hostGeneration: 'gen-1',
+      remoteEnabled: true,
+      remoteConnected: true,
+      workspaces: ['/workspace/project-c'],
+      workspaceLabels: { '/workspace/project-c': '/workspace/project-c' },
+      sessions: [makeBinding('hub_old_gen1', 'gen-1', 'idle', false)],
+      pendingApprovals: [],
+      pendingQuestions: [],
+      candidates: [],
+      discoveryPartial: false,
+      availableAgents: [],
+      models: null,
+      cursor: 10,
+    };
+
+    const activeGen3Binding = {
+      ...makeBinding('hub_live_gen3', 'gen-3', 'running', true),
+      current_turn_id: 'turn-gen3',
+    };
+    const staleGen2Binding = {
+      ...makeBinding('hub_stale_gen2', 'gen-2', 'running', true),
+      current_turn_id: 'turn-gen2',
+    };
+
+    const result = await reconcileLocalLiveCatalogMismatch({
+      initialStatus,
+      parsed: initialParsed,
+      getVerifiedStatus: async () => refreshedStatus,
+      fetchCatalog: async (port) => {
+        expect(port).toBe(41002);
+        return {
+          statusRes: { ok: true, json: { result: { host_generation: 'gen-3', workspaces: ['/workspace/project-c'] } } },
+          snapRes: {
+            ok: true,
+            json: {
+              cursor: 99,
+              sessions: [activeGen3Binding, staleGen2Binding],
+              pending_approvals: [],
+              pending_questions: [],
+            },
+          },
+          discoverRes: { ok: true, json: { result: { candidates: [], available_agents: [] } } },
+          modelsRes: { ok: true, json: { result: { codex: [{ id: 'gpt-5.4' }] } } },
+        };
+      },
+    });
+
+    expect(result.snapshot.hostGeneration).toBe('gen-3');
+    expect(result.snapshot.sessions).toEqual([activeGen3Binding]);
+    expect(result.allowLiveCache).toBe(false);
+    expect(result.allowLightCache).toBe(false);
+
+    const merged = mergeDedupedRemoteSessions(
+      [
+        {
+          runner_id: runnerId,
+          hub_session_id: 'hub_live_gen3',
+          provider_session_id: activeGen3Binding.provider_session_id,
+          host_generation: 'gen-3',
+          execution_state: 'running',
+          control_connected: true,
+          current_turn_id: 'turn-gen3',
+          binding: { ...activeGen3Binding },
+        },
+      ],
+      result.snapshot.runnerId,
+      result.snapshot.hostGeneration,
+      result.snapshot.sessions,
+      new Map(),
+    );
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0]).toMatchObject({
+      hub_session_id: 'hub_live_gen3',
+      execution_state: 'running',
+      control_connected: true,
+      current_turn_id: 'turn-gen3',
+    });
+  });
+
+  it('keeps filtering parsed.sessions against refreshed.hostGeneration when retryParsed is null', async () => {
+    const runnerId = 'runner_retry_null';
+    const initialStatus = {
+      running: true,
+      port: 41001,
+      deviceId: runnerId,
+      deviceName: 'Workstation Retry Null',
+      hostGeneration: 'gen-1',
+    };
+    const refreshedStatus = {
+      ...initialStatus,
+      port: 41002,
+      hostGeneration: 'gen-2',
+    };
+    const gen2Binding = makeBinding('hub_gen2', 'gen-2', 'running', true);
+    const initialParsed: LocalRunnerLiveSnapshot = {
+      runnerId,
+      deviceName: initialStatus.deviceName,
+      port: 41001,
+      hostGeneration: 'gen-1',
+      remoteEnabled: true,
+      remoteConnected: true,
+      workspaces: [],
+      workspaceLabels: {},
+      sessions: [makeBinding('hub_gen1', 'gen-1', 'running', true), gen2Binding],
+      pendingApprovals: [],
+      pendingQuestions: [],
+      candidates: [],
+      discoveryPartial: false,
+      availableAgents: [],
+      models: null,
+      cursor: 12,
+    };
+
+    const result = await reconcileLocalLiveCatalogMismatch({
+      initialStatus,
+      parsed: initialParsed,
+      getVerifiedStatus: async () => refreshedStatus,
+      fetchCatalog: async () => ({
+        statusRes: { ok: false, json: null },
+        snapRes: { ok: false, json: null },
+        discoverRes: { ok: false, json: null },
+        modelsRes: null,
+      }),
+    });
+
+    expect(result.snapshot.hostGeneration).toBe('gen-2');
+    expect(result.snapshot.sessions).toEqual([gen2Binding]);
+    expect(result.allowLiveCache).toBe(false);
+    expect(result.allowLightCache).toBe(false);
   });
 });

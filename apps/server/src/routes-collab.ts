@@ -21,7 +21,12 @@ import {
   recommendCollabDispatchMode,
 } from '@osmat/harness';
 import { stopBackgroundProcessesForWorkspace } from './bg-process-manager.js';
-import { checkUnreadGitDirtyGuard, probeArbiterFile } from './arbiter-workspace-ops.js';
+import {
+  checkUnreadGitDirtyGuard,
+  probeArbiterFile,
+  runShellPreflight,
+  type ShellErrorFn,
+} from './arbiter-shell-helpers.js';
 import { ArbiterWorkspaceOps, RepoArbiter, resolveCanonicalRepoIdentity } from './repo-arbiter.js';
 import { readJsonBody, sendJson } from './routes-v2.js';
 import { normalizeComparablePath } from './worktree-git-helpers.js';
@@ -78,7 +83,7 @@ export interface PrepareRunWorkspaceResult {
   mode: CollabDispatchMode;
   restricted: boolean;
   slotId?: string;
-  shellError?: (command: string, cwd?: string) => string | undefined;
+  shellError?: ShellErrorFn;
   release: () => void;
 }
 
@@ -135,6 +140,10 @@ export class CollabRuntime {
       this.slots.close();
       this.arbiter.close();
     }
+  }
+
+  get protectedDataDirCtx() {
+    return this.defaultWorkspace.protectedDataDirCtx;
   }
 
   probeFile(workspace: string, path: string, hash: string) {
@@ -383,6 +392,14 @@ export async function handleCollabRoute(
       sendJson(res, 403, { ok: false, error: 'workspace_not_registered', message: 'Workspace path is not registered.' });
       return true;
     }
+    if (body.baseBranch !== undefined && body.baseBranch !== null && typeof body.baseBranch !== 'string') {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'INVALID_BASE_BRANCH',
+        message: 'baseBranch must be a string (local branch name or 40-character commit SHA).',
+      });
+      return true;
+    }
     const taskTitle = typeof body.taskTitle === 'string' && body.taskTitle.trim() ? body.taskTitle.trim() : '并行任务';
     const created = await runtime.slots.createSlot({
       repoPath: authWs,
@@ -407,7 +424,12 @@ export async function handleCollabRoute(
     const slotId = decodeURIComponent(slotDiffMatch[1]!);
     const out = await runtime.slots.getSlotDiff(slotId);
     if (!out.ok || !out.diff) {
-      sendJson(res, 404, { ok: false, error: 'slot_not_found', message: out.error });
+      const isDiffFailed = out.errorCode === 'git_diff_failed';
+      sendJson(res, isDiffFailed ? 500 : 404, {
+        ok: false,
+        error: isDiffFailed ? 'git_diff_failed' : 'slot_not_found',
+        message: out.error,
+      });
       return true;
     }
     sendJson(res, 200, { ok: true, diff: out.diff });
@@ -664,15 +686,28 @@ export async function handleCollabRoute(
       return true;
     }
     const id = resolveCanonicalRepoIdentity(authWs);
+    const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+    const expectedReadHash = typeof body.expectedReadHash === 'string' && body.expectedReadHash.trim()
+      ? body.expectedReadHash.trim()
+      : undefined;
     const cwd = typeof body.cwd === 'string' ? body.cwd : undefined;
-    const result = runtime.arbiter.checkShellCommand({
+    const preflight = await runShellPreflight({
+      arbiter: runtime.arbiter,
       runId,
+      sessionId,
       repoKey: id.repoKey,
-      workspacePath: authWs,
+      rootDir: authWs,
+      dataDirCtx: runtime.protectedDataDirCtx,
       command,
-      ...(cwd ? { cwd } : {}),
+      cwd,
+      expectedReadHash,
+      isGitRepo: id.isGitRepo,
     });
-    sendJson(res, result.allowed ? 200 : 409, { ok: result.allowed, ...result });
+    if (!preflight.allowed) {
+      sendJson(res, 409, { ok: false, ...preflight });
+      return true;
+    }
+    sendJson(res, 200, { ok: true, allowed: true });
     return true;
   }
 

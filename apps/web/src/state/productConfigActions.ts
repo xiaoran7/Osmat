@@ -5,11 +5,9 @@
  * - `.Osmat` standard local agent directory reveal action
  * Author: Tanner
  */
-import {
-  parseDiscoveredModelsPayload,
-  redactUrlSecretsInMessage,
-  resolveModelListUrl,
-} from '@osmat/plugins';
+import { redactUrlSecretsInMessage } from '@osmat/plugins/http-resilience';
+import { parseDiscoveredModelsPayload } from '@osmat/plugins/model-discovery-pipeline';
+import { resolveModelListUrl } from '@osmat/plugins/wire-protocol-helpers';
 import type {
   FcmPushSendResult,
   FcmPushStatusResponse,
@@ -706,10 +704,12 @@ export async function removeFcmDeviceToken(deviceId: string): Promise<{ ok: bool
 export async function sendFcmPushNotification(params: {
   title?: string;
   body?: string;
-  type?: 'reply' | 'approval' | 'error' | 'test' | 'alert';
+  type?: 'reply' | 'approval' | 'cancel_approval' | 'question' | 'cancel_question' | 'error' | 'test' | 'alert';
   sessionId?: string;
   runId?: string;
+  turnId?: string;
   approvalId?: string;
+  questionId?: string;
   deviceId?: string;
   test?: boolean;
   suppressWhenPcActive?: boolean;

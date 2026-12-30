@@ -277,8 +277,9 @@ describe('Keyboard shortcuts registry & platform formatting', () => {
     const zhMatch = filterShortcutGroups('命令面板');
     expect(zhMatch.flatMap((g) => g.entries).some((e) => e.id === 'cmdk-toggle')).toBe(true);
 
-    const zhModelMatch = filterShortcutGroups('思考强度');
+    const zhModelMatch = filterShortcutGroups('切换模型');
     expect(zhModelMatch.flatMap((g) => g.entries).map((e) => e.id)).toEqual(['composer-model-effort']);
+    expect(filterShortcutGroups('思考强度')).toEqual([]);
 
     const keyMatch = filterShortcutGroups('Cmd+/');
     expect(keyMatch.flatMap((g) => g.entries).map((e) => e.id)).toEqual(['shortcuts-toggle']);

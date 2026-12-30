@@ -24,6 +24,22 @@ export function isInteractiveDragExemptTarget(target: EventTarget | null): boole
   return Boolean((target as Element).closest(INTERACTIVE_DRAG_EXEMPT_SELECTOR));
 }
 
+let pendingSheetTriggerEl: HTMLElement | null = null;
+
+function readFocusedTrigger(panel?: HTMLElement | null): HTMLElement | null {
+  if (typeof document === 'undefined' || typeof HTMLElement === 'undefined') return null;
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) return null;
+  if (active === document.body || active === document.documentElement) return null;
+  if (panel?.contains(active)) return null;
+  return active;
+}
+
+export function capturePendingSheetTrigger(): void {
+  const active = readFocusedTrigger();
+  if (active) pendingSheetTriggerEl = active;
+}
+
 export function useBottomSheetPhysics(params: {
   open: boolean;
   enabled: boolean;
@@ -51,6 +67,7 @@ export function useBottomSheetPhysics(params: {
   const currentOffsetRef = useRef(0);
   const startOffsetRef = useRef(0);
   const triggerElRef = useRef<HTMLElement | null>(null);
+  const restoreRafRef = useRef<number | null>(null);
 
   const applyTransform = useCallback(
     (y: number, dragging: boolean) => {
@@ -73,8 +90,37 @@ export function useBottomSheetPhysics(params: {
     [panelRef],
   );
 
-  // Focus capture on open & focus restoration on close
+  // Focus capture on open & unmount-safe focus restoration on close
   useEffect(() => {
+    const restoreTriggerFocus = () => {
+      const prevTrigger = triggerElRef.current;
+      triggerElRef.current = null;
+      if (!prevTrigger) return;
+      const focusTrigger = () => {
+        restoreRafRef.current = null;
+        if (typeof document !== 'undefined') {
+          const active = document.activeElement;
+          if (
+            active
+            && active !== document.body
+            && active !== document.documentElement
+            && !panelRef.current?.contains(active)
+          ) {
+            return;
+          }
+        }
+        if (prevTrigger.isConnected) {
+          try { prevTrigger.focus({ preventScroll: true }); } catch { /* ignore */ }
+        }
+      };
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        if (restoreRafRef.current !== null) window.cancelAnimationFrame(restoreRafRef.current);
+        restoreRafRef.current = window.requestAnimationFrame(focusTrigger);
+      } else {
+        focusTrigger();
+      }
+    };
+
     if (!open) {
       springRef.current.stop();
       currentOffsetRef.current = 0;
@@ -85,30 +131,39 @@ export function useBottomSheetPhysics(params: {
         el.style.transition = '';
         el.style.animation = '';
       }
-      const prevTrigger = triggerElRef.current;
-      triggerElRef.current = null;
-      if (prevTrigger && prevTrigger.isConnected) {
-        window.requestAnimationFrame(() => {
-          try { prevTrigger.focus({ preventScroll: true }); } catch { /* ignore */ }
-        });
-      }
+      restoreTriggerFocus();
       return;
     }
 
-    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
-      triggerElRef.current = document.activeElement;
+    if (restoreRafRef.current !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+      window.cancelAnimationFrame(restoreRafRef.current);
+      restoreRafRef.current = null;
     }
-    const raf = window.requestAnimationFrame(() => {
-      const panel = panelRef.current;
-      if (!panel || panel.contains(document.activeElement)) return;
-      const autofocusEl = panel.querySelector<HTMLElement>('[autofocus]');
-      try {
-        (autofocusEl ?? panel).focus({ preventScroll: true });
-      } catch { /* ignore */ }
-    });
+
+    const liveTrigger = readFocusedTrigger(panelRef.current);
+    const pendingTrigger = pendingSheetTriggerEl;
+    pendingSheetTriggerEl = null;
+    if (liveTrigger) {
+      triggerElRef.current = liveTrigger;
+    } else if (pendingTrigger && pendingTrigger.isConnected && !panelRef.current?.contains(pendingTrigger)) {
+      triggerElRef.current = pendingTrigger;
+    }
+    const raf = typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function'
+      ? window.requestAnimationFrame(() => {
+        const panel = panelRef.current;
+        if (!panel || panel.contains(document.activeElement)) return;
+        const autofocusEl = panel.querySelector<HTMLElement>('[autofocus]');
+        try {
+          (autofocusEl ?? panel).focus({ preventScroll: true });
+        } catch { /* ignore */ }
+      })
+      : null;
     return () => {
-      window.cancelAnimationFrame(raf);
+      if (raf !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(raf);
+      }
       springRef.current.stop();
+      restoreTriggerFocus();
     };
   }, [open, panelRef]);
 

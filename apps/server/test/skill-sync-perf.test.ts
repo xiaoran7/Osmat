@@ -2,7 +2,7 @@
  * Regression and performance-contract tests for async disk skill sync and TTL/signature caching.
  * Author: Tanner
  */
-import { mkdtempSync, mkdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -365,6 +365,43 @@ describe('resolveWorkspaceSkillsAsync project skill caching & sync-free port', (
       await resolveWorkspaceSkillsAsync(store, workspaces[0]);
       expect(osmatHomeSpies.computeSigAsync).toHaveBeenCalledTimes(1);
       expect(osmatHomeSpies.loadAsync).toHaveBeenCalledTimes(1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('evicts warm projectSkillCache when project and global skill directories share a real path', async () => {
+    const homeDir = makeTempDir('osmat-ws-symlink-home-');
+    const wsDir = makeTempDir('osmat-ws-symlink-proj-');
+    const projSkillsDir = join(wsDir, '.Osmat', 'skills');
+    const projFile = writeSkillFile(projSkillsDir, 'proj-only', 'PROJ_ONLY_V1');
+
+    let fakeNow = 1_700_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+
+    const store = new ProductStore({ dataDir: homeDir, workspaceRoot: wsDir });
+    try {
+      // Warm projectSkillCache while project and global skill dirs are distinct
+      const warm = await resolveWorkspaceSkillsAsync(store, wsDir);
+      expect(warm.projectSkillIds).toEqual(['proj-only']);
+
+      // Point global skillsDir to the same real path as projectSkillsDir within TTL
+      const globalSkillsDir = store.osmatHome!.skillsDir;
+      rmSync(globalSkillsDir, { recursive: true, force: true });
+      symlinkSync(projSkillsDir, globalSkillsDir, process.platform === 'win32' ? 'junction' : 'dir');
+
+      fakeNow += 500;
+      const deduped = await resolveWorkspaceSkillsAsync(store, wsDir);
+      expect(deduped.projectSkillIds).toEqual([]);
+
+      // Unlink global skillsDir and remove proj-only within original TTL -> stale entry must have been evicted
+      rmSync(globalSkillsDir, { recursive: true, force: true });
+      mkdirSync(globalSkillsDir, { recursive: true });
+      rmSync(projFile, { force: true });
+
+      fakeNow += 100;
+      const afterUnlink = await resolveWorkspaceSkillsAsync(store, wsDir);
+      expect(afterUnlink.projectSkillIds).toEqual([]);
     } finally {
       store.close();
     }

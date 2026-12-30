@@ -10,6 +10,8 @@
  * Author: Tanner
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +21,8 @@ import {
   createOfficialMagpiePluginAdapter,
   createOsmatServer,
   MAGPIE_CUTOVER_GATE_CHECKLIST,
+  MagpiePluginStore,
+  ProductStore,
   resolveOfficialMagpieAdapterEntry,
   type MagpiePluginAdapter,
   type MagpiePluginAdapterFactory,
@@ -350,6 +354,13 @@ export function runMagpiePluginAdapterParitySuite(
       const dashDisabled = await fetch(`${url}/v1/plugins/magpie/dashboard?window=24h`);
       expect(dashDisabled.status).toBe(403);
       expect(((await dashDisabled.json()) as { code: string }).code).toBe('MAGPIE_PLUGIN_DISABLED');
+      const disabledProbe = await fetch(`${url}/v1/plugins/magpie/probe`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: JSON.stringify({ baseUrl: 'https://draft.example.com', reusePrimaryEndpoint: true }),
+      });
+      expect(disabledProbe.status).toBe(403);
+      expect(await disabledProbe.json()).toMatchObject({ code: 'MAGPIE_PLUGIN_DISABLED' });
       expect(outboundUrls).toEqual([]);
     });
 
@@ -455,6 +466,160 @@ export function runMagpiePluginAdapterParitySuite(
       });
       expect(mcpOut?.ok).toBe(true);
       expect(mcpOut?.content).toContain('reinstalled-ok');
+    });
+
+    it('enforces identical 400 malformed-JSON probe, 409 MAGPIE_ORIGIN_CHANGED, and 404/409 stale-store guard responses', async () => {
+      const dataDir = makeDir('osmat-mp-parity-guards-data-');
+      const wsDir = makeDir('osmat-mp-parity-guards-ws-');
+      const staleDataDir = makeDir('osmat-mp-parity-guards-stale-');
+      const outboundUrls: string[] = [];
+
+      const mockFetch: typeof fetch = (async (input) => {
+        outboundUrls.push(String(input));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch;
+
+      const { url, adapter } = await startWithAdapter({ dataDir, workspaceDir: wsDir, fetchImpl: mockFetch });
+
+      // 1. Malformed JSON body on POST /probe returns structured 400
+      const malformedRes = await fetch(`${url}/v1/plugins/magpie/probe`, {
+        method: 'POST',
+        headers: JSON_HEADERS,
+        body: '{not-valid-json',
+      });
+      expect(malformedRes.status).toBe(400);
+      const malformedJson = (await malformedRes.json()) as {
+        ok: boolean;
+        error: string;
+        code: string;
+        message: string;
+      };
+      expect(malformedJson.ok).toBe(false);
+      expect(malformedJson.error).toBe('invalid_json');
+      expect(malformedJson.code).toBe('invalid_json');
+      expect(malformedJson.message.length).toBeGreaterThan(0);
+
+      // 2. 409 MAGPIE_ORIGIN_CHANGED returns identical code, error, heldKey, and message fields
+      expect(
+        (
+          await fetch(`${url}/v1/product/settings`, {
+            method: 'POST',
+            headers: JSON_HEADERS,
+            body: JSON.stringify({
+              upstreamBaseUrl: 'https://magpie-origin.example.com/v1',
+              upstreamApiKey: 'sk-magpie-origin',
+            }),
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await fetch(`${url}/v1/plugins/magpie/config`, {
+            method: 'PATCH',
+            headers: JSON_HEADERS,
+            body: JSON.stringify({ enabled: true, reusePrimaryEndpoint: true }),
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await fetch(`${url}/v1/product/settings`, {
+            method: 'POST',
+            headers: JSON_HEADERS,
+            body: JSON.stringify({
+              upstreamBaseUrl: 'https://other-provider.example.com/v1',
+              upstreamApiKey: 'sk-other-provider',
+            }),
+          })
+        ).status,
+      ).toBe(200);
+
+      for (const route of ['/v1/plugins/magpie/models', '/v1/plugins/magpie/dashboard']) {
+        const originChangedRes = await fetch(`${url}${route}`);
+        expect(originChangedRes.status, `Expected 409 for ${route}`).toBe(409);
+        expect(await originChangedRes.json()).toEqual({
+          ok: false,
+          code: 'MAGPIE_ORIGIN_CHANGED',
+          error: 'MAGPIE_ORIGIN_CHANGED',
+          heldKey: false,
+          message: 'Confirm the new gateway in Magpie settings.',
+        });
+      }
+
+      // 3. 404 (not installed) and 409 (stale instance) store guards on both /probe and /models
+      let currentStore: MagpiePluginStore | undefined;
+      const staleProductStore = new ProductStore({ dataDir: staleDataDir });
+      const replacementStore = new MagpiePluginStore({ dataDir: staleDataDir, productStore: staleProductStore });
+      const guardServer = createServer((req, res) => {
+        void adapter.handleRoute(req, res, new URL(req.url ?? '/', 'http://127.0.0.1'), {
+          getCurrentStore: () => currentStore,
+          fetchImpl: mockFetch,
+        });
+      });
+
+      await new Promise<void>((resolveListen, rejectListen) => {
+        guardServer.once('error', rejectListen);
+        guardServer.listen(0, '127.0.0.1', () => {
+          guardServer.off('error', rejectListen);
+          resolveListen();
+        });
+      });
+
+      try {
+        const guardUrl = `http://127.0.0.1:${(guardServer.address() as AddressInfo).port}`;
+
+        currentStore = undefined;
+        for (const reqSpec of [
+          {
+            method: 'POST',
+            path: '/v1/plugins/magpie/probe',
+            body: JSON.stringify({ baseUrl: 'https://magpie-origin.example.com' }),
+          },
+          { method: 'GET', path: '/v1/plugins/magpie/models' },
+        ]) {
+          const notInstalledRes = await fetch(`${guardUrl}${reqSpec.path}`, {
+            method: reqSpec.method,
+            ...(reqSpec.body ? { headers: JSON_HEADERS, body: reqSpec.body } : {}),
+          });
+          expect(notInstalledRes.status, `Expected 404 for ${reqSpec.method} ${reqSpec.path}`).toBe(404);
+          expect(await notInstalledRes.json()).toEqual({
+            ok: false,
+            code: 'MAGPIE_PLUGIN_NOT_INSTALLED',
+            error: 'MAGPIE_PLUGIN_NOT_INSTALLED',
+            message: 'Magpie plugin is not installed.',
+          });
+        }
+
+        currentStore = replacementStore;
+        for (const reqSpec of [
+          {
+            method: 'POST',
+            path: '/v1/plugins/magpie/probe',
+            body: JSON.stringify({ baseUrl: 'https://magpie-origin.example.com' }),
+          },
+          { method: 'GET', path: '/v1/plugins/magpie/models' },
+        ]) {
+          const staleRes = await fetch(`${guardUrl}${reqSpec.path}`, {
+            method: reqSpec.method,
+            ...(reqSpec.body ? { headers: JSON_HEADERS, body: reqSpec.body } : {}),
+          });
+          expect(staleRes.status, `Expected 409 for ${reqSpec.method} ${reqSpec.path}`).toBe(409);
+          expect(await staleRes.json()).toEqual({
+            ok: false,
+            code: 'MAGPIE_PLUGIN_INSTANCE_STALE',
+            error: 'MAGPIE_PLUGIN_INSTANCE_STALE',
+            message: 'Magpie plugin was reinstalled while the request was in flight; retry against the new instance.',
+          });
+        }
+      } finally {
+        await new Promise<void>((resolveClose) => {
+          guardServer.close(() => resolveClose());
+          guardServer.closeAllConnections();
+        });
+        staleProductStore.close();
+      }
+
+      expect(outboundUrls).toEqual([]);
     });
 
     it('exposes the explicit 3-milestone cutover gate checklist required before built-in removal', () => {

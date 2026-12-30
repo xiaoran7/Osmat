@@ -162,6 +162,7 @@ internal object DovetHttpTransport {
                 return BinaryHttpResp(false, 499, ByteArray(0), "DOVET_ABORTED")
             }
             val abortedByHook = AtomicBoolean(false)
+            val requestFinished = AtomicBoolean(false)
             var conn: HttpURLConnection? = null
             var shouldDisconnect = true
             try {
@@ -174,7 +175,7 @@ internal object DovetHttpTransport {
                     for ((k, v) in headers) setRequestProperty(k, v)
                 }
                 conn = opened
-                if (!AgentHubHttpCancelSupport.registerAbortableConnection(opened, isCancelled, onAbortableConnection, abortedByHook)) {
+                if (!AgentHubHttpCancelSupport.registerAbortableConnection(opened, isCancelled, onAbortableConnection, abortedByHook, requestFinished)) {
                     return BinaryHttpResp(false, 499, ByteArray(0), "DOVET_ABORTED")
                 }
                 if (bodyBytes != null) {
@@ -182,7 +183,12 @@ internal object DovetHttpTransport {
                     opened.setFixedLengthStreamingMode(bodyBytes.size)
                     opened.outputStream.use { it.write(bodyBytes) }
                 }
-                val code = LoopbackHttpSupport.readResponseCodeSafely(opened)
+                if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
+                    return BinaryHttpResp(false, 499, ByteArray(0), "DOVET_ABORTED")
+                }
+                val code = LoopbackHttpSupport.readResponseCodeSafely(opened) {
+                    AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)
+                }
                 if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
                     return BinaryHttpResp(false, 499, ByteArray(0), "DOVET_ABORTED")
                 }
@@ -228,6 +234,7 @@ internal object DovetHttpTransport {
                 lastErr = err
                 break
             } finally {
+                requestFinished.set(true)
                 AgentHubHttpCancelSupport.clearAbortableConnection(onAbortableConnection)
                 if (shouldDisconnect) runCatching { conn?.disconnect() }
             }
@@ -250,6 +257,7 @@ internal object DovetHttpTransport {
             return StreamDownloadResp(false, 499, errorMessage = "DOVET_ABORTED")
         }
         val abortedByHook = AtomicBoolean(false)
+        val requestFinished = AtomicBoolean(false)
         var conn: HttpURLConnection? = null
         var shouldDisconnect = true
         var total = 0L
@@ -263,10 +271,12 @@ internal object DovetHttpTransport {
                 for ((k, v) in headers) setRequestProperty(k, v)
             }
             conn = opened
-            if (!AgentHubHttpCancelSupport.registerAbortableConnection(opened, isCancelled, onAbortableConnection, abortedByHook)) {
+            if (!AgentHubHttpCancelSupport.registerAbortableConnection(opened, isCancelled, onAbortableConnection, abortedByHook, requestFinished)) {
                 return StreamDownloadResp(false, 499, errorMessage = "DOVET_ABORTED")
             }
-            val code = LoopbackHttpSupport.readResponseCodeSafely(opened)
+            val code = LoopbackHttpSupport.readResponseCodeSafely(opened) {
+                AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)
+            }
             if (AgentHubHttpCancelSupport.isRequestCancelled(isCancelled, abortedByHook)) {
                 return StreamDownloadResp(false, 499, errorMessage = "DOVET_ABORTED")
             }
@@ -330,6 +340,7 @@ internal object DovetHttpTransport {
                 StreamDownloadResp(false, 502, errorMessage = err.message ?: "Network error")
             }
         } finally {
+            requestFinished.set(true)
             AgentHubHttpCancelSupport.clearAbortableConnection(onAbortableConnection)
             if (shouldDisconnect) runCatching { conn?.disconnect() }
         }
@@ -430,6 +441,14 @@ internal object DovetHttpTransport {
         put("code", code)
         put("error", message)
         put("message", message)
+    }.toString()
+
+    fun disabledProbeBody(): String = buildJsonObject {
+        put("ok", false)
+        put("code", "DOVET_PLUGIN_DISABLED")
+        put("error", "DOVET_PLUGIN_DISABLED")
+        put("enabled", false)
+        put("message", "Dovet 跨端互传插件尚未启用，请先启用插件或显式提供探测地址。")
     }.toString()
 
     fun abortedDeliverBody(json: Json, committedTextMsgId: Int?, committedTextUrl: String?): String {

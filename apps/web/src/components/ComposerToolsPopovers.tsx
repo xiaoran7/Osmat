@@ -44,6 +44,7 @@ import {
   IconLayers,
   IconPaperclip,
   IconPlug,
+  IconShieldKey,
   IconSliders,
   IconSpark,
   IconStop,
@@ -60,6 +61,7 @@ export function ComposerAddMenuPopover({
   onTriggerPhotoUpload,
   onStop,
   onOpenWorkspacePicker,
+  onOpenPermission,
   isMobile,
   anchorRef,
   composerCardRef,
@@ -74,6 +76,7 @@ export function ComposerAddMenuPopover({
   onTriggerPhotoUpload: () => void;
   onStop?: () => void;
   onOpenWorkspacePicker: () => void;
+  onOpenPermission?: () => void;
   isMobile: boolean;
   anchorRef: RefObject<HTMLElement | null>;
   composerCardRef: RefObject<HTMLElement | null>;
@@ -361,6 +364,18 @@ export function ComposerAddMenuPopover({
               ) : (
                 <IconChevronRight size={13} />
               )}
+            </button>
+          ) : null}
+
+          {onOpenPermission ? (
+            <button
+              type="button"
+              className="remote-attach-menu-item"
+              onClick={() => onOpenPermission()}
+            >
+              <IconShieldKey size={15} />
+              <span style={{ flex: 1 }}>{t.permissionsLabel}</span>
+              <IconChevronRight size={13} />
             </button>
           ) : null}
 

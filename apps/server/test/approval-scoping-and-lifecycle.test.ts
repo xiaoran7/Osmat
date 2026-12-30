@@ -329,4 +329,114 @@ describe('Native approval scoping, terminal cleanup, and strict 400/409 semantic
     expect(((await scopedRes.json()) as { error: string }).error).toBe('approval_no_active_waiter');
     expect(srv2.store.getApproval(scopedOrphan.approvalId)?.status).toBe('pending');
   });
+
+  it('honors mid-run PATCH /v1/sessions/:id allowedTools revocation on subsequent turns of an active run', async () => {
+    const dir = makeTmp();
+    const wsDir = join(dir, 'ws');
+    const dataDir = join(dir, 'data');
+    mkdirSync(wsDir, { recursive: true });
+    let turn = 0;
+    let url = '';
+    const sessionId = 'sess_live_revoke_http';
+    const baseTurn = (req: Parameters<WireStreamFn>[0]) => ({
+      ok: true as const,
+      protocolUsed: 'anthropic-messages' as const,
+      resolvedModel: req.model.id,
+      resolvedProvider: 'anthropic',
+      ttftMs: 2,
+      usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    });
+    const streamTurnOverride: WireStreamFn = async (req) => {
+      turn += 1;
+      if (turn === 1) {
+        return {
+          ...baseTurn(req),
+          text: '',
+          toolCalls: [
+            { id: 'tc_w1', name: 'write_file', input: { path: 'a.txt', content: 'turn1' }, inputJson: '{"path":"a.txt","content":"turn1"}' },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      if (turn === 2) {
+        const patchRes = await fetch(`${url}/v1/sessions/${encodeURIComponent(sessionId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ allowedTools: [] }),
+        });
+        expect(patchRes.status).toBe(200);
+        return {
+          ...baseTurn(req),
+          text: '',
+          toolCalls: [
+            { id: 'tc_w2', name: 'write_file', input: { path: 'b.txt', content: 'turn2' }, inputJson: '{"path":"b.txt","content":"turn2"}' },
+          ],
+          stopReason: 'tool_use',
+        };
+      }
+      return { ...baseTurn(req), text: 'Done.', toolCalls: [], stopReason: 'end_turn' };
+    };
+
+    const srv = createOsmatServer({
+      dataDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      streamTurnOverride,
+    });
+    activeServers.push(srv);
+    ({ url } = await srv.start(0, '127.0.0.1'));
+
+    srv.productStore.createSession({
+      sessionId,
+      title: 'Live Revoke Session',
+      modelId: 'anthropic/claude-opus-4-6',
+      harnessMode: 'omo-guarded',
+      workspacePath: wsDir,
+    });
+    srv.productStore.allowToolInSession(sessionId, 'write_file');
+
+    const streamPromise = fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({
+        sessionId,
+        prompt: 'Write a.txt then b.txt',
+        modelId: 'anthropic/claude-opus-4-6',
+        workspacePath: wsDir,
+        harnessMode: 'omo-guarded',
+        permissionPolicy: 'strict',
+        enableApprovals: true,
+      }),
+    });
+
+    let pending: { approvalId: string; toolName: string; toolCallId: string } | null = null;
+    const deadline = Date.now() + 5_000;
+    while (!pending && Date.now() < deadline) {
+      const activeJson = (await (await fetch(`${url}/v1/runs/active?sessionId=${encodeURIComponent(sessionId)}`)).json()) as {
+        runs: Array<{ pendingApproval?: { approvalId: string; toolName: string; toolCallId: string } | null }>;
+      };
+      pending = activeJson.runs[0]?.pendingApproval ?? null;
+      if (!pending) await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(pending).not.toBeNull();
+    expect(pending!.toolName).toBe('write_file');
+    expect(pending!.toolCallId).toBe('tc_w2');
+
+    const denyRes = await fetch(`${url}/v1/approvals/${encodeURIComponent(pending!.approvalId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ approved: false, reason: 'revoked during run' }),
+    });
+    expect(denyRes.status).toBe(200);
+
+    const streamRes = await streamPromise;
+    expect(streamRes.status).toBe(200);
+    const sseText = await streamRes.text();
+    expect(sseText).toContain('"type":"approval_needed"');
+    expect(sseText).toContain('"type":"run_done"');
+    expect(srv.productStore.getSession(sessionId)?.allowedTools).toEqual([]);
+    const { existsSync } = await import('node:fs');
+    expect(existsSync(join(wsDir, 'a.txt'))).toBe(true);
+    expect(existsSync(join(wsDir, 'b.txt'))).toBe(false);
+  });
 });

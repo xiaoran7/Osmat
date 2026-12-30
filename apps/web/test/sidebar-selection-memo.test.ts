@@ -6,9 +6,12 @@ import { describe, expect, it } from 'vitest';
 import { I18nProvider } from '../src/i18n/messages';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarSessionRow } from '../src/components/SidebarSessionRow';
+import { SessionPreviewContent, type ReadSessionPreview } from '../src/components/SessionPreview';
+import { foldRemoteEvents } from '../src/lib/agenthubRemoteFold';
 import { buildAgentHubSidebarModel, type AgentHubSidebarItem } from '../src/lib/agenthubSessionTree';
 import {
   conversationSelectionKey,
+  combineConversations,
   filterConversations,
   isSidebarScopeHydrating,
   LOCAL_DEVICE,
@@ -17,6 +20,7 @@ import {
   resolveBatchSelection,
 } from '../src/lib/conversationList';
 import { createRunnerHelloTracker } from '../src/state/agentHubHelloTracker';
+import { cachePreparedTranscript, clearCachedRemoteSessionEvents, peekRemoteSession, setCachedRemoteSessionEvents } from '../src/state/agentHubPreload';
 import type { RemoteDiscoveryCandidate, RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import type { GlobalRemoteApproval, GlobalRemoteQuestion } from '../src/state/agentHubFsm';
 import { lookupPendingCount, stabilizePendingCounts } from '../src/state/useVisibleApprovals';
@@ -49,6 +53,75 @@ function makeSession(overrides: Partial<RemoteSessionInfo> & Pick<RemoteSessionI
     ...overrides,
   };
 }
+
+describe('sidebar session detail cards', () => {
+  const workspace = { id: 'ws', label: 'repo', path: '/repo', exists: true, gitBranch: 'main', gitLastCommitSubject: 'Update sidebar', gitHasConflicts: true };
+  const session = makeSession({ runnerId: 'pc', hubSessionId: 'a', currentTurnId: 'now' });
+  const remote = buildAgentHubSidebarModel({
+    sessions: [session], runners: [makeRunner('pc', 'Workstation')], selectedRunnerId: 'all', selectedAgentId: 'all',
+    pendingCountForSession: () => 0, searchQuery: '',
+  }).items[0]!;
+  const local = { workspaces: [workspace], streamingRun: null };
+  const read: ReadSessionPreview = () => ({
+    local, localRunnerId: 'pc',
+    active: {
+      activeTarget: { runnerId: 'pc', hubSessionId: 'a' },
+      activePlanSteps: [{ step: 'Reviewing changes', status: 'in_progress' }],
+      activeItems: [
+        { id: 'question', kind: 'user', text: 'Check status', turnId: 'now', timestamp: Date.now() - 5000 },
+        { id: 'reply', kind: 'assistant', text: '<thinking>Not public</thinking>Review done' },
+      ],
+    },
+  });
+  it('uses only the matching device and conversation for reply, worktree and live detail', () => {
+    const props = { item: remote, read, isEn: true, running: false, reconnecting: false };
+    const idle = renderToStaticMarkup(createElement(SessionPreviewContent, props));
+    expect(idle).toContain('Review done');
+    expect(idle).not.toContain('Not public');
+    expect(idle).not.toContain('session-preview-eye');
+    expect(idle).toContain('main · Update sidebar');
+    expect(idle).not.toContain('Merge conflict');
+    const live = renderToStaticMarkup(createElement(SessionPreviewContent, { ...props, running: true }));
+    expect(live).toContain('session-preview-eye');
+    expect(live).toContain('Reviewing changes');
+    expect(live).not.toContain('Review done');
+    expect(live).not.toContain('Merge conflict');
+    const other = renderToStaticMarkup(createElement(SessionPreviewContent, {
+      ...props, read: () => ({ ...read(), localRunnerId: 'other', active: { ...read().active!, activeTarget: { runnerId: 'other', hubSessionId: 'a' } } }),
+    }));
+    expect(other).not.toContain('Review done');
+    expect(other).not.toContain('Update sidebar');
+  });
+
+  it('shows a summary-only local session without opening the conversation', () => {
+    const summary = { sessionId: 'local', title: '本地标题', entries: [], workspacePath: '/repo', workspaceLabel: 'repo', lastPreview: '最近一条回复' };
+    const item = combineConversations([summary] as unknown as OsmatProductStore['sessions'], [], undefined, undefined, undefined, false)[0]!;
+    const html = renderToStaticMarkup(createElement(SessionPreviewContent, {
+      item, read, isEn: false, running: false, reconnecting: false,
+    }));
+    expect(html).toContain('最近一条回复');
+    expect(html).toContain('main · Update sidebar');
+    expect(html).not.toContain('合并冲突');
+  });
+
+  it('only shows cached activity for the current turn of an unselected session', () => {
+    const preview = () => renderToStaticMarkup(createElement(SessionPreviewContent, {
+      item: remote, read: () => ({}), isEn: true, running: true, reconnecting: false,
+    }));
+    setCachedRemoteSessionEvents('pc', 'a', [], 1);
+    try {
+      const { events, commands } = peekRemoteSession(session)!;
+      const transcript = foldRemoteEvents(events, 'a');
+      transcript.planSteps = [{ step: 'Checking workspace', status: 'in_progress' }];
+      cachePreparedTranscript('pc', 'a', events, commands, 'previous', transcript);
+      expect(preview()).not.toContain('Checking workspace');
+      cachePreparedTranscript('pc', 'a', events, commands, 'now', transcript);
+      expect(preview()).toContain('Checking workspace');
+    } finally {
+      clearCachedRemoteSessionEvents();
+    }
+  });
+});
 
 function makeStubStore(): OsmatProductStore {
   return {

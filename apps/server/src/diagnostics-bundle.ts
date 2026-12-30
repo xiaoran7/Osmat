@@ -11,7 +11,11 @@
 import { readFileSync } from 'node:fs';
 import { arch, homedir, platform, release } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import type { DesktopHostDoctorReport, LocalMcpServerStatus } from '@osmat/protocol';
+import {
+  redactDiagnosticSecrets,
+  type DesktopHostDoctorReport,
+  type LocalMcpServerStatus,
+} from '@osmat/protocol';
 import type { AgentHubRunnerSidecarManager, DesktopRunnerStatus } from './agenthub-runner-sidecar.js';
 import {
   REDACTED_SECRET_PLACEHOLDER,
@@ -30,6 +34,7 @@ export const OSMAT_DIAGNOSTICS_SCHEMA_VERSION = 1 as const;
 export const MAX_DIAGNOSTICS_ERRORS = 200;
 export const MAX_DIAGNOSTICS_ERROR_MESSAGE_CHARS = 512;
 export const REDACTED_IP_PLACEHOLDER = '[REDACTED_IP]' as const;
+export const REDACTED_HOST_PLACEHOLDER = '[REDACTED_HOST]' as const;
 
 export type DiagnosticErrorLevel = 'warn' | 'error';
 export type DiagnosticErrorSource = 'hub' | 'runner' | 'mcp' | 'host' | 'system';
@@ -163,35 +168,6 @@ export interface DiagnosticsBundleContext {
   signal?: AbortSignal;
 }
 
-const PEM_PRIVATE_KEY_RE =
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)/g;
-const BASIC_AUTH_URL_RE = /((?:https?|wss?):\/\/)(?!\[REDACTED\]@)([^\s/:@]+:[^@\s/]+)@/gi;
-const QUERY_SECRET_RE =
-  /([?&#](?:osmat_token|loopback_token|access_token|refresh_token|id_token|client_secret|api_key|apikey|token|key|secret|password|passwd|auth|authorization|session|code|sig|signature)=)(?!\[REDACTED\])([^&#\s"'<>]+)/gi;
-const AUTH_SCHEME_RE = /\b((?:Bearer|Basic)\s+)(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{6,}/gi;
-const COOKIE_HEADER_RE =
-  /(\b(?:set[-_])?cookie[ \t]*:[ \t]*)(?!\[REDACTED\](?:[ \t]*(?=\r?\n|$))|(?:null|true|false|undefined)[ \t]*(?=[,}\]\r\n]|$)|["'\\])([^\s\r\n][^\r\n]*)/gi;
-const SECRET_KEY_PATTERN =
-  '(?:[A-Za-z0-9_-]{0,32}(?:api[-_]?key|apikey|token|secret|password|passwd|passphrase|private[-_]?key)|(?:proxy[-_])?authorization|(?:set[-_])?cookie|pwd)';
-const DOUBLE_QUOTED_SECRET_KV_RE = new RegExp(
-  `(\\b${SECRET_KEY_PATTERN}\\b["']?\\s*[:=]\\s*")(?!\\[REDACTED\\]|(?:Bearer|Basic)\\s+\\[REDACTED\\])((?:\\\\.|[^"\\\\\\r\\n])+)(")`,
-  'gi',
-);
-const SINGLE_QUOTED_SECRET_KV_RE = new RegExp(
-  `(\\b${SECRET_KEY_PATTERN}\\b["']?\\s*[:=]\\s*')(?!\\[REDACTED\\]|(?:Bearer|Basic)\\s+\\[REDACTED\\])((?:\\\\.|[^'\\\\\\r\\n])+)(')`,
-  'gi',
-);
-const ESCAPED_QUOTED_SECRET_KV_RE = new RegExp(
-  `(\\b${SECRET_KEY_PATTERN}\\b\\\\"\\s*[:=]\\s*\\\\")(?!\\[REDACTED\\]|(?:Bearer|Basic)\\s+\\[REDACTED\\])([^"'\\\\\\r\\n]+)(\\\\")`,
-  'gi',
-);
-const UNQUOTED_SECRET_KV_RE = new RegExp(
-  `(\\b${SECRET_KEY_PATTERN}\\b[ \\t]*[:=][ \\t]*)(?!\\[REDACTED\\]|(?:Bearer|Basic)\\s+|(?:null|true|false|undefined)\\b|["'\\\\])([^\\s"',;}\\]\\)&]{4,})`,
-  'gi',
-);
-const KNOWN_TOKEN_RE =
-  /\b(?:eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|sk-(?:proj-|ant-)?[A-Za-z0-9_-]{8,}|sk_live_[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9_]{12,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]+|tok_[A-Za-z0-9_-]{6,})\b/g;
-
 // RFC 1918 private IPv4 ranges (10/8, 172.16/12, 192.168/16) and Tailscale CGNAT (100.64/10).
 const OCTET = '(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)';
 const PRIVATE_OR_TAILSCALE_IPV4_RE = new RegExp(
@@ -199,8 +175,23 @@ const PRIVATE_OR_TAILSCALE_IPV4_RE = new RegExp(
   'g',
 );
 
-const POSIX_HOME_RE = /(?:^|(?<=[\s"'(=,:]))\/(?:Users|home)\/[^/\s"'<>:;]+(?=[/\\]|$|\s|["'),;:])/g;
-const WIN_HOME_RE = /(?:^|(?<=[\s"'(=,:]))[A-Za-z]:[/\\]Users[/\\][^/\\\s"'<>:;]+(?=[/\\]|$|\s|["'),;:])/gi;
+// Private ULA IPv6 (fc00::/7, including Tailscale fd7a:115c:a1e0::/48) and link-local IPv6 (fe80::/10).
+const PRIVATE_IPV6_FIRST = '(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])';
+const PRIVATE_IPV6_ZONE = '(?:%(?:25)?[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)?';
+const PRIVATE_IPV6_BODY = `${PRIVATE_IPV6_FIRST}(?:(?::[0-9a-f]{1,4}){7}|(?::[0-9a-f]{1,4}){0,6}::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5})?)${PRIVATE_IPV6_ZONE}`;
+const PRIVATE_OR_LINK_LOCAL_IPV6_RE = new RegExp(
+  `\\[${PRIVATE_IPV6_BODY}\\]|(?<![A-Za-z0-9:])${PRIVATE_IPV6_BODY}(?![0-9A-Fa-f]|:[0-9A-Fa-f])`,
+  'gi',
+);
+
+// Tailscale MagicDNS (*.ts.net) and local mDNS (*.local) hostnames.
+const PRIVATE_HOST_RE =
+  /(?<![A-Za-z0-9._-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:ts\.net|local)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/gi;
+
+const POSIX_HOME_RE =
+  /(?:^|(?<=[\s"'(=,:]|file:\/\/(?:localhost)?))\/(?:Users|home)\/[^/\s"'<>:;]+(?=[/\\]|$|\s|["'),;:])/g;
+const WIN_HOME_RE =
+  /(?:^|(?<=[\s"'(=,:]|file:\/\/\/?))[A-Za-z]:([/\\])Users\1(?:[^/\\\s"'<>:;]+(?: +[^/\\\s"'<>:;]+){1,3}(?=\1)|[^/\\\s"'<>:;]+(?=[/\\]|$|\s|["'),;:]))/gi;
 
 const PROTOCOL_VERSION: string = (() => {
   try {
@@ -242,18 +233,10 @@ export function normalizeHomePaths(input: string, userHomeDir = homedir()): stri
 export function redactDiagnosticsText(raw: string, maxLength?: number): string {
   let text = raw.replace(/\r\n?/g, '\n');
   if (!text) return '';
-  text = normalizeHomePaths(text)
-    .replace(PEM_PRIVATE_KEY_RE, REDACTED_SECRET_PLACEHOLDER)
-    .replace(BASIC_AUTH_URL_RE, `$1${REDACTED_SECRET_PLACEHOLDER}@`)
-    .replace(QUERY_SECRET_RE, `$1${REDACTED_SECRET_PLACEHOLDER}`)
-    .replace(AUTH_SCHEME_RE, `$1${REDACTED_SECRET_PLACEHOLDER}`)
-    .replace(COOKIE_HEADER_RE, `$1${REDACTED_SECRET_PLACEHOLDER}`)
-    .replace(ESCAPED_QUOTED_SECRET_KV_RE, `$1${REDACTED_SECRET_PLACEHOLDER}$3`)
-    .replace(DOUBLE_QUOTED_SECRET_KV_RE, `$1${REDACTED_SECRET_PLACEHOLDER}$3`)
-    .replace(SINGLE_QUOTED_SECRET_KV_RE, `$1${REDACTED_SECRET_PLACEHOLDER}$3`)
-    .replace(UNQUOTED_SECRET_KV_RE, `$1${REDACTED_SECRET_PLACEHOLDER}`)
-    .replace(KNOWN_TOKEN_RE, REDACTED_SECRET_PLACEHOLDER)
-    .replace(PRIVATE_OR_TAILSCALE_IPV4_RE, REDACTED_IP_PLACEHOLDER);
+  text = redactDiagnosticSecrets(normalizeHomePaths(text))
+    .replace(PRIVATE_OR_TAILSCALE_IPV4_RE, REDACTED_IP_PLACEHOLDER)
+    .replace(PRIVATE_OR_LINK_LOCAL_IPV6_RE, REDACTED_IP_PLACEHOLDER)
+    .replace(PRIVATE_HOST_RE, REDACTED_HOST_PLACEHOLDER);
 
   if (typeof maxLength === 'number' && maxLength > 0 && text.length > maxLength) {
     const suffix = '…';
@@ -408,16 +391,6 @@ async function buildMcpSummary(ctx: DiagnosticsBundleContext): Promise<Diagnosti
     const servers = snapshot.servers.map(summarizeMcpServer);
     const connectedCount = servers.filter((s) => s.status === 'connected').length;
     const errorCount = servers.filter((s) => s.status === 'error').length;
-    for (const srv of servers) {
-      if (srv.status === 'error' && srv.error) {
-        ctx.errorBuffer?.record({
-          level: 'warn',
-          source: 'mcp',
-          code: srv.errorCode,
-          message: `MCP server "${srv.name}" (${srv.transport}): ${srv.error}`,
-        });
-      }
-    }
     return {
       status: 'ok',
       serverCount: servers.length,
@@ -434,12 +407,6 @@ async function buildMcpSummary(ctx: DiagnosticsBundleContext): Promise<Diagnosti
     };
   } catch (err) {
     const msg = redactDiagnosticsText(err instanceof Error ? err.message : String(err), 256);
-    ctx.errorBuffer?.record({
-      level: 'error',
-      source: 'mcp',
-      code: extractErrorCode(msg),
-      message: `Local MCP status probe failed: ${msg}`,
-    });
     return {
       status: 'unavailable',
       serverCount: null,
@@ -477,14 +444,6 @@ async function buildRunnerSummary(ctx: DiagnosticsBundleContext): Promise<Diagno
   }
   try {
     const status = await ctx.runnerSidecar.getStatus(false);
-    if (status.lastError) {
-      ctx.errorBuffer?.record({
-        level: 'warn',
-        source: 'runner',
-        code: extractErrorCode(status.lastError),
-        message: status.lastError,
-      });
-    }
     return {
       status: status.running ? 'running' : 'unavailable',
       state: status.state,
@@ -506,12 +465,6 @@ async function buildRunnerSummary(ctx: DiagnosticsBundleContext): Promise<Diagno
     };
   } catch (err) {
     const msg = redactDiagnosticsText(err instanceof Error ? err.message : String(err), 256);
-    ctx.errorBuffer?.record({
-      level: 'error',
-      source: 'runner',
-      code: extractErrorCode(msg),
-      message: `Desktop runner status probe failed: ${msg}`,
-    });
     return {
       status: 'unavailable',
       state: null,
@@ -537,13 +490,13 @@ async function buildRunnerSummary(ctx: DiagnosticsBundleContext): Promise<Diagno
 async function buildHostDriverSummary(ctx: DiagnosticsBundleContext): Promise<DiagnosticsHostDriverSummary> {
   try {
     const report: DesktopHostDoctorReport = await ctx.desktopBridge.doctor();
-    if (!report.driverAvailable) {
+    if (!report.ok || !report.driverAvailable) {
       return {
         status: 'unavailable',
         driverAvailable: false,
         platform: report.platform,
-        dpiAwareness: report.dpiAwareness === 'Unavailable' ? null : report.dpiAwareness,
-        integrityLevel: report.integrityLevel === 'Unknown' ? null : report.integrityLevel,
+        dpiAwareness: null,
+        integrityLevel: null,
         floorJobKernelVerified: null,
         antiFlashCloakSupported: null,
         snapLayoutsSupported: null,
@@ -565,12 +518,6 @@ async function buildHostDriverSummary(ctx: DiagnosticsBundleContext): Promise<Di
     };
   } catch (err) {
     const msg = redactDiagnosticsText(err instanceof Error ? err.message : String(err), 256);
-    ctx.errorBuffer?.record({
-      level: 'error',
-      source: 'host',
-      code: extractErrorCode(msg),
-      message: `Desktop host doctor failed: ${msg}`,
-    });
     return {
       status: 'unavailable',
       driverAvailable: false,

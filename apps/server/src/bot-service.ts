@@ -26,6 +26,8 @@ export interface BotHost {
   retargetSchedules(from: string, to: string | null): void;
   /** Conversations keep the memory they started with in their prompt; this makes the next run read it again. */
   refreshPrompt(sessionId: string): void;
+  /** Scrubs any shared workspace dream summary that previously harvested turns from this session. */
+  purgeDreamSession(sessionId: string): void;
 }
 
 /** `MEMORY.md` belongs to the assistant; `USER.md` is the shared one. */
@@ -84,6 +86,7 @@ export class BotService {
     const previous = bot.sessionId ? this.host.session(bot.sessionId) : null;
     if (previous?.running) throw new BotError('这个助手正在运行，请等它结束。');
     const given = this.sessionInput(input);
+    if (bot.sessionId) this.host.purgeDreamSession(bot.sessionId);
     const next = this.host.createSession(bot.name, {
       ...previous?.settings, ...(given.modelId ? { modelId: given.modelId } : {}), ...(given.workspacePath ? { workspacePath: given.workspacePath } : {}),
     });
@@ -102,6 +105,7 @@ export class BotService {
   remove(id: string): void {
     const bot = this.require(id);
     if (bot.sessionId && this.host.session(bot.sessionId)?.running) throw new BotError('这个助手正在运行，请等它结束。');
+    if (bot.sessionId) this.host.purgeDreamSession(bot.sessionId);
     this.bots = this.bots.filter((item) => item !== bot);
     this.save();
     if (bot.sessionId) {

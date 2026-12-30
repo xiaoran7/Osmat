@@ -48,7 +48,7 @@ export function withLocalClaudeEfforts(
       ? { ...model, is_default: true } : model;
     if (readReasoningEfforts(model) || !flags?.has('effort') || !levels?.length) return marked;
     const efforts = levels.filter(level => level !== 'none' && (level !== 'xhigh' || flags.has('xhigh_effort')));
-    if (efforts.length && flags.has('max_effort')) efforts.push('max');
+    if (efforts.length && flags.has('max_effort') && !efforts.includes('max')) efforts.push('max');
     return { ...marked, supported_reasoning_levels: efforts };
   });
   return { ...body, hello: { ...hello, models: { ...models, agents: { ...agents, claude_code: claude } } } };

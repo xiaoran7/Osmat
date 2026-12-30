@@ -166,7 +166,8 @@ export function useProductCommandsState(params: {
     }
     const seq = ++syncSeqRef.current;
     const list = await fetchProductCommands(wsPathRef.current || undefined, signal);
-    if (seq !== syncSeqRef.current || signal?.aborted || !list) return;
+    if (seq !== syncSeqRef.current || signal?.aborted) return;
+    if (!list) return { ok: false };
     setCommands(list);
   }, []);
 

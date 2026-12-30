@@ -3,10 +3,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { SessionTreeEntry, TodoChecklistItem } from '@osmat/protocol';
+import { createOsmatServer, type OsmatServerHandle } from '../src/index.js';
 import { ProductStore } from '../src/product-store.js';
 
 const tempDirs: string[] = [];
 const openStores: ProductStore[] = [];
+const activeServers: OsmatServerHandle[] = [];
 
 function createTempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), 'osmat-branch-todos-'));
@@ -53,7 +55,10 @@ function readAllFourPaths(store: ProductStore, sessionId: string) {
   };
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeServers.length > 0) {
+    await activeServers.pop()!.shutdown().catch(() => {});
+  }
   while (openStores.length > 0) {
     openStores.pop()!.close();
   }
@@ -198,5 +203,156 @@ describe('ProductStore branch todos consistency across fast appends and cold SQL
 
     const summary = store.listSessionSummaries(true).find((s) => s.sessionId === sessionId);
     expect(summary?.todos).toEqual(explicitTodos);
+  });
+
+  it('preserves PATCH /v1/sessions/:id non-empty updates and explicit [] clears across cold and hot reads after SQLite reopen', async () => {
+    const dataDir = createTempDir();
+    const wsDir = createTempDir();
+    const toolTodos: TodoChecklistItem[] = [{ id: 't1', title: 'Tool todo', status: 'in_progress' }];
+    const patchedTodos: TodoChecklistItem[] = [{ id: 't1', title: 'Patched todo', status: 'completed' }];
+
+    const srv1 = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+    activeServers.push(srv1);
+    const { url: url1 } = await srv1.start(0, '127.0.0.1');
+
+    const created = srv1.productStore.createSession({
+      sessionId: 'sess_http_patch_todos',
+      title: 'HTTP Patch Todos',
+      entries: [
+        { id: 'u1', parentId: null, timestamp: '2026-12-28T00:00:00Z', kind: 'user', title: 'User', content: 'start', harnessMode: 'pi-sovereign' },
+        makeTodoWriteEntry('tw1', 'u1', toolTodos, '2026-12-28T00:00:01Z'),
+        { id: 'a1', parentId: 'tw1', timestamp: '2026-12-28T00:00:02Z', kind: 'assistant', title: 'Assistant', content: 'done', harnessMode: 'pi-sovereign' },
+      ],
+    });
+    expect(created.todos).toEqual(toolTodos);
+
+    const patchRes = await fetch(`${url1}/v1/sessions/${created.sessionId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ todos: patchedTodos }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patchJson = (await patchRes.json()) as { ok: boolean; session: { todos: TodoChecklistItem[] } };
+    expect(patchJson.ok).toBe(true);
+    expect(patchJson.session.todos).toEqual(patchedTodos);
+
+    await srv1.productStore.flush();
+    await srv1.shutdown();
+    activeServers.pop();
+
+    // Cold reopen: all read paths return patchedTodos without bumping revision
+    const store2 = openStore(dataDir);
+    const revBefore = store2.getSessionRevision(created.sessionId);
+    const coldSummary = store2.listSessionSummaries(true).find((s) => s.sessionId === created.sessionId);
+    const coldPage = store2.getSessionPage(created.sessionId, { activeBranchOnly: true, tail: true, limit: 10 });
+    const full = store2.getSession(created.sessionId);
+    const listed = store2.listSessions(true).find((s) => s.sessionId === created.sessionId);
+    const hotPage = store2.getSessionPage(created.sessionId, { activeBranchOnly: true, tail: true, limit: 10 });
+    expect(coldSummary?.todos).toEqual(patchedTodos);
+    expect(coldPage?.session.todos).toEqual(patchedTodos);
+    expect(full?.todos).toEqual(patchedTodos);
+    expect(listed?.todos).toEqual(patchedTodos);
+    expect(hotPage?.session.todos).toEqual(patchedTodos);
+    expect(store2.getSessionRevision(created.sessionId)).toBe(revBefore);
+    store2.close();
+    openStores.pop();
+
+    // Explicit empty [] clear via PATCH /v1/sessions/:id persists across reopen
+    const srv2 = createOsmatServer({ port: 0, dataDir, workspaceDir: wsDir, skipAdbProbe: true });
+    activeServers.push(srv2);
+    const { url: url2 } = await srv2.start(0, '127.0.0.1');
+    const clearRes = await fetch(`${url2}/v1/sessions/${created.sessionId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ todos: [] }),
+    });
+    expect(clearRes.status).toBe(200);
+    const clearJson = (await clearRes.json()) as { ok: boolean; session: { todos: TodoChecklistItem[] } };
+    expect(clearJson.ok).toBe(true);
+    expect(clearJson.session.todos).toEqual([]);
+
+    await srv2.productStore.flush();
+    await srv2.shutdown();
+    activeServers.pop();
+
+    const store3 = openStore(dataDir);
+    const cleared = readAllFourPaths(store3, created.sessionId);
+    expect(cleared.summaryTodos).toEqual([]);
+    expect(cleared.firstPageTodos).toEqual([]);
+    expect(cleared.fullTodos).toEqual([]);
+    expect(cleared.hotPageTodos).toEqual([]);
+    expect(store3.listSessions(true).find((s) => s.sessionId === created.sessionId)?.todos).toEqual([]);
+  });
+
+  it('preserves updateSessionTodosFast non-empty updates and explicit [] clears across SQLite reopens', async () => {
+    const dataDir = createTempDir();
+    const toolTodos: TodoChecklistItem[] = [{ id: 't1', title: 'Tool todo', status: 'in_progress' }];
+    const fastTodos: TodoChecklistItem[] = [{ id: 't1', title: 'Fast patched todo', status: 'completed' }];
+
+    const store1 = openStore(dataDir);
+    const created = store1.createSession({
+      sessionId: 'sess_fast_todos',
+      title: 'Fast Todos',
+      entries: [
+        { id: 'u1', parentId: null, timestamp: '2026-12-28T00:05:00Z', kind: 'user', title: 'User', content: 'hi', harnessMode: 'pi-sovereign' },
+        makeTodoWriteEntry('tw1', 'u1', toolTodos, '2026-12-28T00:05:01Z'),
+        { id: 'a1', parentId: 'tw1', timestamp: '2026-12-28T00:05:02Z', kind: 'assistant', title: 'Assistant', content: 'ok', harnessMode: 'pi-sovereign' },
+      ],
+    });
+    store1.updateSessionTodosFast(created.sessionId, fastTodos);
+    await store1.flush();
+    store1.close();
+    openStores.pop();
+
+    const store2 = openStore(dataDir);
+    const revBefore = store2.getSessionRevision(created.sessionId);
+    const afterUpdate = readAllFourPaths(store2, created.sessionId);
+    expect(afterUpdate.summaryTodos).toEqual(fastTodos);
+    expect(afterUpdate.firstPageTodos).toEqual(fastTodos);
+    expect(afterUpdate.fullTodos).toEqual(fastTodos);
+    expect(afterUpdate.hotPageTodos).toEqual(fastTodos);
+    expect(store2.listSessions(true).find((s) => s.sessionId === created.sessionId)?.todos).toEqual(fastTodos);
+    expect(store2.getSessionRevision(created.sessionId)).toBe(revBefore);
+
+    store2.updateSessionTodosFast(created.sessionId, []);
+    await store2.flush();
+    store2.close();
+    openStores.pop();
+
+    const store3 = openStore(dataDir);
+    const afterClear = readAllFourPaths(store3, created.sessionId);
+    expect(afterClear.summaryTodos).toEqual([]);
+    expect(afterClear.firstPageTodos).toEqual([]);
+    expect(afterClear.fullTodos).toEqual([]);
+    expect(afterClear.hotPageTodos).toEqual([]);
+    expect(store3.listSessions(true).find((s) => s.sessionId === created.sessionId)?.todos).toEqual([]);
+  });
+
+  it('retains write-time todo synchronization on createSession, appendSessionEntriesFast, branch switches, and truncateSessionEntries', async () => {
+    const dataDir = createTempDir();
+    const initialTodos: TodoChecklistItem[] = [{ id: 't1', title: 'Initial tool todo', status: 'pending' }];
+    const appendedTodos: TodoChecklistItem[] = [{ id: 't1', title: 'Updated tool todo', status: 'completed' }];
+
+    const store = openStore(dataDir);
+    const created = store.createSession({
+      sessionId: 'sess_write_sync',
+      title: 'Write Sync',
+      entries: [
+        { id: 'u1', parentId: null, timestamp: '2026-12-28T00:10:00Z', kind: 'user', title: 'User', content: 'start', harnessMode: 'pi-sovereign' },
+        makeTodoWriteEntry('tw1', 'u1', initialTodos, '2026-12-28T00:10:01Z'),
+      ],
+    });
+    expect(created.todos).toEqual(initialTodos);
+
+    expect(
+      store.appendSessionEntriesFast(created.sessionId, [
+        makeTodoWriteEntry('tw2', 'tw1', appendedTodos, '2026-12-28T00:10:02Z'),
+      ]),
+    ).toBe(true);
+    expect(store.getSession(created.sessionId)?.todos).toEqual(appendedTodos);
+
+    const truncated = store.truncateSessionEntries(created.sessionId, { beforeEntryId: 'tw1' });
+    expect(truncated?.todos).toEqual([]);
+    expect(store.listSessionSummaries(true).find((s) => s.sessionId === created.sessionId)?.todos).toEqual([]);
   });
 });

@@ -2,6 +2,8 @@ package dev.tanner.osmat.security
 
 import android.content.Context
 import android.content.pm.PackageManager
+import dev.tanner.osmat.keepalive.PhoneWireGenerationParams
+import dev.tanner.osmat.keepalive.WireGenerationParams
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -130,6 +132,9 @@ internal object SessionStoreSupport {
         titleHint: String? = null,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
         allowedTools: List<String>? = null,
+        generationParams: WireGenerationParams? = null,
+        updateGenerationParams: Boolean = false,
+        harnessMode: String? = null,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>> {
         val now = System.currentTimeMillis()
         val mutable = existing.toMutableList()
@@ -174,10 +179,12 @@ internal object SessionStoreSupport {
             messages = trimmedMsgs,
             pinned = current?.pinned ?: false,
             archived = current?.archived ?: false,
-            harnessMode = current?.harnessMode ?: "pi-sovereign",
+            groupId = current?.groupId.orEmpty(),
+            harnessMode = harnessMode?.trim()?.takeIf { it.isNotEmpty() } ?: current?.harnessMode ?: "pi-sovereign",
             executionPlane = current?.executionPlane ?: "phone-direct-api",
             strengthProfile = current?.strengthProfile.orEmpty(),
             effort = current?.effort.orEmpty(),
+            generationParams = if (updateGenerationParams) PhoneWireGenerationParams.normalize(generationParams) else current?.generationParams,
             todos = todos ?: current?.todos.orEmpty(),
             allowedTools = normalizeAllowedTools(current?.allowedTools.orEmpty() + allowedTools.orEmpty()),
         )
@@ -193,6 +200,7 @@ internal object SessionStoreSupport {
         title: String? = null,
         pinned: Boolean? = null,
         archived: Boolean? = null,
+        groupId: String? = null,
         modelId: String? = null,
         harnessMode: String? = null,
         executionPlane: String? = null,
@@ -200,6 +208,8 @@ internal object SessionStoreSupport {
         todos: List<SecureConfigStore.StoredTodoItem>? = null,
         effort: String? = null,
         allowedTools: List<String>? = null,
+        generationParams: WireGenerationParams? = null,
+        updateGenerationParams: Boolean = false,
     ): Pair<SecureConfigStore.StoredSessionRecord, List<SecureConfigStore.StoredSessionRecord>>? {
         val idx = existing.indexOfFirst { it.id == sessionId }
         if (idx < 0) return null
@@ -214,10 +224,12 @@ internal object SessionStoreSupport {
             updatedAt = nextUpdatedAt,
             pinned = pinned ?: base.pinned,
             archived = archived ?: base.archived,
+            groupId = groupId?.trim() ?: base.groupId,
             harnessMode = harnessMode?.trim()?.ifEmpty { base.harnessMode } ?: base.harnessMode,
             executionPlane = executionPlane?.trim()?.ifEmpty { base.executionPlane } ?: base.executionPlane,
             strengthProfile = strengthProfile?.trim() ?: base.strengthProfile,
             effort = effort ?: base.effort,
+            generationParams = if (updateGenerationParams) PhoneWireGenerationParams.normalize(generationParams) else base.generationParams,
             todos = todos ?: base.todos,
             allowedTools = allowedTools?.let(::normalizeAllowedTools) ?: base.allowedTools,
         )
@@ -434,8 +446,10 @@ internal object SessionStoreSupport {
     ): JsonObject = buildJsonObject {
         put("id", record.id); put("sessionId", record.id); put("title", record.title); put("modelId", record.modelId)
         put("createdAt", record.createdAt); put("updatedAt", record.updatedAt); put("pinned", record.pinned); put("archived", record.archived)
+        put("groupId", if (record.groupId.isNotBlank()) JsonPrimitive(record.groupId) else JsonNull)
         put("harnessMode", record.harnessMode); put("executionPlane", record.executionPlane); put("strengthProfile", record.strengthProfile)
         put("effort", record.effort)
+        PhoneWireGenerationParams.normalize(record.generationParams)?.let { put("generationParams", PhoneWireGenerationParams.toJson(it)) }
         put("messageCount", record.messages.size)
         put("todos", buildJsonArray {
             record.todos.forEach { t -> add(buildJsonObject { put("id", t.id); put("title", t.title); put("status", t.status) }) }
@@ -642,7 +656,7 @@ internal object SessionStoreSupport {
                         }
                         refs.add(ProjectedEntryRef(tcEntryId, listOf(legacyTcId, "${baseId}_tc_$tcIdx"), "tool_call", idx, rawTcId))
                         if (collectJson != null) {
-                            val status = if (errorByCallId?.get(rawTcId) == true) "failed" else "completed"
+                            val status = if (errorByCallId?.get(rawTcId) == false) "completed" else "failed"
                             val parentSnap = prevEntryId
                             collectJson.add(buildJsonObject {
                                 put("id", tcEntryId)

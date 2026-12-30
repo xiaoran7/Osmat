@@ -364,4 +364,154 @@ describe('Osmat Product Invariants & Anti-Regression Guardrails', () => {
     expect(darkInkRule).toContain('color: var(--remote-ink, #121821);');
     expect(darkInkRule).not.toContain('!important');
   });
+
+  it('keeps header and session actions menu stacked above workspace overlays and below global sheets/modals', () => {
+    const extractBlock = (css: string, pattern: RegExp, label: string): string => {
+      const m = css.match(pattern);
+      expect(m, `missing CSS rule for ${label}`).not.toBeNull();
+      return m![1] ?? m![0];
+    };
+    const parseZIndex = (block: string, label: string): number => {
+      expect(block, `${label} must not use !important`).not.toContain('!important');
+      const m = block.match(/\bz-index:\s*(\d+)\s*;/);
+      expect(m, `missing numeric z-index in ${label}`).not.toBeNull();
+      return Number(m![1]);
+    };
+
+    const remoteShellCss = readRepoFile('apps/web/src/styles/remote-shell.css');
+    const sidechatCss = readRepoFile('apps/web/src/styles/sidechat.css');
+    const productV2Css = readRepoFile('apps/web/src/styles/product-v2.css');
+    const contextSidebarCss = readRepoFile('apps/web/src/styles/context-sidebar.css');
+    const remoteModalsCss = readRepoFile('apps/web/src/styles/remote-modals.css');
+
+    const headerBlock = extractBlock(
+      remoteShellCss,
+      /\.remote-main\s*>\s*header\s*\{([^}]*)\}/,
+      '.remote-main > header',
+    );
+    expect(headerBlock).toMatch(/\bposition:\s*relative\s*;/);
+    const headerZ = parseZIndex(headerBlock, '.remote-main > header');
+
+    const findBarZ = parseZIndex(
+      extractBlock(productV2Css, /\.timeline-find-bar-slot\s*\{([^}]*)\}/, '.timeline-find-bar-slot'),
+      '.timeline-find-bar-slot',
+    );
+    const desktopSidebarZ = parseZIndex(
+      extractBlock(contextSidebarCss, /\.osmat-context-sidebar\s*\{([^}]*)\}/, 'desktop .osmat-context-sidebar'),
+      'desktop .osmat-context-sidebar',
+    );
+    const resizerZ = parseZIndex(
+      extractBlock(contextSidebarCss, /\.context-sidebar-resizer\s*\{([^}]*)\}/, '.context-sidebar-resizer'),
+      '.context-sidebar-resizer',
+    );
+    const tabletMediaBlock = extractBlock(
+      contextSidebarCss,
+      /@media\s*\(max-width:\s*1120px\)\s*and\s*\(min-width:\s*701px\)\s*\{([\s\S]*?)\n\}/,
+      'tablet context-sidebar media query',
+    );
+    const tabletBackdropZ = parseZIndex(
+      extractBlock(
+        tabletMediaBlock,
+        /\.remote-workspace-split\s*>\s*\.remote-drawer-backdrop\s*\{([^}]*)\}/,
+        'tablet .remote-workspace-split > .remote-drawer-backdrop',
+      ),
+      'tablet .remote-workspace-split > .remote-drawer-backdrop',
+    );
+    const tabletSidebarZ = parseZIndex(
+      extractBlock(tabletMediaBlock, /\.osmat-context-sidebar\s*\{([^}]*)\}/, 'tablet .osmat-context-sidebar'),
+      'tablet .osmat-context-sidebar',
+    );
+
+    const mobileBackdropZ = parseZIndex(
+      extractBlock(remoteShellCss, /\.remote-drawer-backdrop\s*\{([^}]*)\}/, 'mobile .remote-drawer-backdrop'),
+      'mobile .remote-drawer-backdrop',
+    );
+    const mobileSheetZ = parseZIndex(
+      extractBlock(
+        contextSidebarCss,
+        /\.osmat-context-sidebar\.is-mobile-sheet\s*\{([^}]*)\}/,
+        '.osmat-context-sidebar.is-mobile-sheet',
+      ),
+      '.osmat-context-sidebar.is-mobile-sheet',
+    );
+    const settingsPageZ = parseZIndex(
+      extractBlock(remoteModalsCss, /\.settings-page\s*\{([^}]*)\}/, '.settings-page'),
+      '.settings-page',
+    );
+    const sheetBackdropZ = parseZIndex(
+      extractBlock(remoteModalsCss, /\.ht-sheet-backdrop\s*\{([^}]*)\}/, '.ht-sheet-backdrop'),
+      '.ht-sheet-backdrop',
+    );
+
+    expect(headerZ).toBeGreaterThan(findBarZ);
+    expect(headerZ).toBeGreaterThan(desktopSidebarZ);
+    expect(headerZ).toBeGreaterThan(resizerZ);
+    expect(headerZ).toBeGreaterThan(tabletBackdropZ);
+    expect(headerZ).toBeGreaterThan(tabletSidebarZ);
+
+    expect(headerZ).toBeLessThan(mobileBackdropZ);
+    expect(headerZ).toBeLessThan(mobileSheetZ);
+    expect(headerZ).toBeLessThan(settingsPageZ);
+    expect(headerZ).toBeLessThan(sheetBackdropZ);
+
+    const actionsMenuBlock = extractBlock(
+      sidechatCss,
+      /\.session-actions-menu\s*\{([^}]*)\}/,
+      '.session-actions-menu',
+    );
+    const actionsMenuZ = parseZIndex(actionsMenuBlock, '.session-actions-menu');
+    expect(actionsMenuZ).toBeGreaterThanOrEqual(80);
+
+    const stylesDir = resolve(REPO_ROOT, 'apps/web/src/styles');
+    let totalImportant = 0;
+    for (const file of readdirSync(stylesDir)) {
+      if (!file.endsWith('.css')) continue;
+      totalImportant += (readFileSync(resolve(stylesDir, file), 'utf8').match(/!important/g) ?? []).length;
+    }
+    expect(totalImportant).toBeLessThanOrEqual(90);
+  });
+
+  it('defines all SettingsLoadingShell layout classes in eager workbench stylesheets', () => {
+    const shellSource = readRepoFile('apps/web/src/components/SettingsLoadingShell.tsx');
+    const renderedLayoutClasses = Array.from(
+      new Set(
+        Array.from(shellSource.matchAll(/className="([^"]+)"/g))
+          .flatMap((m) => m[1]!.split(/\s+/))
+          .filter((cls) => cls && cls !== 'osmat-skeleton-card'),
+      ),
+    );
+    expect(renderedLayoutClasses).toEqual(
+      expect.arrayContaining([
+        'settings-page',
+        'ht-settings-header',
+        'ht-settings-header-inner',
+        'settings-md-body',
+        'settings-md-nav',
+        'settings-nav-group',
+        'settings-md-detail',
+        'settings-md-detail-inner',
+      ]),
+    );
+
+    const workbenchStylesTs = readRepoFile('apps/web/src/styles/workbenchStyles.ts');
+    const importedCssFiles = Array.from(workbenchStylesTs.matchAll(/import\s+['"]\.\/([^'"]+\.css)['"]/g)).map(
+      (m) => m[1]!,
+    );
+    expect(importedCssFiles.length).toBeGreaterThan(0);
+
+    const eagerWorkbenchCss = importedCssFiles
+      .map((file) => readRepoFile(`apps/web/src/styles/${file}`))
+      .join('\n')
+      .replace(/\/\*[\s\S]*?\*\//g, '');
+
+    for (const cls of renderedLayoutClasses) {
+      const ruleRe = new RegExp(`\\.${cls}(?![a-zA-Z0-9_-])[^{]*\\{`);
+      expect(eagerWorkbenchCss, `Class .${cls} must be defined in workbenchStyles.ts CSS`).toMatch(ruleRe);
+    }
+
+    const remoteModalsCss = readRepoFile('apps/web/src/styles/remote-modals.css').replace(/\/\*[\s\S]*?\*\//g, '');
+    expect(remoteModalsCss).toMatch(/\.settings-md-body\s*\{[^}]*display:\s*flex;/s);
+    expect(remoteModalsCss).toMatch(/\.settings-md-nav\s*\{[^}]*width:\s*248px;/s);
+    expect(remoteModalsCss).toMatch(/\.settings-md-detail-inner\s*\{[^}]*max-width:\s*688px;[^}]*margin:\s*0 auto;/s);
+  });
 });

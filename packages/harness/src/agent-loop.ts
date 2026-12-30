@@ -1,72 +1,33 @@
 import {
-  accumulateUsage,
-  commitStagedCompaction,
-  contextMeter,
-  estimateThresholdContextTokens,
-  evaluateContextCheckpointCall,
-  hasUsageMetrics,
-  prepareCheckpoint,
-  recoverContextOverflow,
-  type CheckpointRequest,
-  type StagedCheckpoint,
+  accumulateUsage, commitStagedCompaction, contextMeter, estimateThresholdContextTokens,
+  evaluateContextCheckpointCall, hasUsageMetrics, prepareCheckpoint, recoverContextOverflow,
+  type CheckpointRequest, type StagedCheckpoint,
 } from './agent-context.js';
 import {
-  classifyRunError,
-  resolveBranchTodos,
-  type DagNodeState,
-  type FileCheckpointRecord,
-  type LiveAgentLoopOptions,
-  type LiveAgentLoopResult,
-  type ModelDescriptor,
-  type SessionTreeEntry,
-  type TodoChecklistItem,
-  type WireConversationMessage,
-  type WireImageAttachment,
-  type WireProtocol,
-  type WireTokenUsage,
-  type WireToolCall,
-  type WireUserMessage,
+  classifyRunError, resolveBranchTodos, type DagNodeState, type FileCheckpointRecord,
+  type LiveAgentLoopOptions, type LiveAgentLoopResult, type ModelDescriptor, type SessionTreeEntry,
+  type TodoChecklistItem, type WireConversationMessage, type WireImageAttachment,
+  type WireProtocol, type WireTokenUsage, type WireToolCall, type WireUserMessage,
 } from '@osmat/protocol';
-import { resolveEscalatedEffort } from './adaptive-router.js';
 import { resolvePermissionPolicy } from './agent-loop-approval.js';
 import {
-  ABORTED_LOOP_MESSAGE,
-  buildEarlyAbortedLoopResult,
-  buildToolExchangeRecords,
-  formatWirePromptContent,
-  mergeLoopHostHandlers,
-  normalizeSteerMessagesForWire,
-  rehydratePriorReadState,
-  resolveEffectiveLeafId,
-  seedPriorMessages,
+  ABORTED_LOOP_MESSAGE, buildEarlyAbortedLoopResult, buildToolExchangeRecords,
+  formatWirePromptContent, mergeLoopHostHandlers, normalizeSteerMessagesForWire,
+  rehydratePriorReadState, resolveEffectiveLeafId, seedPriorMessages,
 } from './agent-loop-helpers.js';
+import { createLoopHooks, flushDeferredPostToolNotes } from './agent-loop-hooks.js';
 import {
-  executeDelegatedSubagentForLoop,
-  parseManualCompactSlashCommand,
-  planConcurrentReadonlySubagents,
-  runOmoDagPreludeForLoop,
-  type PrefetchedSubagentMap,
+  applyWave2ModelTransition, executeDelegatedSubagentForLoop, parseManualCompactSlashCommand,
+  planConcurrentReadonlySubagents, runOmoDagPreludeForLoop, type PrefetchedSubagentMap,
 } from './agent-loop-subagents.js';
 import { executeProgressiveToolSearch, gateAndActivateToolCall, initializeLoopToolSurface, settleAbortedToolCall } from './agent-loop-tool-surface.js';
 import {
-  buildRunErrorSseEvent,
-  buildRunStartSseEvent,
-  buildToolEndSseEvent,
-  consumePrefetchedToolEntry,
-  createEntryIdAllocator,
-  drainPrefetchedBatch,
-  emitToolStartForLoop,
-  evaluatePostTurnCompletionGuards,
-  evaluateRepeatCallStep,
-  executeExtraToolSafely,
-  handlePostToolApprovalPause,
-  planConcurrentReadonlyPrefetch,
-  recordAssistantTurn,
-  recordInterruptedAssistantTurn,
-  recordOutcomeCheckpoints,
-  skipRemainingBatchToolCalls,
-  type PostTurnGuardState,
-  type PrefetchedToolMap,
+  buildRunErrorSseEvent, buildRunStartSseEvent, buildToolEndSseEvent, consumePrefetchedToolEntry,
+  createEntryIdAllocator, drainPrefetchedBatch, emitToolStartForLoop, evaluatePostTurnCompletionGuards,
+  evaluateRepeatCallStep, executeExtraToolSafely, handlePostToolApprovalPause,
+  planConcurrentReadonlyPrefetch, recordAssistantTurn, recordInterruptedAssistantTurn,
+  recordOutcomeCheckpoints, rejectTruncatedToolCalls, skipRemainingBatchToolCalls,
+  type PostTurnGuardState, type PrefetchedToolMap,
 } from './agent-loop-turn-helpers.js';
 import { dispatchWorkspaceOrCodemodeTool } from './agent-tools.js';
 import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
@@ -94,6 +55,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   }
 
   let activeModel: ModelDescriptor = options.model;
+  let activeDecision = decision;
   let activeEffort = decision.recommendedEffort;
   const subagentDepth = options.subagentDepth ?? 0;
   const maxTurns = Math.max(1, options.maxTurns ?? (subagentDepth > 0 ? 10 : 8));
@@ -155,14 +117,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   };
   const branchSlot = createBranchPromptSlotTracker({ promptCache, sessionId, entries, startLeafId: lastEntryId });
   const resolveSystemPrompt = (detachOnMiss = false) => branchSlot.resolvePrompt({
-    model: activeModel, decision, diy, strengthProfile: options.strengthProfile, permissionPolicy,
+    model: activeModel, decision: activeDecision, diy, strengthProfile: options.strengthProfile, permissionPolicy,
     capabilities: options.hostCapabilities ?? { platform: 'browser', workspaceRoot: workspace.rootDir },
     agentsMdContent: options.agentsMdContent, skills: frozenSkills, memory: frozenMemory,
     startInstruction: options.startInstruction, activeToolNames: currentToolNames(), toolSchemas: activeTools,
     registeredTools: [...activeTools, ...deferredToolPool.filter((t) => !toolSchemaMap.has(t.name))], conversationDate: options.conversationDate,
   }, detachOnMiss ? { entries, currentLeafId: lastEntryId } : undefined);
 
-  const allowImages = !decision.enabledGuards.includes('multimodal-context-firewall');
+  let allowImages = !activeDecision.enabledGuards.includes('multimodal-context-firewall');
   const hasUserImages = Boolean(images?.length);
   const validUserImages = hasUserImages && allowImages ? images : undefined;
   const userDocs = documents?.length ? documents : undefined;
@@ -247,6 +209,11 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
   const pendingCallEntryIds = new Map<string, string>();
   const lastToolResultMeta = new Map<string, { entryId: string; tokenEstimate?: number }>();
+  let lastExecutedTool: { status: 'completed' | 'blocked' | 'failed'; content: string; isError: boolean } | null = null;
+
+  const hooks = createLoopHooks({
+    hookRunner: options.hookRunner, sessionId, runId: options.runId, workspaceRoot: workspace.rootDir, signal, appendEntry,
+  });
 
   const emitToolExchange = (
     call: WireToolCall,
@@ -256,6 +223,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     diffStat?: { additions: number; deletions: number; patch?: string },
     toolImages?: WireImageAttachment[],
   ): void => {
+    lastExecutedTool = { status, content, isError };
     const { callEntry, resultEntry, wireMessage } = buildToolExchangeRecords({
       call, status, content, isError, allowImages, diffStat, toolImages,
     });
@@ -310,7 +278,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     prepareCheckpoint({
       request, entries, leaf: lastEntryId, messages: baselineMessages, system: activePrompt.systemBlocks, tools: activeTools, protocol: protocolUsed,
       currentPromptId: currentPrompt.id, currentPrompt: wirePromptContent,
-      keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: decision.enabledGuards,
+      keepRecentTokens: options.keepRecentTokens, readFiles: readFilesSet, todos, constraints: activeDecision.enabledGuards,
       modifiedFiles: [...new Set([...priorModifiedPaths, ...workspaceFilesModified])],
     });
   const commitCompaction = (staged: StagedCheckpoint) =>
@@ -420,17 +388,22 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       liveDagNodes = dagOut.nodes;
       if (dagOut.wirePromptContent) wirePromptContent = dagOut.wirePromptContent;
       if (dagOut.modelChanged) {
-        activeModel = dagOut.activeModel;
-        activeEffort = resolveEscalatedEffort(activeModel, activeEffort, decision.resolvedMode);
-        resolvedModel = activeModel.id;
-        resolvedProvider = activeModel.provider;
-        protocolUsed = activeModel.preferredWireApi;
-        branchSlot.detachForPromptChange(entries, lastEntryId);
+        const next = applyWave2ModelTransition({
+          options, nextModel: dagOut.activeModel, activeDecision, activeEffort, allowImages,
+          contextBrief: dagOut.contextBrief, messages, branchSlot, entries, lastEntryId,
+        });
+        ({ activeModel, activeDecision, activeEffort, allowImages, resolvedModel, resolvedProvider, protocolUsed } = next);
+        if (next.wirePromptContent !== undefined) wirePromptContent = next.wirePromptContent;
         const refreshed = resolveSystemPrompt();
         activePrompt = refreshed.prompt;
         if (!refreshed.fromCache) onLoopEvent?.({ type: 'prompt_compiled', sessionId, prompt: activePrompt, fromCache: false });
       }
     }
+  }
+
+  if (subagentDepth === 0) {
+    await hooks.onTaskStart(prompt, messages);
+    if (signal?.aborted) return finishAborted(0);
   }
 
   let wireTools = activeTools.slice();
@@ -550,21 +523,26 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     if (turnRes.toolCalls.length === 0) {
       if (turn < maxTurns && applyPendingSteerMessages(turn)) continue;
       if (evaluatePostTurnCompletionGuards({
-        decision, turn, maxTurns, turnText: turnRes.text, entries, activeLeafId: lastEntryId,
+        decision: activeDecision, turn, maxTurns, turnText: turnRes.text, entries, activeLeafId: lastEntryId,
         assistantEntry, workspaceFilesModified, todos, state: postTurnGuardState,
         recordGuard, appendEntry, messages,
       })) {
         continue;
+      }
+      if (subagentDepth === 0) {
+        await hooks.onTaskComplete(prompt, turnsExecuted, workspaceFilesModified, true);
       }
       finalizeLiveDag('completed', assistantEntry);
       emitRunDone(turnsExecuted);
       return buildResult(true, true);
     }
 
+    const emitToolStart = (c: WireToolCall) => emitToolStartForLoop({ sessionId, turn, call: c, allocateEntryId, pendingCallEntryIds, onLoopEvent });
+    const emitTurnToolEnd = (c: WireToolCall, st: 'completed' | 'blocked' | 'failed', err: boolean, msg: string, startedMs: number) => emitToolEnd(turn, c, st, err, msg, startedMs);
     if (turnRes.stopReason === 'length') {
       recordGuard('truncated-tool-reject');
       const rejectMsg = '[GUARD:truncated-tool-reject] Model hit max_tokens while emitting tool arguments; tool execution rejected to prevent corrupted edits. Split the change into smaller steps.';
-      for (const call of turnRes.toolCalls) emitToolExchange(call, 'blocked', rejectMsg, true);
+      rejectTruncatedToolCalls({ toolCalls: turnRes.toolCalls, rejectMsg, emitToolStart, emitToolExchange, emitToolEnd: emitTurnToolEnd });
       if (turn < maxTurns) applyPendingSteerMessages(turn);
       continue;
     }
@@ -577,11 +555,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
     const prefetchedSubagents: PrefetchedSubagentMap = new Map();
     const consumedToolIndices = new Set<number>();
     const consumedSubagentIndices = new Set<number>();
-    const emitToolStart = (c: WireToolCall) => emitToolStartForLoop({ sessionId, turn, call: c, allocateEntryId, pendingCallEntryIds, onLoopEvent });
     const skipRemaining = (fromIndex: number, reason: string, isError: boolean) =>
       skipRemainingBatchToolCalls({
         toolCalls: turnRes.toolCalls, fromIndex, reason, isError, prefetchedByIndex, prefetchedSubagents,
-        emitToolStart, emitToolExchange, emitToolEnd: (c, st, err, msg, startedMs) => emitToolEnd(turn, c, st, err, msg, startedMs),
+        emitToolStart, emitToolExchange, emitToolEnd: emitTurnToolEnd,
       });
     const batchAbort = new AbortController();
     if (signal?.aborted) batchAbort.abort();
@@ -593,22 +570,25 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       if (signal?.aborted) break;
       const call = turnRes.toolCalls[callIdx]!;
 
-      const prefetch = {
-        callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision, permissionPolicy,
-        autoApprove: options.autoApprove, sessionAllowedTools,
-        lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
-      };
-      planConcurrentReadonlyPrefetch({
-        ...prefetch, prefetchedByIndex, hasCatchAllExtraExecutor, extraToolNames,
-        workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath, sessionId,
-        nextCheckpointId,
-        hostHandlers, memoryStore, skillsRegistry,
-      });
+      const subParentOptions = activeModel === options.model && activeDecision === decision ? options : { ...options, model: activeModel, decision: activeDecision };
+      if (!options.hookRunner) {
+        const prefetch = {
+          callIdx, toolCalls: turnRes.toolCalls, toolSchemaMap, deferredToolPool, decision: activeDecision, permissionPolicy,
+          autoApprove: options.autoApprove, sessionAllowedTools, getSessionAllowedTools: options.getSessionAllowedTools,
+          lastCallName, lastCallSig, lastCallInput, consecutiveRepeats, signal: batchAbort.signal,
+        };
+        planConcurrentReadonlyPrefetch({
+          ...prefetch, prefetchedByIndex, hasCatchAllExtraExecutor, extraToolNames,
+          workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath, sessionId,
+          nextCheckpointId,
+          hostHandlers, memoryStore, skillsRegistry,
+        });
 
-      planConcurrentReadonlySubagents({
-        ...prefetch, prefetchedSubagents, parentOptions: activeModel === options.model ? options : { ...options, model: activeModel }, parentHostHandlers: hostHandlers,
-        subagentDepth, maxTurns, runLoop: runAdaptiveAgentLoop,
-      });
+        planConcurrentReadonlySubagents({
+          ...prefetch, prefetchedSubagents, parentOptions: subParentOptions, parentHostHandlers: hostHandlers,
+          subagentDepth, maxTurns, runLoop: runAdaptiveAgentLoop,
+        });
+      }
 
       const prefetchedEntry = prefetchedByIndex.get(callIdx);
       const prefetchedSub = prefetchedSubagents.get(callIdx);
@@ -616,7 +596,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       const toolCallEntryId = emitToolStart(call);
 
       const repeatCheck = evaluateRepeatCallStep({
-        call, lastCallName, lastCallInput, lastCallSig, consecutiveRepeats, enabledGuards: decision.enabledGuards,
+        call, lastCallName, lastCallInput, lastCallSig, consecutiveRepeats, enabledGuards: activeDecision.enabledGuards,
       });
       consecutiveRepeats = repeatCheck.candidateRepeats;
       lastCallName = call.name;
@@ -644,6 +624,14 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       if (signal?.aborted || gateOutcome === 'aborted') break;
       if (gateOutcome === 'skip') continue;
 
+      const preHookOutcome = await hooks.onPreToolUse(
+        call, deferredPostToolNotes, emitToolExchange,
+        (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
+      );
+      if (preHookOutcome === 'aborted' || signal?.aborted) break;
+      if (preHookOutcome === 'blocked') continue;
+
+      lastExecutedTool = null;
       let pauseForApproval: { code: string; reason: string } | undefined;
       if (call.name === 'tool_search') {
         const payload = executeProgressiveToolSearch({
@@ -662,7 +650,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       } else if (call.name === 'delegate_subagent') {
         const sub = await executeDelegatedSubagentForLoop({
           call, callIdx, prefetchedSub, consumedSubagentIndices,
-          parentOptions: activeModel === options.model ? options : { ...options, model: activeModel }, parentHostHandlers: hostHandlers, parentTurnId: activeTurnId,
+          parentOptions: subParentOptions, parentHostHandlers: hostHandlers, parentTurnId: activeTurnId,
           sessionAllowedTools, subagentDepth, maxTurns, runLoop: runAdaptiveAgentLoop,
           lastKnownContentByPath, readTokensByPath, totalUsage,
           recordModified, recordGuard, checkpoints, appendEntry,
@@ -700,7 +688,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
             });
           } else {
             outcome = await dispatchWorkspaceOrCodemodeTool({
-              call, decision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
+              call, decision: activeDecision, workspace, codemodeRunner, readTokensByPath, lastKnownContentByPath,
               sessionId, turnId: activeTurnId, entryId: toolCallEntryId, nextCheckpointId,
               hostHandlers, memoryStore, skillsRegistry, signal,
               onShellOutputDelta: (stream, delta) => {
@@ -734,6 +722,10 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
 
           pauseForApproval = outcome.pauseForApproval;
         }
+      }
+
+      if (lastExecutedTool && !signal?.aborted) {
+        await hooks.onPostToolUse(call, lastExecutedTool, Math.max(0, Date.now() - toolStartMs), deferredPostToolNotes);
       }
 
       if (pauseForApproval) {
@@ -781,10 +773,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       return buildResult(true, true, undefined, pausedResult);
     }
 
-    for (const note of deferredPostToolNotes) {
-      appendEntry({ kind: 'user', title: 'Owner Approval Note', content: note });
-      messages.push({ role: 'user', content: note });
-    }
+    flushDeferredPostToolNotes(deferredPostToolNotes, appendEntry, messages);
     if (signal?.aborted) return finishAborted(turn);
 
     if (pendingCheckpoint) compact(pendingCheckpoint);

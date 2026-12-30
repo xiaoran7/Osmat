@@ -38,15 +38,19 @@ class AndroidCrossDeviceReceiptParserTest {
     private fun gatewayOk(bodyJson: String, status: Int = 200) =
         AgentHubGatewayClient.GatewayCallResult(ok = true, status = status, bodyJson = bodyJson)
 
-    private fun parse(res: AgentHubGatewayClient.GatewayCallResult, cmdId: String = "cmd-1") =
-        AndroidCrossDeviceReceiptParser.parseCommandReceipt(
-            res = res,
-            json = json,
-            runnerId = "pc-1",
-            hubId = "hub-1",
-            cmdId = cmdId,
-            cursor = 17L,
-        )
+    private fun parse(
+        res: AgentHubGatewayClient.GatewayCallResult,
+        cmdId: String = "cmd-1",
+        workspaceId: String? = null,
+    ) = AndroidCrossDeviceReceiptParser.parseCommandReceipt(
+        res = res,
+        json = json,
+        runnerId = "pc-1",
+        hubId = "hub-1",
+        cmdId = cmdId,
+        cursor = 17L,
+        workspaceId = workspaceId,
+    )
 
     private fun startMockHub(
         handler: (method: String, target: String, body: String) -> Pair<Int, String>,
@@ -278,7 +282,7 @@ class AndroidCrossDeviceReceiptParserTest {
                           "hello": {
                             "device_name": "ReceiptBox",
                             "host_generation": "hg-7",
-                            "workspaces": ["ws-main"]
+                            "workspaces": ["ws-main-0123456789abcdef"]
                           }
                         }
                       ],
@@ -425,9 +429,83 @@ class AndroidCrossDeviceReceiptParserTest {
             assertEquals(false, objMismatch["ok"]?.jsonPrimitive?.booleanOrNull)
             assertEquals("indeterminate", objMismatch["status"]?.jsonPrimitive?.contentOrNull)
             assertEquals("COMMAND_OUTCOME_UNKNOWN", objMismatch["code"]?.jsonPrimitive?.contentOrNull)
+
+            // dispatch_session (new session) -> includes resolved workspaceId in receipt payload
+            val (stNewDispatch, objNewDispatch) = invoke(
+                buildJsonObject {
+                    put("runnerId", "pc-1")
+                    put("action", "dispatch_session")
+                    put("workspacePath", "ws-main-0123456789abcdef")
+                    put("prompt", "start fresh task")
+                },
+            )
+            assertEquals(200, stNewDispatch)
+            assertEquals(true, objNewDispatch["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("accepted", objNewDispatch["status"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-main-0123456789abcdef", objNewDispatch["workspaceId"]?.jsonPrimitive?.contentOrNull)
         } finally {
             stopServer()
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun normalizesCancelledCanceledAndMixedCaseReceiptsWithWorkspaceIdParity() {
+        // 1. cancelled / canceled / mixed-case -> terminal status="cancelled", default code="command_cancelled", HTTP 400
+        for (rawStatus in listOf("cancelled", "canceled", "CANCELLED", "CANCELED", "Cancelled", "Canceled")) {
+            val out = parse(
+                gatewayOk("""{"ok":true,"receipt":{"status":"$rawStatus","client_cmd_id":"cmd-1"}}"""),
+                workspaceId = "ws-alpha",
+            )
+            assertFalse("Status $rawStatus must be terminal failure", out.ok)
+            assertEquals(400, out.httpStatus)
+            val obj = json.parseToJsonElement(out.bodyJson).jsonObject
+            assertEquals(false, obj["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("cancelled", obj["status"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("command_cancelled", obj["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("command_cancelled", obj["message"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("ws-alpha", obj["workspaceId"]?.jsonPrimitive?.contentOrNull)
+        }
+
+        // 2. cancelled with conflict code -> HTTP 409; explicit code/message preserved
+        val cancelConflict = parse(
+            gatewayOk("""{"ok":true,"receipt":{"status":"CANCELED","code":"TURN_NOT_ACTIVE","message":"Already stopped"}}"""),
+        )
+        assertFalse(cancelConflict.ok)
+        assertEquals(409, cancelConflict.httpStatus)
+        val cancelConflictObj = json.parseToJsonElement(cancelConflict.bodyJson).jsonObject
+        assertEquals("cancelled", cancelConflictObj["status"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("TURN_NOT_ACTIVE", cancelConflictObj["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("Already stopped", cancelConflictObj["message"]?.jsonPrimitive?.contentOrNull)
+        assertNull(cancelConflictObj["workspaceId"])
+
+        // 3. Mixed-case success and terminal failure statuses normalize to lowercase
+        val accepted = parse(gatewayOk("""{"ok":true,"receipt":{"status":"Accepted"}}"""), workspaceId = "  ws-beta  ")
+        assertTrue(accepted.ok)
+        assertEquals(200, accepted.httpStatus)
+        val acceptedObj = json.parseToJsonElement(accepted.bodyJson).jsonObject
+        assertEquals("accepted", acceptedObj["status"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("ws-beta", acceptedObj["workspaceId"]?.jsonPrimitive?.contentOrNull)
+
+        val queued = parse(gatewayOk("""{"ok":true,"receipt":{"status":"Queued","client_cmd_id":"cmd-1"}}"""), workspaceId = "   ")
+        assertTrue(queued.ok)
+        val queuedObj = json.parseToJsonElement(queued.bodyJson).jsonObject
+        assertEquals("queued", queuedObj["status"]?.jsonPrimitive?.contentOrNull)
+        assertNull("Blank workspaceId must be omitted", queuedObj["workspaceId"])
+
+        val failed = parse(gatewayOk("""{"ok":true,"receipt":{"status":"FAILED"}}"""))
+        assertFalse(failed.ok)
+        assertEquals(400, failed.httpStatus)
+        val failedObj = json.parseToJsonElement(failed.bodyJson).jsonObject
+        assertEquals("failed", failedObj["status"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("command_failed", failedObj["code"]?.jsonPrimitive?.contentOrNull)
+
+        val indet = parse(gatewayOk("""{"ok":true,"receipt":{"status":"INDETERMINATE"}}"""), workspaceId = "ws-gamma")
+        assertFalse(indet.ok)
+        assertNull(indet.httpStatus)
+        val indetObj = json.parseToJsonElement(indet.bodyJson).jsonObject
+        assertEquals("indeterminate", indetObj["status"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("COMMAND_OUTCOME_UNKNOWN", indetObj["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals("ws-gamma", indetObj["workspaceId"]?.jsonPrimitive?.contentOrNull)
     }
 }

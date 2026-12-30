@@ -11,6 +11,7 @@ import type {
   HarnessMode,
   ModelDescriptor,
   ModelStrengthProfile,
+  PermissionPolicy,
   PersistentChatSession,
   ProductHostCapabilities,
   SkillDocument,
@@ -29,6 +30,7 @@ export interface UseCompiledPromptSyncParams {
   strengthProfile: ModelStrengthProfile;
   selectedWorkspacePath: string;
   harnessMode: HarnessMode;
+  permissionPolicy?: PermissionPolicy | null;
   executionPlane: ExecutionPlane;
   startInstruction: string;
   memory: DeclarativeMemoryState;
@@ -59,6 +61,7 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
     strengthProfile,
     selectedWorkspacePath,
     harnessMode,
+    permissionPolicy,
     executionPlane,
     startInstruction,
     memory,
@@ -97,6 +100,7 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
         strengthProfile,
         workspacePath: selectedWorkspacePath || undefined,
         harnessMode,
+        ...(permissionPolicy ? { permissionPolicy } : {}),
         executionPlane,
         startInstruction,
         memory,
@@ -112,6 +116,7 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
             modelId: selectedModelId,
             strengthProfile,
             harnessMode,
+            permissionPolicy,
             executionPlane,
             workspacePath: selectedWorkspacePath || undefined,
           }),
@@ -124,6 +129,7 @@ export function useCompiledPromptSync(params: UseCompiledPromptSyncParams): UseC
       strengthProfile,
       selectedWorkspacePath,
       harnessMode,
+      permissionPolicy,
       executionPlane,
       startInstruction,
       memory,

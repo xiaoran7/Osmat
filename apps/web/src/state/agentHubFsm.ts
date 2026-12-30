@@ -9,6 +9,7 @@
 import { matchesPromptReceipt, type ExtractedRemoteCommandReceipt } from '../lib/remoteCommandReconcile';
 import { promptWithFiles, restorePromptImages, sentImages } from './remotePromptImages';
 import { codexDisplayItem } from '../lib/codexTranscript';
+import { isCommittedRemoteReceiptStatus } from '../lib/remoteFollowUps';
 import { preserveFinishedCodexTurn, sameProviderSessionId, sanitizeSessionTitle } from '../lib/agenthubSessionTree';
 import {
   isActiveSessionState,
@@ -57,6 +58,7 @@ export {
 
 export type AgentHubGatewayPhase =
   | 'unconfigured'
+  | 'offline'
   | 'offline_cached'
   | 'auth_required'
   | 'connecting'
@@ -172,7 +174,7 @@ export function deriveGatewayPhase(params: {
   authPaused?: boolean;
 }): AgentHubGatewayPhase {
   if (!params.configured) return 'unconfigured';
-  if (!params.browserOnline) return params.hasCachedData ? 'offline_cached' : 'error';
+  if (!params.browserOnline) return params.hasCachedData ? 'offline_cached' : 'offline';
   if (params.authPaused) return 'auth_required';
   if (params.error) return params.hasCachedData ? 'reconnecting' : 'error';
   if (params.streamState === 'connected') return 'live';
@@ -301,7 +303,8 @@ function matchOptimisticPrompts(
     if (opt.status === 'failed' && opt.errorCode !== 'command_outcome_unknown' && opt.errorCode !== 'indeterminate') continue;
     const normOpt = normalizeOptimisticMatchText(promptWithFiles(opt.rawText ?? opt.text, opt.attachments));
     const receipt = historyReceipt(opt, commands);
-    const turnId = receipt?.status === 'accepted' && matchesPromptReceipt(opt, receipt) ? receipt.result?.turn?.id ?? opt.turnId : opt.turnId;
+    const turnId = receipt && isCommittedRemoteReceiptStatus(receipt.status) && matchesPromptReceipt(opt, receipt)
+      ? receipt.result?.turn?.id ?? opt.turnId : opt.turnId;
     if (turnId && interruptedTurns?.has(turnId) && !opt.expectedTurnId && opt.status !== 'failed') {
       reconciled.set(opt.id, null);
       continue;
@@ -486,15 +489,27 @@ export function applyBindingUpdatesToSessions(
     const controlChanged = cur.controlConnected !== nextCtrl || cur.executionState === 'releasing_control';
     const curBindingAt = resolveEffectiveBindingStateAtMs(cur);
     const curCursor = resolveEffectiveBindingCursor(cur);
-    const nextStateView = { executionState: resolvedExec, currentTurnId: nextTurnId, controlConnected: nextCtrl, desktopActive: false };
+    const sameBindingIdentity =
+      cur.hostGeneration === nextHostGen &&
+      (sameProviderSessionId(cur.providerSessionId, nextProviderSid) || !nextProviderSid);
+    const nextDesktopActive =
+      sameBindingIdentity &&
+      !nextCtrl &&
+      !nextTurnId?.trim() &&
+      !controlChanged &&
+      resolvedExec === 'unknown' &&
+      cur.desktopActive === true;
+    const nextStateView = {
+      executionState: resolvedExec,
+      currentTurnId: nextTurnId,
+      controlConnected: nextCtrl,
+      desktopActive: nextDesktopActive,
+    };
     const isActiveOwned = isActiveSessionState(nextStateView) && (nextCtrl || Boolean(nextTurnId?.trim()));
     const isFenceableTransition =
       isFenceableStateTransition(cur, nextStateView) ||
       cur.bindingStateAtMs !== undefined;
     const effectiveObservedAtMs = observedAtMs ?? (isActiveOwned || controlChanged ? Date.now() : undefined);
-    const sameBindingIdentity =
-      cur.hostGeneration === nextHostGen &&
-      (sameProviderSessionId(cur.providerSessionId, nextProviderSid) || !nextProviderSid);
     if (sameBindingIdentity && shouldRejectBindingUpdate(cur, nextStateView, effectiveObservedAtMs, updCursor)) {
       continue;
     }
@@ -527,14 +542,14 @@ export function applyBindingUpdatesToSessions(
       cur.currentTurnId !== nextTurnId ||
       cur.bindingStateAtMs !== bindingStateAtMs ||
       cur.bindingCursor !== bindingCursor ||
-      cur.desktopActive
+      Boolean(cur.desktopActive) !== nextDesktopActive
     ) {
       ensureMutable()[idx] = preserveFinishedCodexTurn(cur, {
         ...cur,
         title: nextTitle,
         hasExplicitTitle: Boolean(incomingTitle) || cur.hasExplicitTitle,
         executionState: resolvedExec,
-        desktopActive: false,
+        desktopActive: nextDesktopActive,
         bindingStateAtMs,
         bindingCursor,
         controlConnected: nextCtrl,

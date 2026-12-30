@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { MAX_REMOTE_COMMAND_BYTES } from '@osmat/protocol';
+import { findBuiltinModelMatch, getDefaultModelCatalog } from '@osmat/plugins';
 import { normalizeRemoteV3Path, stripOsmatTokenFromSearch, type AgentHubGatewayClient } from './agenthub-client.js';
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
 import { findAntigravitySwarmForConversation, listAntigravitySwarms } from './antigravity-swarm.js';
@@ -42,6 +43,9 @@ import {
   handleDesktopSystemStatusRoute,
   handleRemoteRunnerSystemRoute,
   mergeProxyHeaders,
+  sendAccountChangedUnauthenticated,
+  sendFencedAgentHubOverviewResponse,
+  sendFencedAgentHubStatusResponse,
   withClientAbort,
 } from './routes-agenthub-v3-helpers.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, readJsonBody, resolveEffectiveUpstreamBase, sendJson } from './routes-v2.js';
@@ -80,14 +84,38 @@ export interface AgentHubRouteContext {
   fetchImpl?: typeof fetch;
 }
 
+function buildFallbackOsmatModel(
+  defaultModelId: string | undefined,
+  store?: OsmatHubStore,
+): Array<Record<string, unknown>> {
+  const cleanId = (defaultModelId ?? '').trim();
+  if (!cleanId) return [];
+  const builtin = findBuiltinModelMatch(
+    getDefaultModelCatalog(store?.getDiyProfile().tierOverrides),
+    cleanId,
+  );
+  return [
+    {
+      id: cleanId,
+      name: cleanId,
+      display_name: builtin?.displayName || cleanId,
+      ...(builtin
+        ? {
+            context_window: builtin.contextWindow,
+            supported_reasoning_levels: [...builtin.supportedEfforts],
+          }
+        : {}),
+      is_default: true,
+    },
+  ];
+}
+
 async function resolveLiveOsmatModels(ctx: AgentHubRouteContext): Promise<Array<Record<string, unknown>>> {
   const settings = ctx.productStore.getSettings();
   const allowFallbackMagpie = isFallbackMagpieAllowed(ctx.magpieLifecycle, ctx.magpieUrl);
   const baseRaw = settings.upstreamBaseUrl?.trim() || resolveFallbackMagpieUrl(ctx.magpieLifecycle, ctx.magpieUrl);
   if (!baseRaw.trim() || !ctx.store) {
-    return settings.defaultModelId
-      ? [{ id: settings.defaultModelId, name: settings.defaultModelId, display_name: settings.defaultModelId }]
-      : [];
+    return buildFallbackOsmatModel(settings.defaultModelId, ctx.store);
   }
   try {
     const endpointBase = resolveEffectiveUpstreamBase(baseRaw);
@@ -111,9 +139,7 @@ async function resolveLiveOsmatModels(ctx: AgentHubRouteContext): Promise<Array<
       }));
     }
   } catch { /* fall through */ }
-  return settings.defaultModelId
-    ? [{ id: settings.defaultModelId, name: settings.defaultModelId, display_name: settings.defaultModelId }]
-    : [];
+  return buildFallbackOsmatModel(settings.defaultModelId, ctx.store);
 }
 
 export async function handleEmbeddedAgentHubRoute(
@@ -181,7 +207,8 @@ export async function handleEmbeddedAgentHubRoute(
     (pathname === '/v1/desktop/osmat-runner/migrate-legacy' || pathname === '/v1/desktop/agenthub-runner/migrate-legacy')
   ) {
     const migrated = runnerSidecar.migrateLegacyConfig();
-    const status = await runnerSidecar.getStatus(true);
+    ctx.localRunnerDirect?.invalidateRunnerStatusCache();
+    const status = enrichRunnerAccountBindingStatus(await runnerSidecar.getStatus(true), ctx);
     sendJson(res, 200, {
       ...migrated,
       runner: status,
@@ -216,7 +243,7 @@ export async function handleEmbeddedAgentHubRoute(
     ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
-      runner: outcome.status,
+      runner: enrichRunnerAccountBindingStatus(outcome.status, ctx),
       ...(outcome.error ? { error: outcome.error } : {}),
       ...(outcome.message ? { message: outcome.message } : {}),
     });
@@ -240,7 +267,7 @@ export async function handleEmbeddedAgentHubRoute(
     ctx.localRunnerDirect?.invalidateRunnerStatusCache();
     sendJson(res, outcome.statusCode, {
       ok: outcome.ok,
-      runner: outcome.status,
+      runner: enrichRunnerAccountBindingStatus(outcome.status, ctx),
       ...(outcome.error ? { error: outcome.error } : {}),
       ...(outcome.message ? { message: outcome.message } : {}),
     });
@@ -252,6 +279,7 @@ export async function handleEmbeddedAgentHubRoute(
   // =========================================================================
 
   if (method === 'GET' && pathname === '/v1/agenthub/status') {
+    const gen = agentHubClient.loginGeneration;
     const summary = agentHubClient.getStatusSummary();
     if (!summary.configured) {
       sendJson(res, 200, {
@@ -271,7 +299,11 @@ export async function handleEmbeddedAgentHubRoute(
         maxRetries: 0,
         signal,
       });
-      if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+      if (signal.aborted) return true;
+      if (gen !== agentHubClient.loginGeneration || probe.status === 499) {
+        return sendFencedAgentHubStatusResponse(res, agentHubClient);
+      }
+      if (!res.writableEnded && !res.destroyed) {
         sendJson(res, 200, {
           ok: true,
           configured: true,
@@ -324,12 +356,14 @@ export async function handleEmbeddedAgentHubRoute(
   if (method === 'POST' && pathname === '/v1/agenthub/logout') {
     agentHubClient.logout();
     ctx.localRunnerDirect?.invalidateAccountCaches();
+    runnerSidecar.invalidateStatusCache();
     sendJson(res, 200, { ok: true, authenticated: false });
     return true;
   }
 
   if (method === 'GET' && pathname === '/v1/agenthub/overview') {
     return withClientAbort(res, async (signal) => {
+      const gen = agentHubClient.loginGeneration;
       const status = agentHubClient.getStatusSummary();
       const [workspaces, runner, remoteSnap] = await Promise.all([
         workspaceBrowser.listWorkspaces(),
@@ -342,11 +376,20 @@ export async function handleEmbeddedAgentHubRoute(
             })
           : Promise.resolve(null),
       ]);
-      if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+      if (signal.aborted) return true;
+      if (gen !== agentHubClient.loginGeneration || remoteSnap?.status === 499) {
+        return sendFencedAgentHubOverviewResponse(res, agentHubClient, runner, workspaces);
+      }
+      if (!res.writableEnded && !res.destroyed) {
         sendJson(
           res,
           200,
-          buildAgentHubOverviewPayload({ status, remoteSnap, runner, workspaces }),
+          buildAgentHubOverviewPayload({
+            status,
+            remoteSnap,
+            runner: enrichRunnerAccountBindingStatus(runner, ctx),
+            workspaces,
+          }),
           remoteSnap ? mergeProxyHeaders(remoteSnap) : undefined,
         );
       }
@@ -402,6 +445,9 @@ export async function handleEmbeddedAgentHubRoute(
         sendJson(res, 404, unavailable);
         return true;
       }
+      if (safePath === '/v3/remote/sessions' && reqUrl.searchParams.get('osmat_refresh') === '1') {
+        localDirect.invalidateRunnerStatusCache();
+      }
       const local = helloMatch
         ? await localDirect.enrichRemoteRunnerHelloResponse(
           decodeURIComponent(helloMatch[1]!), 404, unavailable, await resolveLiveOsmatModels(ctx), true,
@@ -425,40 +471,56 @@ export async function handleEmbeddedAgentHubRoute(
     if (cmdMatch) {
       const targetRunnerId = decodeURIComponent(cmdMatch[1]!);
       const body = await readJsonBody(req, 30_000, MAX_REMOTE_COMMAND_BYTES);
-      const direct = localDirect ? await localDirect.executeCommandDirect(targetRunnerId, body) : null;
-      if (direct?.handled) {
-        sendJson(res, direct.status, direct.body);
+      return withClientAbort(res, async (signal) => {
+        if (signal.aborted) return true;
+        const direct = localDirect ? await localDirect.executeCommandDirect(targetRunnerId, body, signal) : null;
+        if (direct?.handled) {
+          if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+            sendJson(res, direct.status, direct.body);
+          }
+          return true;
+        }
+        if (signal.aborted) return true;
+        if (isSyntheticLocalRunnerId(targetRunnerId)) return sendSyntheticRunnerUnavailable(res);
+        const rawCmd = localDirect ? (body.command as Record<string, unknown> | undefined) : undefined;
+        if (rawCmd?.action === 'connect' && !isRemoteWorkspaceId(rawCmd.workspace_path)) {
+          if (!res.writableEnded && !res.destroyed) {
+            sendJson(res, 400, {
+              ok: false,
+              error: 'workspace_not_authorized',
+              message: '当前会话目录尚未映射为工作站有效工作区标识，请刷新工作站或重试。',
+            });
+          }
+          return true;
+        }
+        const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
+        const response = proxied.ok
+          ? normalizeCommandReceiptResponse(proxied.status, proxied.body, {
+            runnerId: targetRunnerId,
+            fallbackHubSessionId: body.hub_session_id,
+            fallbackCommandId: body.client_cmd_id,
+          })
+          : { status: proxied.status, body: proxied.body };
+        if (!res.writableEnded && !res.destroyed) {
+          sendJson(res, response.status, response.body, mergeProxyHeaders(proxied));
+        }
         return true;
-      }
-      if (isSyntheticLocalRunnerId(targetRunnerId)) return sendSyntheticRunnerUnavailable(res);
-      const rawCmd = localDirect ? (body.command as Record<string, unknown> | undefined) : undefined;
-      if (rawCmd?.action === 'connect' && !isRemoteWorkspaceId(rawCmd.workspace_path)) {
-        sendJson(res, 400, {
-          ok: false,
-          error: 'workspace_not_authorized',
-          message: '当前会话目录尚未映射为工作站有效工作区标识，请刷新工作站或重试。',
-        });
-        return true;
-      }
-      const proxied = await agentHubClient.proxyJson('POST', `${safePath}${forwardSearch}`, body);
-      const response = proxied.ok
-        ? normalizeCommandReceiptResponse(proxied.status, proxied.body, {
-          runnerId: targetRunnerId,
-          fallbackHubSessionId: body.hub_session_id,
-          fallbackCommandId: body.client_cmd_id,
-        })
-        : { status: proxied.status, body: proxied.body };
-      sendJson(res, response.status, response.body, mergeProxyHeaders(proxied));
-      return true;
+      });
     }
 
     // Merge live local `osmat-runner` status & bindings into `/v3/remote/sessions` (prefetch local in parallel with cloud).
     if (method === 'GET' && safePath === '/v3/remote/sessions' && localDirect) {
       return withClientAbort(res, async (signal) => {
         if (signal.aborted) return true;
+        const gen = agentHubClient.loginGeneration;
+        const isCurrent = (): boolean => gen === agentHubClient.loginGeneration;
+        if (reqUrl.searchParams.get('osmat_refresh') === '1') {
+          localDirect.invalidateRunnerStatusCache();
+        }
         localDirect.prefetchLightSnapshot();
         const hasLocalFallback = Boolean(await localDirect.resolveLocalRunnerId());
         if (signal.aborted) return true;
+        if (!isCurrent()) return sendAccountChangedUnauthenticated(res, agentHubClient);
         const proxyOpts = hasLocalFallback
           ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, signal }
           : { signal };
@@ -468,8 +530,18 @@ export async function handleEmbeddedAgentHubRoute(
           if (!res.writableEnded && !res.destroyed) sendJson(res, proxied.status, proxied.body);
           return true;
         }
-        const enriched = await localDirect.enrichRemoteSessionsResponse(proxied.status, proxied.body, false, proxied.retryAfterMs);
-        if (!res.writableEnded && !res.destroyed && !signal.aborted) {
+        if (!isCurrent()) return sendAccountChangedUnauthenticated(res, agentHubClient);
+        const enriched = await localDirect.enrichRemoteSessionsResponse(
+          proxied.status,
+          proxied.body,
+          false,
+          proxied.retryAfterMs,
+          isCurrent,
+          signal,
+        );
+        if (signal.aborted) return true;
+        if (!isCurrent()) return sendAccountChangedUnauthenticated(res, agentHubClient);
+        if (!res.writableEnded && !res.destroyed) {
           sendJson(
             res,
             enriched.status,
@@ -489,9 +561,12 @@ export async function handleEmbeddedAgentHubRoute(
       const targetRunnerId = decodeURIComponent(helloMatch[1]!);
       return withClientAbort(res, async (signal) => {
         if (signal.aborted) return true;
+        const gen = agentHubClient.loginGeneration;
+        const isCurrent = (): boolean => gen === agentHubClient.loginGeneration;
         const isSyntheticLocal = isSyntheticLocalRunnerId(targetRunnerId);
         const localMatches = isSyntheticLocal || await localDirect.matchesLocalRunnerId(targetRunnerId);
         if (signal.aborted) return true;
+        if (!isCurrent()) return sendAccountChangedUnauthenticated(res, agentHubClient);
         const unavailable = isSyntheticLocal ? syntheticRunnerUnavailableResult() : null;
         const proxyOpts = localMatches
           ? { timeoutMs: LOCAL_FALLBACK_CLOUD_TIMEOUT_MS, maxRetries: 0, signal }
@@ -506,16 +581,20 @@ export async function handleEmbeddedAgentHubRoute(
           if (!res.writableEnded && !res.destroyed) sendJson(res, proxied.status, proxied.body);
           return true;
         }
+        if (!isCurrent()) return sendAccountChangedUnauthenticated(res, agentHubClient);
         const retryAfterMs = 'retryAfterMs' in proxied ? proxied.retryAfterMs : undefined;
         const enriched = await localDirect.enrichRemoteRunnerHelloResponse(
-          targetRunnerId, proxied.status, proxied.body, osmatModels, isSyntheticLocal, retryAfterMs,
+          targetRunnerId, proxied.status, proxied.body, osmatModels, isSyntheticLocal, retryAfterMs, isCurrent,
         );
         if (signal.aborted) return true;
+        if (!isCurrent()) return sendAccountChangedUnauthenticated(res, agentHubClient);
         const summary = agentHubClient.getStatusSummary();
         const binding = summary.hasAuth
           ? runnerSidecar.hasConfirmedBindingFor(summary.baseUrl, summary.authFingerprint)
           : { bound: false, deviceId: null, boundGateway: null, routes: [] };
         const local = (binding.bound && binding.deviceId === targetRunnerId) || await localDirect.matchesLocalRunnerId(targetRunnerId);
+        if (signal.aborted) return true;
+        if (!isCurrent()) return sendAccountChangedUnauthenticated(res, agentHubClient);
         const fallbackBase = resolveFallbackMagpieUrl(ctx.magpieLifecycle, ctx.magpieUrl);
         const body = local && enriched.status === 200 ? withLocalClaudeEfforts(
           enriched.body,
@@ -572,10 +651,12 @@ export async function handleEmbeddedAgentHubRoute(
       const isSnapshotPreview = reqUrl.searchParams.get('osmat_snapshot') === '1';
       return withClientAbort(res, async (signal) => {
         const isLocalRunner = !gatewayHistory && reqRunner && await localDirect.matchesLocalRunnerId(reqRunner);
+        if (signal.aborted) return true;
         if (isLocalRunner && isSnapshotPreview && afterCur === 0 && reqHub) {
           const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
-            reqRunner, reqHub, hintProvider, hintNativeId, true,
+            reqRunner, reqHub, hintProvider, hintNativeId, true, signal,
           );
+          if (signal.aborted || convSnap.status === 499) return true;
           if (convSnap.handled) {
             if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, convSnap.status, convSnap.body);
             return true;
@@ -599,9 +680,9 @@ export async function handleEmbeddedAgentHubRoute(
           if (localEv.handled) {
             if (localEvents.length === 0 && localEv.body?.truncated !== true && afterCur === 0 && reqHub) {
               const convSnap = await localDirect.fetchLocalConversationSnapshotFallback(
-                reqRunner, reqHub, hintProvider, hintNativeId, false,
+                reqRunner, reqHub, hintProvider, hintNativeId, false, signal,
               );
-              if (signal.aborted) return true;
+              if (signal.aborted || convSnap.status === 499) return true;
               if (convSnap.handled) {
                 if (!res.writableEnded && !res.destroyed && !signal.aborted) sendJson(res, convSnap.status, convSnap.body);
                 return true;

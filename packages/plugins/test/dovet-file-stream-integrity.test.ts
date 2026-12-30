@@ -144,4 +144,94 @@ describe('DovetRelayClient file stream truncation integrity', () => {
     const larger = await largerThanDeclaredClient.downloadFileBytes(TEST_CACHE, 'larger.bin');
     expect(larger.bytes.byteLength).toBe(24);
   });
+
+  it('clears contentLength to null for streaming non-identity Content-Encoding while preserving DOVET_MAX_FILE_BYTES guard', async () => {
+    const encodings = ['gzip', 'deflate', 'GZIP', 'gzip, br', 'identity, gzip'];
+    for (const encoding of encodings) {
+      const decoded = new Uint8Array(256).fill(0x61);
+      const client = new DovetRelayClient({
+        serverUrl: 'https://dovet.example.com',
+        fetchImpl: (async () => makeStreamResponse(
+          [decoded.subarray(0, 100), decoded.subarray(100)],
+          {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Length': '42',
+            'Content-Encoding': encoding,
+          },
+        )) as typeof fetch,
+      });
+
+      const opened = await client.openFileStream(TEST_CACHE, 'compressed.txt');
+      expect(opened.contentLength).toBeNull();
+      const received = new Uint8Array(await new Response(opened.stream).arrayBuffer());
+      expect(received.byteLength).toBe(decoded.byteLength);
+      expect(received).toEqual(decoded);
+    }
+
+    const oversizedWireClient = new DovetRelayClient({
+      serverUrl: 'https://dovet.example.com',
+      fetchImpl: (async () => makeStreamResponse(
+        [new Uint8Array(16).fill(0x62)],
+        {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(256 * 1024 * 1024 + 1),
+          'Content-Encoding': 'gzip',
+        },
+      )) as typeof fetch,
+    });
+    await expect(oversizedWireClient.openFileStream(TEST_CACHE, 'too-large.gz')).rejects.toMatchObject({
+      code: 'DOVET_FILE_TOO_LARGE',
+      status: 413,
+    });
+  });
+
+  it('returns decoded bytes.byteLength on arrayBuffer() fallback for compressed responses and parsed Content-Length for identity/plain', async () => {
+    const decoded = new Uint8Array(512).fill(0x63);
+    const compressedFallbackClient = new DovetRelayClient({
+      serverUrl: 'https://dovet.example.com',
+      fetchImpl: (async () => makeArrayBufferOnlyResponse(
+        decoded,
+        {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Length': '64',
+          'Content-Encoding': 'gzip',
+        },
+      )) as typeof fetch,
+    });
+    const fallbackOpened = await compressedFallbackClient.openFileStream(TEST_CACHE, 'fallback-gzip.txt');
+    expect(fallbackOpened.contentLength).toBe(decoded.byteLength);
+    const fallbackBytes = new Uint8Array(await new Response(fallbackOpened.stream).arrayBuffer());
+    expect(fallbackBytes).toEqual(decoded);
+
+    const identityBytes = new Uint8Array(128).fill(0x64);
+    const identityClient = new DovetRelayClient({
+      serverUrl: 'https://dovet.example.com',
+      fetchImpl: (async () => makeStreamResponse(
+        [identityBytes],
+        {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(identityBytes.byteLength),
+          'Content-Encoding': 'identity',
+        },
+      )) as typeof fetch,
+    });
+    const identityOpened = await identityClient.openFileStream(TEST_CACHE, 'identity.bin');
+    expect(identityOpened.contentLength).toBe(identityBytes.byteLength);
+    await identityOpened.stream.cancel();
+
+    const plainBytes = new Uint8Array(96).fill(0x65);
+    const plainClient = new DovetRelayClient({
+      serverUrl: 'https://dovet.example.com',
+      fetchImpl: (async () => makeStreamResponse(
+        [plainBytes],
+        {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': String(plainBytes.byteLength),
+        },
+      )) as typeof fetch,
+    });
+    const plainOpened = await plainClient.openFileStream(TEST_CACHE, 'plain.bin');
+    expect(plainOpened.contentLength).toBe(plainBytes.byteLength);
+    await plainOpened.stream.cancel();
+  });
 });

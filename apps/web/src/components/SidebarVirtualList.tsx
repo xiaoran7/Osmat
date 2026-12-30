@@ -81,74 +81,45 @@ export function SidebarVirtualList<T>({
     setFocusedKey((prev) => (prev === key ? null : prev));
   }, []);
 
-  const renderVirtualRow = (item: T, key: string) => (
-    <div
-      key={key}
-      className="ah-sb-virtual-row"
-      data-row-key={key}
-      style={VIRTUAL_ROW_STYLE}
-      ref={getRowRef(key)}
-      onFocusCapture={() => handleFocusCapture(key)}
-      onBlurCapture={(e) => handleBlurCapture(key, e.currentTarget, e.relatedTarget)}
-    >
-      {renderItem(item, key)}
-    </div>
-  );
-
-  const nodes: ReactNode[] = [];
-  if (pinnedBeforeSpacerHeight > 0) {
-    nodes.push(
-      <div
-        key="__virtual_spacer_pinned_before__"
-        className="ah-sb-virtual-spacer"
-        data-virtual-spacer="pinned-before"
-        aria-hidden="true"
-        style={{ height: pinnedBeforeSpacerHeight, flexShrink: 0 }}
-      />,
-    );
-  }
-  if (pinnedBeforeIndex >= 0 && pinnedBeforeIndex < items.length) {
-    nodes.push(renderVirtualRow(items[pinnedBeforeIndex]!, itemKeys[pinnedBeforeIndex]!));
-  }
-  if (topSpacerHeight > 0) {
-    nodes.push(
-      <div
-        key="__virtual_spacer_top__"
-        className="ah-sb-virtual-spacer"
-        data-virtual-spacer="top"
-        aria-hidden="true"
-        style={{ height: topSpacerHeight, flexShrink: 0 }}
-      />,
-    );
-  }
-  for (let i = startIndex; i < endIndex; i += 1) {
-    nodes.push(renderVirtualRow(items[i]!, itemKeys[i]!));
-  }
-  if (bottomSpacerHeight > 0) {
-    nodes.push(
-      <div
-        key="__virtual_spacer_bottom__"
-        className="ah-sb-virtual-spacer"
-        data-virtual-spacer="bottom"
-        aria-hidden="true"
-        style={{ height: bottomSpacerHeight, flexShrink: 0 }}
-      />,
-    );
-  }
-  if (pinnedAfterIndex >= 0 && pinnedAfterIndex < items.length) {
-    nodes.push(renderVirtualRow(items[pinnedAfterIndex]!, itemKeys[pinnedAfterIndex]!));
-  }
-  if (pinnedAfterSpacerHeight > 0) {
-    nodes.push(
-      <div
-        key="__virtual_spacer_pinned_after__"
-        className="ah-sb-virtual-spacer"
-        data-virtual-spacer="pinned-after"
-        aria-hidden="true"
-        style={{ height: pinnedAfterSpacerHeight, flexShrink: 0 }}
-      />,
-    );
-  }
-
-  return <>{nodes}</>;
+  return useMemo(() => {
+    const nodes: ReactNode[] = [];
+    const addRow = (index: number) => {
+      const key = itemKeys[index]!;
+      nodes.push(
+        <div
+          key={key}
+          className="ah-sb-virtual-row"
+          data-row-key={key}
+          style={VIRTUAL_ROW_STYLE}
+          ref={getRowRef(key)}
+          onFocusCapture={() => handleFocusCapture(key)}
+          onBlurCapture={(event) => handleBlurCapture(key, event.currentTarget, event.relatedTarget)}
+        >
+          {renderItem(items[index]!, key)}
+        </div>,
+      );
+    };
+    const addSpacer = (position: string, height: number) => {
+      if (height > 0) nodes.push(
+        <div
+          key={`__virtual_spacer_${position}__`}
+          className="ah-sb-virtual-spacer"
+          data-virtual-spacer={position}
+          aria-hidden="true"
+          style={{ height, flexShrink: 0 }}
+        />,
+      );
+    };
+    addSpacer('pinned-before', pinnedBeforeSpacerHeight);
+    if (pinnedBeforeIndex >= 0) addRow(pinnedBeforeIndex);
+    addSpacer('top', topSpacerHeight);
+    for (let index = startIndex; index < endIndex; index += 1) addRow(index);
+    addSpacer('bottom', bottomSpacerHeight);
+    if (pinnedAfterIndex >= 0) addRow(pinnedAfterIndex);
+    addSpacer('pinned-after', pinnedAfterSpacerHeight);
+    return <>{nodes}</>;
+  }, [
+    items, itemKeys, renderItem, getRowRef, handleFocusCapture, handleBlurCapture, startIndex, endIndex,
+    pinnedBeforeIndex, pinnedAfterIndex, pinnedBeforeSpacerHeight, pinnedAfterSpacerHeight, topSpacerHeight, bottomSpacerHeight,
+  ]);
 }

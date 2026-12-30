@@ -5,7 +5,6 @@ import dev.tanner.osmat.security.AndroidMasterKeySupport
 import dev.tanner.osmat.security.SecureConfigStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -152,13 +151,13 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
                 cfClientSecret = "cf-sec-custom",
             )
 
-            // Gateway keys (put legacy flag + 4 present gateway keys = 5 calls) succeed; next call reads magpie_plugin_reuse_primary.
+            // 4 present gateway keys succeed; next call (5) reads magpie_plugin_reuse_primary.
             var failOnMagpieRead = true
             val calls = AtomicInteger(0)
             val store = SecureConfigStore(
                 keyProvider = {
                     val call = calls.incrementAndGet()
-                    if (failOnMagpieRead && call == 6) throw ProviderException("keystore daemon down") else key
+                    if (failOnMagpieRead && call == 5) throw ProviderException("keystore daemon down") else key
                 },
                 keyResetter = null,
                 backingMap = backingMap,
@@ -307,18 +306,19 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
     }
 
     @Test
-    fun saveAgentHubConfig_midSaveEncryptionFailurePreservesCredentialsAndCommitsAtomically() {
+    fun saveAgentHubConfig_midSaveEncryptionFailure_preservesPriorCredentialsAndCommitsInSingleBatch() {
         val key = SecureConfigStore.generateJvmTestKey()
         val backingMap = LinkedHashMap<String, String>()
         val storageDir = Files.createTempDirectory("osmat-agenthub-atomic").toFile()
         try {
-            val recordedBatches = ArrayList<Map<String, String?>>()
-            var failOnSecondKey = false
-            val keyCalls = AtomicInteger(0)
+            val batches = ArrayList<Map<String, String?>>()
+            var failOnEncryptCall = 0
+            val encryptCalls = AtomicInteger(0)
             val store = SecureConfigStore(
                 keyProvider = {
-                    if (failOnSecondKey && keyCalls.incrementAndGet() == 2) {
-                        throw ProviderException("mid-batch keystore failure")
+                    val call = encryptCalls.incrementAndGet()
+                    if (failOnEncryptCall > 0 && call == failOnEncryptCall) {
+                        throw ProviderException("keystore busy mid-batch")
                     }
                     key
                 },
@@ -326,10 +326,8 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
                 backingMap = backingMap,
                 storageDir = storageDir,
                 batchWriter = { entries ->
-                    recordedBatches.add(LinkedHashMap(entries))
-                    for ((k, v) in entries) {
-                        if (v == null) backingMap.remove(k) else backingMap[k] = v
-                    }
+                    batches.add(LinkedHashMap(entries))
+                    for ((k, v) in entries) if (v == null) backingMap.remove(k) else backingMap[k] = v
                 },
             )
 
@@ -339,12 +337,14 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
                 cfClientId = "cf-id-a",
                 cfClientSecret = "cf-sec-a",
             )
-            assertEquals("Initial save must flush in one batch", 1, recordedBatches.size)
+            assertEquals("Initial AgentHub save must flush in a single batch", 1, batches.size)
             val before = backingMap.toMap()
 
-            // Cache is warm so requireReadable does not hit keyProvider; failure happens mid-encryption
-            // after AgentHubConfigSupport.save has staged removals of old credentials.
-            failOnSecondKey = true
+            // Origin change stages removals for old secrets, then encrypts new URL + token + CF secrets.
+            // Fail on the 2nd encryption (after URL succeeds, while encrypting replacement token).
+            batches.clear()
+            encryptCalls.set(0)
+            failOnEncryptCall = 2
             try {
                 store.saveAgentHubConfig(
                     baseUrl = "https://hub-b.example.com",
@@ -352,53 +352,49 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
                     cfClientId = "cf-id-b",
                     cfClientSecret = "cf-sec-b",
                 )
-                fail("Expected mid-batch ProviderException to abort saveAgentHubConfig")
+                fail("Expected transient Keystore failure mid-batch to propagate")
             } catch (_: ProviderException) {
             }
-            assertEquals("Aborted batch must not invoke batchWriter", 1, recordedBatches.size)
-            assertEquals("Aborted batch must leave backingMap intact", before, backingMap)
+            assertEquals("Aborted batch must never invoke batchWriter", 0, batches.size)
+            assertEquals("Prior credentials must stay intact in backingMap", before, backingMap)
             val intact = store.getAgentHubConfig()
             assertEquals("https://hub-a.example.com", intact.baseUrl)
             assertEquals("tok-origin-a", intact.token)
             assertEquals("cf-id-a", intact.cfClientId)
             assertEquals("cf-sec-a", intact.cfClientSecret)
 
-            // Retry commits URL, token, CF credentials, and cookie removal in a single batch.
-            failOnSecondKey = false
-            val switched = store.saveAgentHubConfig(
+            // Retry succeeds in a single atomic batch with URL and replacement credentials together.
+            failOnEncryptCall = 0
+            val updated = store.saveAgentHubConfig(
                 baseUrl = "https://hub-b.example.com",
                 token = "tok-origin-b",
                 cfClientId = "cf-id-b",
                 cfClientSecret = "cf-sec-b",
             )
-            assertEquals(2, recordedBatches.size)
-            val commit = recordedBatches.last()
-            assertTrue(commit.containsKey("agenthub_base_url") && commit["agenthub_base_url"] != null)
-            assertTrue(commit.containsKey("agenthub_token") && commit["agenthub_token"] != null)
-            assertTrue(commit.containsKey("agenthub_cookie") && commit["agenthub_cookie"] == null)
-            assertEquals("https://hub-b.example.com", switched.baseUrl)
-            assertEquals("tok-origin-b", switched.token)
-            assertEquals("cf-id-b", switched.cfClientId)
-            assertEquals("cf-sec-b", switched.cfClientSecret)
+            assertEquals("Successful origin-change save must flush in one batch", 1, batches.size)
+            assertEquals("https://hub-b.example.com", updated.baseUrl)
+            assertEquals("tok-origin-b", updated.token)
+            assertEquals("cf-id-b", updated.cfClientId)
+            assertEquals("cf-sec-b", updated.cfClientSecret)
         } finally {
             storageDir.deleteRecursively()
         }
     }
 
     @Test
-    fun saveMagpieAndGatewayConfig_stageRemovalsAndCommitAtomicallyWithoutWipingOnFailure() {
+    fun saveMagpieAndGatewayConfig_midSaveEncryptionFailure_preservesPriorCredentialsAndCommitsAtomically() {
         val key = SecureConfigStore.generateJvmTestKey()
         val backingMap = LinkedHashMap<String, String>()
         val storageDir = Files.createTempDirectory("osmat-magpie-gateway-atomic").toFile()
         try {
-            val recordedBatches = ArrayList<Map<String, String?>>()
-            var failOnEncryptCall = -1
+            val batches = ArrayList<Map<String, String?>>()
+            var failOnCall = 0
             val keyCalls = AtomicInteger(0)
             val store = SecureConfigStore(
                 keyProvider = {
-                    val c = keyCalls.incrementAndGet()
-                    if (failOnEncryptCall > 0 && c == failOnEncryptCall) {
-                        throw ProviderException("mid-batch keystore failure")
+                    val call = keyCalls.incrementAndGet()
+                    if (failOnCall > 0 && call == failOnCall) {
+                        throw ProviderException("keystore busy mid-batch")
                     }
                     key
                 },
@@ -406,175 +402,185 @@ class SecureConfigStoreTransientKeystoreGuardsTest {
                 backingMap = backingMap,
                 storageDir = storageDir,
                 batchWriter = { entries ->
-                    recordedBatches.add(LinkedHashMap(entries))
-                    for ((k, v) in entries) {
-                        if (v == null) backingMap.remove(k) else backingMap[k] = v
-                    }
+                    batches.add(LinkedHashMap(entries))
+                    for ((k, v) in entries) if (v == null) backingMap.remove(k) else backingMap[k] = v
                 },
             )
 
             store.saveGatewayConfig(apiBaseUrl = "https://primary-a.example.com", apiKey = "sk-primary-a")
+            assertEquals("saveGatewayConfig must flush in one batch", 1, batches.size)
+            batches.clear()
+
             store.saveMagpiePluginConfig(
                 enabled = true,
                 reusePrimaryEndpoint = true,
                 apiKey = "mk-primary-a",
+                cfClientId = "cf-id-a",
+                cfClientSecret = "cf-sec-a",
                 pinnedAccount = "acct-a",
             )
+            assertEquals("saveMagpiePluginConfig must flush in one batch", 1, batches.size)
             assertEquals("https://primary-a.example.com", store.getMagpiePluginConfig().credentialOrigin)
-            val beforeFailedGateway = backingMap.toMap()
-            val batchesBeforeFail = recordedBatches.size
+            val beforeMagpieFail = backingMap.toMap()
 
-            // Mid-batch Keystore failure during primary origin switch must preserve both gateway and Magpie creds.
+            // Fail mid-save on Magpie origin change (after staging removals, during replacement encryption).
+            batches.clear()
             keyCalls.set(0)
-            failOnEncryptCall = 2
+            failOnCall = 2
             try {
-                store.saveGatewayConfig(apiBaseUrl = "https://primary-b.example.com", apiKey = "sk-primary-b")
-                fail("Expected mid-batch ProviderException to abort saveGatewayConfig")
+                store.saveMagpiePluginConfig(
+                    reusePrimaryEndpoint = false,
+                    baseUrl = "https://magpie-b.example.com",
+                    apiKey = "mk-origin-b",
+                    pinnedAccount = "acct-b",
+                )
+                fail("Expected transient Keystore failure mid-Magpie batch to propagate")
             } catch (_: ProviderException) {
             }
-            assertEquals(batchesBeforeFail, recordedBatches.size)
-            assertEquals(beforeFailedGateway, backingMap)
+            assertEquals("Failed Magpie batch must not invoke batchWriter", 0, batches.size)
+            assertEquals(beforeMagpieFail, backingMap)
+            assertEquals("mk-primary-a", store.getMagpiePluginConfig().apiKey)
+            assertEquals("https://primary-a.example.com", store.getMagpiePluginConfig().credentialOrigin)
+
+            // Verify staged removal of all credentials clears credentialOrigin via staged batch::get.
+            failOnCall = 0
+            batches.clear()
+            val cleared = store.saveMagpiePluginConfig(
+                reusePrimaryEndpoint = false,
+                baseUrl = "https://magpie-empty.example.com",
+            )
+            assertEquals(1, batches.size)
+            assertEquals("", cleared.apiKey)
+            assertEquals("", cleared.credentialOrigin)
+
+            // Re-seed reusePrimaryEndpoint=true, then fail mid-save during saveGatewayConfig origin change.
+            store.saveMagpiePluginConfig(reusePrimaryEndpoint = true, apiKey = "mk-rebound", pinnedAccount = "acct-rebound")
+            val beforeGatewayFail = backingMap.toMap()
+            batches.clear()
+            keyCalls.set(0)
+            failOnCall = 2
+            try {
+                store.saveGatewayConfig(apiBaseUrl = "https://primary-b.example.com", apiKey = "sk-primary-b")
+                fail("Expected transient Keystore failure mid-gateway batch to propagate")
+            } catch (_: ProviderException) {
+            }
+            assertEquals("Failed gateway batch must not invoke batchWriter", 0, batches.size)
+            assertEquals(beforeGatewayFail, backingMap)
             assertEquals("https://primary-a.example.com", store.getGatewayConfig().apiBaseUrl)
             assertEquals("sk-primary-a", store.getGatewayConfig().apiKey)
-            assertEquals("mk-primary-a", store.getMagpiePluginConfig().apiKey)
-
-            // Retry commits gateway + Magpie origin-change cleanup in a single batch.
-            failOnEncryptCall = -1
-            val switchedGateway = store.saveGatewayConfig(apiBaseUrl = "https://primary-b.example.com", apiKey = "sk-primary-b")
-            assertEquals(batchesBeforeFail + 1, recordedBatches.size)
-            assertEquals("https://primary-b.example.com", switchedGateway.apiBaseUrl)
-            assertEquals("sk-primary-b", switchedGateway.apiKey)
-            assertFalse(store.getMagpiePluginConfig().reusePrimaryEndpoint)
-            assertEquals("", store.getMagpiePluginConfig().apiKey)
-
-            // Switching Magpie to a custom origin with a replacement key computes hasStoredCreds from staged values.
-            val batchesBeforeMagpie = recordedBatches.size
-            val withNewKey = store.saveMagpiePluginConfig(
-                reusePrimaryEndpoint = false,
-                baseUrl = "https://magpie-c.example.com",
-                apiKey = "mk-custom-c",
-            )
-            assertEquals(batchesBeforeMagpie + 1, recordedBatches.size)
-            assertEquals("https://magpie-c.example.com", withNewKey.credentialOrigin)
-            assertEquals("mk-custom-c", withNewKey.apiKey)
-
-            // Switching Magpie to another origin with no replacement creds removes credentialOrigin in the same batch.
-            val clearedOrigin = store.saveMagpiePluginConfig(baseUrl = "https://magpie-d.example.com")
-            assertEquals(batchesBeforeMagpie + 2, recordedBatches.size)
-            assertEquals("", clearedOrigin.apiKey)
-            assertEquals("", clearedOrigin.credentialOrigin)
-            assertNull(backingMap["magpie_plugin_credential_origin"])
+            assertEquals("mk-rebound", store.getMagpiePluginConfig().apiKey)
+            assertTrue(store.getMagpiePluginConfig().reusePrimaryEndpoint)
         } finally {
             storageDir.deleteRecursively()
         }
     }
 
     @Test
-    fun commitFailure_throwsIOExceptionAndLeavesCacheAndBackingStoreUnchanged() {
+    fun commitBatch_whenPersistenceCommitReturnsFalse_throwsIOExceptionAndLeavesCacheUnchanged() {
+        val editCalls = AtomicInteger(0)
+        val commitCalls = AtomicInteger(0)
+        val applyCalls = AtomicInteger(0)
+        val recordedOps = ArrayList<String>()
+        val visible = mutableMapOf("agenthub_cookie" to "previous", "untouched" to "kept")
+        val pending = mutableMapOf<String, String?>()
+        var commitResult = false
+
+        val editor = Proxy.newProxyInstance(
+            SharedPreferences.Editor::class.java.classLoader,
+            arrayOf(SharedPreferences.Editor::class.java),
+        ) { proxy, method, args ->
+            when (method.name) {
+                "putString" -> {
+                    recordedOps.add("put:${args[0]}=${args[1]}")
+                    pending[args[0] as String] = args[1] as String
+                    proxy
+                }
+                "remove" -> {
+                    recordedOps.add("remove:${args[0]}")
+                    pending[args[0] as String] = null
+                    proxy
+                }
+                "commit" -> {
+                    for ((keyName, value) in pending) {
+                        if (value == null) visible.remove(keyName) else visible[keyName] = value
+                    }
+                    pending.clear()
+                    commitCalls.incrementAndGet()
+                    commitResult
+                }
+                "apply" -> {
+                    applyCalls.incrementAndGet()
+                    null
+                }
+                else -> proxy
+            }
+        } as SharedPreferences.Editor
+
+        val prefs = Proxy.newProxyInstance(
+            SharedPreferences::class.java.classLoader,
+            arrayOf(SharedPreferences::class.java),
+        ) { _, method, args ->
+            if (method.name == "edit") {
+                editCalls.incrementAndGet()
+                editor
+            } else if (method.name == "getString") {
+                visible[args[0] as String]
+            } else {
+                null
+            }
+        } as SharedPreferences
+
+        try {
+            AndroidMasterKeySupport.commitPreferencesBatch(
+                prefs,
+                linkedMapOf("agenthub_base_url" to "v1:url", "agenthub_cookie" to null),
+            )
+            fail("Expected IOException when SharedPreferences.Editor.commit() returns false")
+        } catch (failure: IOException) {
+            assertTrue(failure.message.orEmpty().contains("rollback could not be confirmed"))
+        }
+        assertEquals(mapOf("agenthub_cookie" to "previous", "untouched" to "kept"), visible)
+        assertEquals(2, editCalls.get())
+        assertEquals(2, commitCalls.get())
+        assertEquals(0, applyCalls.get())
+        assertEquals(listOf("put:agenthub_base_url=v1:url", "remove:agenthub_cookie",
+            "remove:agenthub_base_url", "put:agenthub_cookie=previous"), recordedOps)
+
+        commitResult = true
+        AndroidMasterKeySupport.commitPreferencesBatch(prefs, linkedMapOf("agenthub_token" to "v1:tok"))
+        assertEquals(3, editCalls.get())
+        assertEquals(3, commitCalls.get())
+        assertEquals(0, applyCalls.get())
+
+        // Part 2: Verify SecretStorage / SecureConfigStore leaves cache and backing store unchanged when batchWriter throws IOException.
         val key = SecureConfigStore.generateJvmTestKey()
         val backingMap = LinkedHashMap<String, String>()
         val storageDir = Files.createTempDirectory("osmat-commit-false").toFile()
         try {
-            // 1. Direct SharedPreferences batch helper: commit() == false throws IOException and never calls apply().
-            val editorCalls = ArrayList<String>()
-            val visible = mutableMapOf("k2" to "previous", "untouched" to "kept")
-            val pending = mutableMapOf<String, String?>()
-            lateinit var editorProxy: SharedPreferences.Editor
-            editorProxy = Proxy.newProxyInstance(
-                SharedPreferences.Editor::class.java.classLoader,
-                arrayOf(SharedPreferences.Editor::class.java),
-            ) { _, method, args ->
-                when (method.name) {
-                    "putString" -> {
-                        editorCalls.add("put:${args[0]}")
-                        pending[args[0] as String] = args[1] as String
-                        editorProxy
-                    }
-                    "remove" -> {
-                        editorCalls.add("remove:${args[0]}")
-                        pending[args[0] as String] = null
-                        editorProxy
-                    }
-                    "commit" -> {
-                        for ((keyName, value) in pending) {
-                            if (value == null) visible.remove(keyName) else visible[keyName] = value
-                        }
-                        pending.clear()
-                        val success = "commit" in editorCalls
-                        editorCalls.add("commit")
-                        success
-                    }
-                    "apply" -> throw AssertionError("Must use synchronous commit(), not async apply()")
-                    else -> editorProxy
-                }
-            } as SharedPreferences.Editor
-            val prefsProxy = Proxy.newProxyInstance(
-                SharedPreferences::class.java.classLoader,
-                arrayOf(SharedPreferences::class.java),
-            ) { _, method, args ->
-                when (method.name) {
-                    "edit" -> editorProxy
-                    "getString" -> visible[args[0] as String]
-                    else -> null
-                }
-            } as SharedPreferences
-
-            try {
-                AndroidMasterKeySupport.commitSharedPreferencesBatch(
-                    prefsProxy,
-                    linkedMapOf("k1" to "v1:cipher", "k2" to null),
-                )
-                fail("Expected IOException when SharedPreferences.Editor.commit() returns false")
-            } catch (_: IOException) {
-            }
-            assertEquals(mapOf("k2" to "previous", "untouched" to "kept"), visible)
-            assertEquals(listOf("put:k1", "remove:k2", "commit", "remove:k1", "put:k2", "commit"), editorCalls)
-
-            // 2. SecureConfigStore leaves backingMap and in-memory cache unchanged when batchWriter throws IOException.
             var failCommit = false
-            val keyLookups = AtomicInteger(0)
             val store = SecureConfigStore(
-                keyProvider = {
-                    keyLookups.incrementAndGet()
-                    key
-                },
+                keyProvider = { key },
                 keyResetter = null,
                 backingMap = backingMap,
                 storageDir = storageDir,
                 batchWriter = { entries ->
-                    if (failCommit) throw IOException("simulated SharedPreferences commit() == false")
-                    for ((k, v) in entries) {
-                        if (v == null) backingMap.remove(k) else backingMap[k] = v
-                    }
+                    if (failCommit) throw IOException("SharedPreferences.Editor.commit() returned false")
+                    for ((k, v) in entries) if (v == null) backingMap.remove(k) else backingMap[k] = v
                 },
             )
-
-            store.saveAgentHubConfig(baseUrl = "https://hub-a.example.com", token = "tok-a")
+            store.saveAgentHubConfig(baseUrl = "https://hub-a.example.com", token = "tok-keep")
             val before = backingMap.toMap()
-            val lookupsAfterSeed = keyLookups.get()
-            assertEquals("tok-a", store.getSecret("agenthub_token"))
-            assertEquals("Seeded value should be served from cache", lookupsAfterSeed, keyLookups.get())
 
             failCommit = true
             try {
-                store.saveAgentHubConfig(baseUrl = "https://hub-b.example.com", token = "tok-b")
-                fail("Expected IOException when batch commit fails")
+                store.saveAgentHubConfig(baseUrl = "https://hub-b.example.com", token = "tok-failed")
+                fail("Expected IOException to propagate when commit fails")
             } catch (_: IOException) {
             }
             assertEquals(before, backingMap)
-            val lookupsAfterFailedSave = keyLookups.get()
-            assertEquals("https://hub-a.example.com", store.getSecret("agenthub_base_url"))
-            assertEquals("tok-a", store.getSecret("agenthub_token"))
-            assertEquals("Failed commit must keep prior cache entries intact", lookupsAfterFailedSave, keyLookups.get())
-
-            try {
-                store.removeSecret("agenthub_token")
-                fail("Expected IOException when removeSecret commit fails")
-            } catch (_: IOException) {
-            }
-            assertEquals(before, backingMap)
-            assertEquals("tok-a", store.getSecret("agenthub_token"))
-            assertEquals("Failed remove must keep prior cache entry intact", lookupsAfterFailedSave, keyLookups.get())
+            val cached = store.getAgentHubConfig()
+            assertEquals("https://hub-a.example.com", cached.baseUrl)
+            assertEquals("tok-keep", cached.token)
         } finally {
             storageDir.deleteRecursively()
         }

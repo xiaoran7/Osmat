@@ -5,14 +5,26 @@
  * Author: Tanner
  */
 import type { ClipboardEvent } from 'react';
-import type { WireImageAttachment } from '@osmat/protocol';
+import {
+  createNativeRunBodyBudgetTracker,
+  exceedsNativeRunBodyBudget,
+  MAX_IMAGE_FILE_BYTES,
+  MAX_IMAGE_TOTAL_BYTES,
+  MAX_REMOTE_ATTACHMENT_BYTES,
+  MAX_REMOTE_COMMAND_BYTES,
+  type RunPayloadBudgetInput,
+  type WireImageAttachment,
+} from '@osmat/protocol';
+import type { ComposerDocumentAttachment, ComposerImageAttachment, QuotedSnippet } from '../types/product';
 import type { ComposerPermission } from './composerPermissions';
+import { isWithinLocalDocumentBudget } from './composerQueueEdit';
 import { resolveWireWorkspaceId } from './agenthubSessionTree';
 import type { RemoteRunnerInfo } from './agenthubRemoteClient';
 import {
   createRemoteEnvelopeBudgetTracker,
   estimateRemoteCommandEnvelopeBytes,
   exceedsRemoteCommandBudget,
+  isWithinLocalImageBudget,
   type RemoteAttachmentWireItem,
   type RemoteCommandEnvelopeParams,
   type RemoteEnvelopeBudgetTracker,
@@ -280,4 +292,131 @@ export function handleComposerPasteEvent(
   }
   options.onFiles(files);
   return true;
+}
+
+export const NATIVE_PAYLOAD_TOO_LARGE_ZH = '消息与附件合计超过 32 MiB 请求上限，请移除部分附件或精简内容后重试';
+export const NATIVE_PAYLOAD_TOO_LARGE_EN =
+  'Message and attachments exceed the 32 MiB request limit. Remove some attachments or shorten your message and try again.';
+
+export interface NativeRunPayloadCheckInput {
+  prompt?: string;
+  quotes?: ReadonlyArray<Pick<QuotedSnippet, 'label' | 'text'>>;
+  images?: ReadonlyArray<Pick<ComposerImageAttachment, 'sizeBytes' | 'mediaType' | 'dataBase64' | 'name'>>;
+  documents?: ReadonlyArray<Pick<ComposerDocumentAttachment, 'sizeBytes' | 'mediaType' | 'dataBase64' | 'name' | 'extractedText'>>;
+  isEn: boolean;
+}
+
+export type NativeRunPayloadCheckResult =
+  | { ok: true }
+  | { ok: false; errorCode: 'image_limit' | 'document_limit' | 'payload_too_large'; errorMessage: string };
+
+export function validateNativeRunPayload(input: NativeRunPayloadCheckInput): NativeRunPayloadCheckResult {
+  const images = input.images ?? [];
+  const documents = input.documents ?? [];
+  if (!isWithinLocalImageBudget(images)) {
+    return {
+      ok: false,
+      errorCode: 'image_limit',
+      errorMessage: input.isEn
+        ? 'Use up to 5 MiB per image and 20 MiB in total.'
+        : '本机图片每张不超过 5 MiB，合计不超过 20 MiB',
+    };
+  }
+  if (!isWithinLocalDocumentBudget(documents)) {
+    return {
+      ok: false,
+      errorCode: 'document_limit',
+      errorMessage: input.isEn
+        ? 'Use up to 10 MiB per PDF and 20 MiB in total.'
+        : '本机 PDF 每份不超过 10 MiB，合计不超过 20 MiB',
+    };
+  }
+  if (
+    exceedsNativeRunBodyBudget({
+      prompt: input.prompt,
+      quotes: input.quotes,
+      images,
+      documents,
+    })
+  ) {
+    return {
+      ok: false,
+      errorCode: 'payload_too_large',
+      errorMessage: input.isEn ? NATIVE_PAYLOAD_TOO_LARGE_EN : NATIVE_PAYLOAD_TOO_LARGE_ZH,
+    };
+  }
+  return { ok: true };
+}
+
+export interface RemoteImageEnvelopeBudget extends Omit<RemoteCommandEnvelopeParams, 'attachments'> {
+  existingAttachments?: ReadonlyArray<RemoteAttachmentWireItem>;
+}
+
+export async function readImageFilesAsAttachments(
+  fileList: FileList | File[],
+  existingBytes = 0,
+  remote = false,
+  remoteEnvelope?: RemoteImageEnvelopeBudget,
+  nativeBudget?: RunPayloadBudgetInput,
+): Promise<{ images: ComposerImageAttachment[]; rejected: Array<{ name: string; reason: string }> }> {
+  const images: ComposerImageAttachment[] = [];
+  const rejected: Array<{ name: string; reason: string }> = [];
+  let total = remote ? 4 * Math.ceil(Math.max(0, existingBytes) / 3) : existingBytes;
+  const maxBytes = remote ? MAX_REMOTE_COMMAND_BYTES : MAX_IMAGE_TOTAL_BYTES;
+  const budgetTracker = remote && remoteEnvelope
+    ? createRemoteEnvelopeBudgetTracker(
+        { ...remoteEnvelope, attachments: remoteEnvelope.existingAttachments ?? [] },
+        MAX_REMOTE_COMMAND_BYTES,
+      )
+    : null;
+  const nativeTracker = !remote && nativeBudget ? createNativeRunBodyBudgetTracker(nativeBudget) : null;
+  for (const file of Array.from(fileList)) {
+    const mediaType = inferImageMediaType(file);
+    if (!mediaType) {
+      rejected.push({ name: file.name || 'file', reason: 'unsupported_type' });
+      break;
+    }
+    if (file.size <= 0 || file.size > (remote ? MAX_REMOTE_ATTACHMENT_BYTES : MAX_IMAGE_FILE_BYTES)) {
+      rejected.push({ name: file.name || 'image', reason: file.size ? 'too_large' : 'empty' });
+      break;
+    }
+    const name = file.name || `image.${mediaType.split('/')[1]}`;
+    const bytes = remote ? 4 * Math.ceil(file.size / 3) : file.size;
+    if (budgetTracker ? !budgetTracker.canFitBase64Bytes(name, mediaType, file.size) : total + bytes > maxBytes) {
+      rejected.push({ name, reason: 'limit_exceeded' });
+      break;
+    }
+    if (nativeTracker && !nativeTracker.canFitImage({ mediaType, name, sizeBytes: file.size })) {
+      rejected.push({ name, reason: 'payload_too_large' });
+      break;
+    }
+    try {
+      const buf = typeof file.arrayBuffer === 'function' ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array(0);
+      if (buf.length === 0) {
+        rejected.push({ name: file.name || 'image', reason: 'empty' });
+        break;
+      }
+      const dataBase64 = bytesToBase64(buf);
+      if (budgetTracker && !budgetTracker.tryAppend({ name, media_type: mediaType, encoding: 'base64', data: dataBase64 })) {
+        rejected.push({ name, reason: 'limit_exceeded' });
+        break;
+      }
+      if (nativeTracker && !nativeTracker.tryAppendImage({ mediaType, name, dataBase64 })) {
+        rejected.push({ name, reason: 'payload_too_large' });
+        break;
+      }
+      images.push({
+        id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        mediaType,
+        dataBase64,
+        sizeBytes: buf.length,
+      });
+      total += bytes;
+    } catch {
+      rejected.push({ name: file.name || 'image', reason: 'read_failed' });
+      break;
+    }
+  }
+  return { images, rejected };
 }

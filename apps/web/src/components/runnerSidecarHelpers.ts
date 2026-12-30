@@ -5,11 +5,15 @@
  */
 import { getMessages, type OsmatLocale } from '../i18n/messages';
 import { fetchWithAndroidLoopbackAuth, resolveHubApiUrl } from '../state/productApiClient';
+import { createBoundedAbort, raceWithAbortSignal } from '../utils/boundedAbort';
+import { OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 import type {
   DesktopOsmatRunnerStatus,
   DesktopRunnerActionOutcome,
   DesktopRunnerIpcResult,
 } from '../utils/tauriHostBridge';
+
+export { createBoundedAbort, raceWithAbortSignal };
 
 export const RUNNER_STATUS_TIMEOUT_MS = 8_000;
 export const RUNNER_ACTION_TIMEOUT_MS = 15_000;
@@ -65,6 +69,9 @@ export function resolveRunnerStateBadge(
   if (status?.hostNotRunning) {
     return { cls: 'pill-warn', label: m.ahRunnerHostNotRunning };
   }
+  if (status?.runnerStarting) {
+    return { cls: 'pill-warn', label: m.ahRunnerStarting };
+  }
   if (status?.state === 'managed_running') {
     if (status.remoteConnected === false) {
       return { cls: 'pill-warn', label: m.ahRunnerLocalOffline };
@@ -107,6 +114,39 @@ export function mergeHubAccountBindingStatus(
   return next;
 }
 
+export async function enrichTauriRunnerStatusWithHubBinding(
+  nativeStatus: DesktopOsmatRunnerStatus,
+  options: {
+    hasAgentHubAuth: boolean;
+    agentHubBaseUrl: string;
+    signal: AbortSignal;
+  },
+): Promise<DesktopOsmatRunnerStatus> {
+  if (
+    !options.hasAgentHubAuth ||
+    !nativeStatus.boundGateway ||
+    isGatewayMismatch(nativeStatus.boundGateway, options.agentHubBaseUrl) ||
+    typeof nativeStatus.accountBindingMismatch === 'boolean'
+  ) {
+    return nativeStatus;
+  }
+  try {
+    const hubRes = await fetchWithAndroidLoopbackAuth(
+      resolveHubApiUrl('/v1/desktop/osmat-runner/status'),
+      { signal: options.signal },
+    );
+    const hubData = (await raceWithAbortSignal(hubRes.json(), options.signal).catch(() => null)) as {
+      runner?: DesktopOsmatRunnerStatus;
+    } | null;
+    if (hubRes.ok && hubData?.runner) {
+      return mergeHubAccountBindingStatus(nativeStatus, hubData.runner);
+    }
+  } catch {
+    // Best-effort account mismatch merge; preserve Tauri IPC status.
+  }
+  return nativeStatus;
+}
+
 export function resolveRunnerBindAction(
   status: DesktopOsmatRunnerStatus | null,
   hasAgentHubAuth: boolean | undefined,
@@ -129,49 +169,21 @@ export function resolveRunnerBindAction(
   return null;
 }
 
-export function createBoundedAbort(timeoutMs: number, parentSignal?: AbortSignal) {
-  const ctrl = new AbortController();
-  let timedOut = false;
-  const onParentAbort = () => ctrl.abort();
-  if (parentSignal) {
-    if (parentSignal.aborted) ctrl.abort();
-    else parentSignal.addEventListener('abort', onParentAbort, { once: true });
-  }
-  const timer = globalThis.setTimeout(() => {
-    timedOut = true;
-    ctrl.abort();
-  }, timeoutMs);
-  return {
-    ctrl,
-    isTimedOut: () => timedOut,
-    cleanup: () => {
-      globalThis.clearTimeout(timer);
-      parentSignal?.removeEventListener('abort', onParentAbort);
-    },
+export function subscribeWakeRefresh(onResume: () => void): () => void {
+  const doc = typeof document !== 'undefined' ? document : null;
+  const win = typeof window !== 'undefined' ? window : null;
+  const handleResume = () => {
+    if (doc && doc.visibilityState !== 'visible') return;
+    onResume();
   };
-}
-
-export function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    return Promise.reject(new DOMException('Aborted', 'AbortError'));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
+  doc?.addEventListener?.('visibilitychange', handleResume);
+  win?.addEventListener?.('online', handleResume);
+  win?.addEventListener?.(OSMAT_POWER_RESUMED_EVENT, handleResume);
+  return () => {
+    doc?.removeEventListener?.('visibilitychange', handleResume);
+    win?.removeEventListener?.('online', handleResume);
+    win?.removeEventListener?.(OSMAT_POWER_RESUMED_EVENT, handleResume);
+  };
 }
 
 export function formatLocalClockTime(ms: number): string {
@@ -240,7 +252,7 @@ export interface AutoBindRunnerDeps {
   pushToast: (message: string) => void;
 }
 
-export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<void> {
+export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<boolean> {
   const {
     inTauri,
     currentStatus,
@@ -260,16 +272,16 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
       if (started.data.status) setStatus(started.data.status);
       if (!started.data.ok || !started.data.status.running) {
         pushToast(started.data.message || started.data.error || m.ahRunnerStartFailed);
-        return;
+        return false;
       }
     } else if (started && !started.ok && !('status' in started)) {
       pushToast(m.ahRunnerStartErrToast(started.error || m.ahRunnerDesktopCallErr));
-      return;
+      return false;
     } else {
       if (started?.status) setStatus(started.status);
       if (!started || !started.ok || !started.status.running) {
         pushToast(started?.message || started?.error || m.ahRunnerStartFailed);
-        return;
+        return false;
       }
     }
   }
@@ -290,4 +302,5 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
           : m.ahRunnerBoundToast
         : m.ahRunnerBindHttpFailed(data.statusCode)),
   );
+  return data.ok;
 }

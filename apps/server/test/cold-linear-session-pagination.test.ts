@@ -5,7 +5,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
 import { ProductStore } from '../src/product-store.js';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
@@ -146,7 +146,49 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
         expect(getHotSessionIds(store)).toEqual([]);
         const expected = buildSessionPageFromFull(refFull, opts);
         expect(coldPage).toEqual(expected);
+        store.getSession(sessionId);
+        expect(store.getSessionPage(sessionId, opts)).toEqual(expected);
       }
+    }
+  });
+
+  it('drops idle SQLite history independently without losing active or memory-only sessions', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await makeTempDir('osmat-idle-sessions-');
+    const store = new ProductStore({ dataDir });
+    const memory = new ProductStore();
+    vi.useFakeTimers();
+    try {
+      for (const sessionId of ['idle', 'active', 'recent']) {
+        store.createSession({ sessionId });
+        store.appendSessionEntriesFast(sessionId, makeLinearEntries(10));
+      }
+      const page = store.getSessionPage('idle', { limit: 2, tail: true });
+      memory.createSession({ sessionId: 'memory', entries: makeLinearEntries(10) });
+      store.registerRun('run', 'active');
+      await store.flush();
+      vi.advanceTimersByTime(40_000);
+      store.getSession('recent');
+      vi.advanceTimersByTime(20_001);
+      expect(getHotSessionIds(store)).toEqual(['active', 'recent']);
+      expect(store.getSessionPage('idle', { limit: 2, tail: true })).toEqual(page);
+      store.finishRun('run');
+      vi.advanceTimersByTime(60_000);
+      expect(getHotSessionIds(store)).toEqual([]);
+      expect(store.appendSessionEntriesFast('idle', [mkEntry('e-9', 'e-8', 'assistant', 'edited')])).toBe(true);
+      expect(store.getSession('idle')?.entries).toHaveLength(10);
+      expect(store.getSession('idle')?.entries.at(-1)?.content).toBe('edited');
+      expect(memory.getSession('memory')?.entries).toHaveLength(10);
+      vi.advanceTimersByTime(59_999);
+      store.updateSessionTodosFast('idle', []);
+      vi.advanceTimersByTime(1);
+      expect(getHotSessionIds(store)).toEqual(['idle']);
+      vi.advanceTimersByTime(60_000);
+      expect(getHotSessionIds(store)).toEqual([]);
+    } finally {
+      store.close();
+      memory.close();
+      vi.useRealTimers();
     }
   });
 
@@ -189,7 +231,7 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
     expect(getHotSessionIds(reopened)).toEqual([]);
   });
 
-  it('opens a pre-index v13 database and cold-pages the existing fork without rewriting it', async () => {
+  it.each([13, 14])('opens a pre-index v%d database and cold-pages the existing fork without rewriting it', async (version) => {
     const sqlite = tryLoadNodeSqlite();
     if (!sqlite) return;
     const dataDir = await makeTempDir('osmat-v13-branch-index-');
@@ -203,7 +245,11 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
     }
     const database = new sqlite.DatabaseSync(join(dataDir, 'osmat-product.db'));
     try {
-      expect(database.prepare('PRAGMA user_version').get()?.user_version).toBe(13);
+      expect(database.prepare('PRAGMA user_version').get()?.user_version).toBe(14);
+      if (version === 13) {
+        database.exec('ALTER TABLE sessions DROP COLUMN permission_policy;');
+        database.exec('ALTER TABLE sessions DROP COLUMN assistant_id; ALTER TABLE sessions DROP COLUMN assistant_instruction; PRAGMA user_version = 13;');
+      }
       database.exec('DROP INDEX idx_entries_branch_nodes');
     } finally {
       database.close();
@@ -290,6 +336,7 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
       title: 'Malformed JSON',
       entries: makeLinearEntries(5),
     });
+    expect(seed.getSessionPage('s_malformed', { tail: true, limit: 1 })?.contextSummary?.entryCount).toBe(5);
     await seed.flush();
     seed.close();
 
@@ -402,11 +449,88 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
     const internal = upgraded as unknown as {
       db: { prepare: (sql: string) => { get: () => Record<string, unknown> | undefined } };
     };
-    expect(Number(internal.db.prepare('PRAGMA user_version').get()?.user_version)).toBe(13);
+    expect(Number(internal.db.prepare('PRAGMA user_version').get()?.user_version)).toBe(14);
     expect(upgraded.getSessionMeta('s_mig_linear')?.hasBranches).toBe(false);
     expect(upgraded.getSessionMeta('s_mig_flat')?.hasBranches).toBe(false);
     expect(upgraded.getSessionMeta('s_mig_branched')?.hasBranches).toBe(true);
     expect(upgraded.getSessionMeta('s_mig_all_user')?.hasBranches).toBe(true);
     expect(upgraded.getSessionMeta('s_mig_malformed')?.hasBranches).toBe(true);
+  });
+
+  it('keeps cold and hot session page todos identical after explicit updateSession and updateSessionTodosFast patches', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await makeTempDir('osmat-cold-hot-todo-parity-');
+    const patchedTodos = [{ id: 'todo-1', title: 'Patched linear task', status: 'completed' as const }];
+
+    const seed = new ProductStore({ dataDir });
+    seed.createSession({ sessionId: 's_todo_patch', title: 'Todo Patch', entries: makeLinearEntries(12, true) });
+    const updated = seed.updateSession('s_todo_patch', { todos: patchedTodos });
+    expect(updated?.todos).toEqual(patchedTodos);
+    await seed.flush();
+    seed.close();
+
+    const store1 = new ProductStore({ dataDir });
+    cleanups.push(async () => { store1.close(); });
+    const opts = { activeBranchOnly: true, tail: true, limit: 5 };
+    const coldPage1 = store1.getSessionPage('s_todo_patch', opts);
+    expect(getHotSessionIds(store1)).toEqual([]);
+    expect(coldPage1?.session.todos).toEqual(patchedTodos);
+
+    const full1 = store1.getSession('s_todo_patch')!;
+    expect(full1.todos).toEqual(patchedTodos);
+    const hotPage1 = store1.getSessionPage('s_todo_patch', opts);
+    expect(hotPage1).toEqual(coldPage1);
+    expect(hotPage1).toEqual(buildSessionPageFromFull(full1, opts));
+
+    // Explicit clear to [] via updateSessionTodosFast must persist across cold and hot reads
+    store1.updateSessionTodosFast('s_todo_patch', []);
+    await store1.flush();
+
+    const store2 = new ProductStore({ dataDir });
+    cleanups.push(async () => { store2.close(); });
+    const coldPage2 = store2.getSessionPage('s_todo_patch', opts);
+    expect(getHotSessionIds(store2)).toEqual([]);
+    expect(coldPage2?.session.todos).toEqual([]);
+
+    const full2 = store2.getSession('s_todo_patch')!;
+    expect(full2.todos).toEqual([]);
+    const hotPage2 = store2.getSessionPage('s_todo_patch', opts);
+    expect(hotPage2).toEqual(coldPage2);
+    expect(hotPage2).toEqual(buildSessionPageFromFull(full2, opts));
+  });
+
+  it('keeps cold branched session page todos identical to hot reads after explicit patches and [] clears', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await makeTempDir('osmat-cold-branch-todo-parity-');
+    const patchedTodos = [{ id: 'todo-b', title: 'Patched branch task', status: 'completed' as const }];
+    const entries = [...makeLinearEntries(12, true), mkEntry('alt', 'e-8', 'assistant', 'branched reply')];
+
+    const seed = new ProductStore({ dataDir });
+    seed.createSession({ sessionId: 's_branch_todo', title: 'Branched Todo', entries, activeLeafId: 'alt' });
+    expect(seed.updateSession('s_branch_todo', { todos: patchedTodos })?.todos).toEqual(patchedTodos);
+    await seed.flush();
+    seed.close();
+
+    const opts = { activeBranchOnly: true, tail: true, limit: 5 };
+    const store1 = new ProductStore({ dataDir });
+    cleanups.push(async () => { store1.close(); });
+    const coldPage1 = store1.getSessionPage('s_branch_todo', opts);
+    expect(getHotSessionIds(store1)).toEqual([]);
+    expect(coldPage1?.session.todos).toEqual(patchedTodos);
+    const full1 = store1.getSession('s_branch_todo')!;
+    expect(store1.getSessionPage('s_branch_todo', opts)).toEqual(coldPage1);
+    expect(buildSessionPageFromFull(full1, opts)).toEqual(coldPage1);
+
+    store1.updateSessionTodosFast('s_branch_todo', []);
+    await store1.flush();
+
+    const store2 = new ProductStore({ dataDir });
+    cleanups.push(async () => { store2.close(); });
+    const coldPage2 = store2.getSessionPage('s_branch_todo', opts);
+    expect(getHotSessionIds(store2)).toEqual([]);
+    expect(coldPage2?.session.todos).toEqual([]);
+    const full2 = store2.getSession('s_branch_todo')!;
+    expect(store2.getSessionPage('s_branch_todo', opts)).toEqual(coldPage2);
+    expect(buildSessionPageFromFull(full2, opts)).toEqual(coldPage2);
   });
 });

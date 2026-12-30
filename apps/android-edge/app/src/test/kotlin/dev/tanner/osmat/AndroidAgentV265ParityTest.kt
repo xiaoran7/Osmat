@@ -36,6 +36,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.security.KeyPairGenerator
+import java.security.Signature
+import java.security.spec.ECGenParameterSpec
 import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -96,6 +99,7 @@ class AndroidAgentV265ParityTest {
                 toolCalls = listOf(PhoneDirectWireClient.AgentToolCall("tc_1", "ping_box", """{"opt":"a"}""", buildJsonObject { put("opt", "a") })),
                 thinkingBlocks = listOf(
                     PhoneDirectWireClient.AgentThinkingBlock(thinking = "deep step", signature = "sig_abc"),
+                    PhoneDirectWireClient.AgentThinkingBlock(thinking = "gemini step", thoughtSignature = "sig_gemini"),
                     PhoneDirectWireClient.AgentThinkingBlock(redactedData = "redacted_blob"),
                 ),
                 reasoningContent = "openai reasoning chain",
@@ -109,7 +113,8 @@ class AndroidAgentV265ParityTest {
             msgs, listOf(toolSpec, emptyObjSpec), PhoneDirectWireClient.WireProtocol.GEMINI, reasoningEffort = "high",
         ))
         assertTrue(geminiRaw.contains("\"inlineData\"") && geminiRaw.contains("\"functionCall\"") && geminiRaw.contains("\"functionResponse\"") && geminiRaw.contains("\"_note\""))
-        assertTrue(geminiRaw.contains("\"thoughtSignature\":\"sig_abc\""))
+        assertTrue(geminiRaw.contains("\"thoughtSignature\":\"sig_gemini\""))
+        assertFalse(geminiRaw.contains("\"thoughtSignature\":\"sig_abc\""))
         assertFalse(geminiRaw.contains("\"additionalProperties\"") || geminiRaw.contains("\"\$schema\"") || geminiRaw.contains("\"default\""))
 
         // 2. Anthropic payload: image block + thinking/signature + redacted_thinking replay
@@ -118,6 +123,7 @@ class AndroidAgentV265ParityTest {
             msgs, listOf(toolSpec), PhoneDirectWireClient.WireProtocol.MESSAGES, reasoningEffort = "medium",
         ))
         assertTrue(anthropicRaw.contains("\"signature\":\"sig_abc\"") && anthropicRaw.contains("\"redacted_thinking\"") && anthropicRaw.contains("\"media_type\":\"image/png\""))
+        assertFalse(anthropicRaw.contains("sig_gemini"))
 
         // 3. OpenAI Chat Completions & Responses payloads: reasoning_content + image_url / input_image
         val chatRaw = wire.buildAgentPayload(
@@ -255,6 +261,18 @@ class AndroidAgentV265ParityTest {
         val fakePngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4)
         val fakeJpgBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 5, 6, 7, 8)
         val shotCounter = AtomicInteger(0)
+        val shizukuController = ShizukuController().also { ctrl ->
+            val kp = KeyPairGenerator.getInstance("EC").apply {
+                initialize(ECGenParameterSpec("secp256r1"))
+            }.generateKeyPair()
+            val challenge = ctrl.issueArmChallenge()
+            val sig = Signature.getInstance("SHA256withECDSA").run {
+                initSign(kp.private)
+                update(challenge.challengeBytes)
+                sign()
+            }
+            assertTrue(ctrl.armWithVerifiedSignature(sig, challenge.challengeBytes, kp.public))
+        }
         val fakeShizuku = ShizukuStepExecutor(
             context = null,
             backend = object : ShizukuStepExecutor.StepBackend {
@@ -281,7 +299,7 @@ class AndroidAgentV265ParityTest {
                 override fun resolveLaunchComponent(query: String): Pair<String, String>? = null
                 override fun displaySize(displayId: Int) = 1080 to 2400
             },
-            controller = ShizukuController(),
+            controller = shizukuController,
         )
 
         val seenRequests = ArrayList<PhoneDirectWireClient.AgentWireRequest>()

@@ -13,6 +13,8 @@ export const STORE_TOAST_MESSAGES_EN = {
   toastConnectionInterrupted: (detail: string) => `Connection interrupted: ${detail}`,
   toastDisconnectedBackgroundRunning: 'Connection lost. The task is still running in the background and will resume automatically when reconnected.',
   toastSteerKeptInQueue: 'Could not send immediately. Your message remains in the queue.',
+  toastPayloadTooLarge: 'Message and attachments exceed the 32 MiB request limit. Remove some attachments or shorten your message and try again.',
+  toastSteerConfigChangedQueued: 'Settings changed for this run. Your message has been queued to run next with the new settings.',
   toastGenerationStopped: 'Generation stopped',
   toastGenerationStopUnconfirmed: 'Could not confirm the task stopped. Refresh the conversation to check.',
   toastRunAlreadyActive: 'A conversation is already running. Please wait or stop it first.',
@@ -50,6 +52,11 @@ export const STORE_TOAST_MESSAGES_EN = {
   toastGatewayUrlReset: 'Restored default local auto-connect',
   toastRollbackFailed: 'Rollback failed',
   toastCheckpointRestored: (filePath: string) => `Restored file ${filePath}`,
+  turnRestoreRequiresServerHub: 'Connect to the local server hub to restore by turn.',
+  turnRestoreRequestFailed: 'Restore request failed',
+  toastTurnRestoredConversation: 'Restored conversation to the selected step',
+  toastTurnRestoredFiles: (count: number) => `Restored ${count} file ${count === 1 ? 'change' : 'changes'}`,
+  toastTurnRestoredBoth: (count: number) => `Restored conversation and ${count} file ${count === 1 ? 'change' : 'changes'}`,
   toastSettingsSaved: 'Settings saved',
   toastSettingsSaveFailed: 'Failed to save settings. Please check the service connection.',
 
@@ -81,4 +88,7 @@ export const STORE_TOAST_MESSAGES_EN = {
   workspaceFilesReadFileFailed: 'Unable to read file',
   workspaceFilesQuoteToChat: 'Quote in chat',
   toastFileQuoted: (filePath: string) => `Quoted ${filePath}`,
+
+  // Web Push & remote deep links
+  toastRemoteDeepLinkUnavailable: 'The workstation or session from this notification is unavailable in the current workspace. Check the workspace switcher or devices list.',
 } as const satisfies StoreToastMessages;

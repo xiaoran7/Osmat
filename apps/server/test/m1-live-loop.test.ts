@@ -5,7 +5,7 @@
  * - Full HTTP `POST /v1/runs/live` + `/v1/workspace/*` multi-turn SSE roundtrip
  * Author: Tanner
  */
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -381,5 +381,214 @@ describe('@osmat/server v0.4.0 M1 workspace jail, QuickJS-WASI sandbox & live lo
       body: JSON.stringify({ path: '../outside.txt', content: 'nope' }),
     });
     expect(escapeHttp.status).toBe(403);
+  }, 20_000);
+
+  it('cancels active live loop on client disconnect without orphaned writes, Magpie probe, or completed run record', async () => {
+    const wsDir = await makeTempDir('osmat-m1-abort-');
+    let upstreamTurns = 0;
+    let magpieProbeCalls = 0;
+    let signalTurn1Started!: () => void;
+    const turn1Started = new Promise<void>((resolve) => {
+      signalTurn1Started = resolve;
+    });
+    let signalUpstreamClosed!: () => void;
+    const upstreamClosed = new Promise<void>((resolve) => {
+      signalUpstreamClosed = resolve;
+    });
+    let releaseTurn1!: () => void;
+    const turn1Gate = new Promise<void>((resolve) => {
+      releaseTurn1 = resolve;
+    });
+
+    const mockUpstream = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      for await (const _chunk of req) { /* drain */ }
+      if (req.method === 'POST' && req.url === '/v1/messages') {
+        upstreamTurns += 1;
+        if (upstreamTurns === 1) {
+          res.once('close', () => signalUpstreamClosed());
+          signalTurn1Started();
+          await turn1Gate;
+          if (res.destroyed || res.writableEnded) return;
+          const callJson = JSON.stringify({
+            path: 'orphaned-after-disconnect.txt',
+            content: 'must not be written after client disconnect\n',
+          });
+          writeAnthropicSse(res, [
+            { event: 'message_start', data: { type: 'message_start', message: { model: 'claude-opus-4-6-202605', usage: { input_tokens: 120 } } } },
+            { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_abort_1', name: 'write_file', input: {} } } },
+            { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: callJson } } },
+            { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+            { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 24 } } },
+            { event: 'message_stop', data: { type: 'message_stop' } },
+          ]);
+          return;
+        }
+        writeAnthropicSse(res, [
+          { event: 'message_start', data: { type: 'message_start', message: { model: 'claude-opus-4-6-202605', usage: { input_tokens: 140 } } } },
+          { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+          { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'unexpected turn 2' } } },
+          { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+          { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 10 } } },
+          { event: 'message_stop', data: { type: 'message_stop' } },
+        ]);
+        return;
+      }
+      if (req.url?.includes('/route') || req.url?.includes('/sessions')) {
+        magpieProbeCalls += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ provider: 'anthropic-direct', model: 'claude-opus-4-6-202605' }));
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+
+    await new Promise<void>((resolveListen) => mockUpstream.listen(0, '127.0.0.1', resolveListen));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          if (!mockUpstream.listening) return resolveClose();
+          mockUpstream.closeAllConnections?.();
+          mockUpstream.close(() => resolveClose());
+        }),
+    );
+    const mockPort = (mockUpstream.address() as AddressInfo).port;
+    const hub = createOsmatServer({
+      port: 0,
+      workspaceDir: wsDir,
+      magpieUrl: `http://127.0.0.1:${mockPort}`,
+      skipAdbProbe: true,
+    });
+    hub.magpieLifecycle.install({ enabled: true });
+    cleanups.push(() => hub.shutdown());
+    const started = await hub.start(0, '127.0.0.1');
+
+    const clientAbort = new AbortController();
+    const requestPromise = fetch(`${started.url}/v1/runs/live`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: clientAbort.signal,
+      body: JSON.stringify({
+        sessionId: 'osmat_sess_m1_abort',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'pi-sovereign',
+        prompt: 'Write orphaned-after-disconnect.txt',
+      }),
+    }).catch(() => null);
+
+    await turn1Started;
+    clientAbort.abort();
+    await upstreamClosed;
+    releaseTurn1();
+    await requestPromise;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    expect(upstreamTurns).toBe(1);
+    expect(magpieProbeCalls).toBe(0);
+    await expect(access(join(wsDir, 'orphaned-after-disconnect.txt'))).rejects.toThrow();
+    expect(hub.store.listRuns()).toHaveLength(0);
+  }, 20_000);
+
+  it('forwards hostHandlers and productionOnly into run_codemode on POST /v1/runs/live', async () => {
+    const wsDir = await makeTempDir('osmat-m1-codemode-host-');
+    await mkdir(join(wsDir, 'src'), { recursive: true });
+    await writeFile(join(wsDir, 'src', 'target.ts'), 'export const LIVE_TOKEN = "OSMAT_CODEMODE_HOST_OK";\n', 'utf8');
+    await writeFile(join(wsDir, 'README.md'), '# Unrelated readme\n', 'utf8');
+
+    let turnCounter = 0;
+    const mockUpstream = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      for await (const _chunk of req) { /* drain */ }
+      if (req.method === 'POST' && req.url === '/v1/messages') {
+        turnCounter += 1;
+        if (turnCounter === 1) {
+          const callJson = JSON.stringify({
+            code: [
+              'const grepRes = await tools.grep_search({ query: "OSMAT_CODEMODE_HOST_OK" });',
+              'const globRes = await tools.glob_files({ pattern: "src/**/*.ts" });',
+              'let staticMockBlocked = false;',
+              'try { await tools.commerce_fetch_sku({ platform: "taobao" }); } catch { staticMockBlocked = true; }',
+              'return { grepRes, globRes, staticMockBlocked };',
+            ].join('\n'),
+          });
+          writeAnthropicSse(res, [
+            { event: 'message_start', data: { type: 'message_start', message: { model: 'claude-opus-4-6-202605', usage: { input_tokens: 150 } } } },
+            { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_cm_host', name: 'codemode', input: {} } } },
+            { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: callJson } } },
+            { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+            { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 45 } } },
+            { event: 'message_stop', data: { type: 'message_stop' } },
+          ]);
+          return;
+        }
+        writeAnthropicSse(res, [
+          { event: 'message_start', data: { type: 'message_start', message: { model: 'claude-opus-4-6-202605', usage: { input_tokens: 210 } } } },
+          { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+          { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Codemode host tools verified.' } } },
+          { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+          { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 12 } } },
+          { event: 'message_stop', data: { type: 'message_stop' } },
+        ]);
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not_found' }));
+    });
+
+    await new Promise<void>((resolveListen) => mockUpstream.listen(0, '127.0.0.1', resolveListen));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          if (!mockUpstream.listening) return resolveClose();
+          mockUpstream.closeAllConnections?.();
+          mockUpstream.close(() => resolveClose());
+        }),
+    );
+    const mockPort = (mockUpstream.address() as AddressInfo).port;
+    const hub = createOsmatServer({
+      port: 0,
+      workspaceDir: wsDir,
+      magpieUrl: `http://127.0.0.1:${mockPort}`,
+      skipAdbProbe: true,
+    });
+    hub.magpieLifecycle.install({ enabled: true });
+    cleanups.push(() => hub.shutdown());
+    const started = await hub.start(0, '127.0.0.1');
+
+    const liveRes = await fetch(`${started.url}/v1/runs/live`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: 'osmat_sess_m1_codemode_host',
+        modelId: 'anthropic/claude-opus-4-6',
+        harnessMode: 'pi-sovereign',
+        prompt: 'Use codemode grep_search and glob_files on src/**/*.ts',
+      }),
+    });
+    expect(liveRes.status).toBe(200);
+    const liveBody = (await liveRes.json()) as {
+      ok: boolean;
+      loop: { entries: Array<{ kind: string; toolName?: string; content?: string }> };
+    };
+    expect(liveBody.ok).toBe(true);
+
+    const toolResult = liveBody.loop.entries.find(
+      (entry) => entry.kind === 'tool_result' && entry.toolName === 'codemode' && typeof entry.content === 'string',
+    );
+    expect(toolResult?.content).toBeDefined();
+    const summary = JSON.parse(toolResult!.content!) as { ok: boolean; finalOutput: string };
+    expect(summary.ok).toBe(true);
+    const payload = JSON.parse(summary.finalOutput) as {
+      grepRes: { matches?: Array<{ path: string; line?: number; text?: string }> } | Array<{ path: string }>;
+      globRes: { files?: string[] } | string[];
+      staticMockBlocked: boolean;
+    };
+
+    const grepMatches = Array.isArray(payload.grepRes) ? payload.grepRes : (payload.grepRes.matches ?? []);
+    expect(grepMatches).toHaveLength(1);
+    expect(grepMatches[0]!.path).toBe('src/target.ts');
+
+    const globFiles = Array.isArray(payload.globRes) ? payload.globRes : (payload.globRes.files ?? []);
+    expect(globFiles).toEqual(['src/target.ts']);
+    expect(payload.staticMockBlocked).toBe(true);
   }, 20_000);
 });

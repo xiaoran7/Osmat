@@ -91,6 +91,7 @@ export function migrateSharedDraftSyncState(
 }
 
 const endpointCapabilities = new Map<string, DraftEndpointCapability>();
+const inferredUnsupportedEndpoints = new Set<string>();
 const capabilityListeners = new Set<() => void>();
 let capabilityResetGen = 0;
 const draftEditGenerations = new Map<string, number>();
@@ -142,13 +143,43 @@ export function getDraftEndpointCapability(endpoint?: string): DraftEndpointCapa
 
 export function setDraftEndpointCapability(endpoint: string | undefined, capability: DraftEndpointCapability): void {
   const key = normalizeDraftEndpoint(endpoint);
+  inferredUnsupportedEndpoints.delete(key);
   if (endpointCapabilities.get(key) === capability) return;
   endpointCapabilities.set(key, capability);
   notifyDraftCapabilityListeners();
 }
 
+export function syncDraftEndpointCapabilityFromSnapshot(
+  endpoint: string | undefined,
+  snapshot: {
+    gateway?: unknown;
+    error?: unknown;
+    archives?: unknown;
+    sessions?: ReadonlyArray<{ composer?: unknown }>;
+  },
+): void {
+  if (snapshot.gateway || snapshot.error || snapshot.archives === undefined) return;
+  const key = normalizeDraftEndpoint(endpoint);
+  const current = endpointCapabilities.get(key) ?? 'unknown';
+  if (snapshot.archives === null) {
+    const hasComposerField = Boolean(snapshot.sessions?.some((session) => session.composer !== undefined));
+    if (!hasComposerField && current === 'unknown') {
+      inferredUnsupportedEndpoints.add(key);
+      endpointCapabilities.set(key, 'unsupported');
+      notifyDraftCapabilityListeners();
+    }
+    return;
+  }
+  if (current === 'unsupported' && inferredUnsupportedEndpoints.has(key)) {
+    inferredUnsupportedEndpoints.delete(key);
+    endpointCapabilities.delete(key);
+    notifyDraftCapabilityListeners();
+  }
+}
+
 export function resetDraftEndpointCapabilities(): void {
   capabilityResetGen += 1;
+  inferredUnsupportedEndpoints.clear();
   if (endpointCapabilities.size === 0) return;
   endpointCapabilities.clear();
   notifyDraftCapabilityListeners();
@@ -194,6 +225,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   let busy = false;
   let blocked = false;
   let localDirty = false;
+  let pendingClearFlush = false;
   let localEditGen = 0;
   let baseRevision: number | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -213,6 +245,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   const remember = (revision: number, dirty: boolean, meta?: { ownerTabId?: string; textHash?: string }) => {
     if (!dirty) {
       localDirty = false;
+      pendingClearFlush = false;
       baseRevision = revision;
       const latest = readDraftSyncState(storageKey);
       if (isOtherTabDirty(latest) && latest!.revision >= revision) {
@@ -318,6 +351,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       return;
     }
     blocked = true;
+    pendingClearFlush = false;
     onConflict(remote);
     onStatus('conflict', null);
   };
@@ -327,6 +361,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     if (!allowHidden && typeof document !== 'undefined' && document.hidden) return;
     if (getDraftEndpointCapability(endpoint) === 'unsupported') {
       blocked = true;
+      pendingClearFlush = false;
       clearTimers();
       onStatus('unsupported', 'unsupported');
       return;
@@ -347,6 +382,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
             ? Math.max(baseRevision ?? 0, currentSync.revision)
             : (baseRevision ?? 0))
           : (currentSync?.revision ?? 0);
+        if (allowHidden && initial === '') pendingClearFlush = false;
         const saved = initial === ''
           ? await request(path, { action: 'save_draft', text: initial, revision: pushRevision }, true)
           : await request(path, { action: 'save_draft', text: initial, revision: pushRevision });
@@ -369,11 +405,11 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       setDraftEndpointCapability(endpoint, 'supported');
       if (initial !== getText()) {
         const latestSync = refreshFromStorage();
+        const knownRevision = Math.max(baseRevision ?? 0, currentSync?.revision ?? 0, latestSync?.revision ?? 0);
         if (
           remote.text === initial
-          && remote.revision > 0
-          && (currentSync === null || currentSync.revision === 0)
-          && (latestSync === null || latestSync.revision === 0)
+          && !isOtherTabDirty(latestSync)
+          && remote.revision > knownRevision
         ) {
           localDirty = true;
           baseRevision = remote.revision;
@@ -390,6 +426,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
         }
         if (latestSync!.textHash && latestSync!.textHash === hashDraftText(initial)) {
           blocked = true;
+          pendingClearFlush = false;
           onConflict(remote);
           onStatus('conflict', null);
           return;
@@ -403,6 +440,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       const action = draftAction(initial, remote, effectiveSync);
       if (action === 'conflict') {
         blocked = true;
+        pendingClearFlush = false;
         onConflict(remote);
         onStatus('conflict', null);
         return;
@@ -420,6 +458,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
         return;
       }
       if (action === 'push') {
+        if (allowHidden && initial === '') pendingClearFlush = false;
         const saved = initial === ''
           ? await request(path, { action: 'save_draft', text: initial, revision: remote.revision }, true)
           : await request(path, { action: 'save_draft', text: initial, revision: remote.revision });
@@ -443,6 +482,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       if (classified.kind === 'unsupported') {
         setDraftEndpointCapability(endpoint, 'unsupported');
         blocked = true;
+        pendingClearFlush = false;
         clearTimers();
         onConflict(null);
         onStatus('unsupported', 'unsupported');
@@ -460,6 +500,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
         } catch (followUp) {
           if (!active || resetGen !== capabilityResetGen) return;
           const next = classifyDraftError(followUp);
+          if (next.kind === 'unsupported') pendingClearFlush = false;
           onStatus(next.kind === 'unsupported' ? 'unsupported' : 'error', next.kind);
         }
         return;
@@ -468,8 +509,16 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     } finally {
       busy = false;
       if (active && !blocked && resetGen === capabilityResetGen) {
-        if (initial !== getText()) schedule();
-        else if (deferPull) scheduleDeferredPull();
+        if (pendingClearFlush && getText() === '') {
+          pendingClearFlush = false;
+          void reconcile(true);
+        } else if (initial !== getText()) {
+          schedule();
+        } else if (deferPull) {
+          scheduleDeferredPull();
+        }
+      } else {
+        pendingClearFlush = false;
       }
     }
   };
@@ -493,6 +542,10 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
       if (!localDirty && current && !isOtherTabDirty(current)) baseRevision = current.revision;
       localDirty = true;
       remember(baseRevision ?? current?.revision ?? 0, true, { ownerTabId: tabId, textHash: clearHash });
+    }
+    if (busy) {
+      pendingClearFlush = true;
+      return;
     }
     void reconcile(true);
   };
@@ -519,6 +572,8 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   };
   const notifyLocalChange = (hasConflict: boolean) => {
     clearDeferredPull();
+    const currentText = getText();
+    if (currentText !== '') pendingClearFlush = false;
     localEditGen += 1;
     bumpDraftEditGeneration(storageKey);
     const current = refreshFromStorage();
@@ -527,11 +582,12 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     }
     localDirty = true;
     const rev = baseRevision ?? (current && !isOtherTabDirty(current) ? current.revision : 0);
-    remember(rev, true, { ownerTabId: tabId, textHash: hashDraftText(getText()) });
+    remember(rev, true, { ownerTabId: tabId, textHash: hashDraftText(currentText) });
     if (!hasConflict && !blocked) schedule();
   };
   const resolveKeepLocal = (revision: number) => {
     clearDeferredPull();
+    pendingClearFlush = false;
     localEditGen += 1;
     bumpDraftEditGeneration(storageKey);
     localDirty = true;
@@ -543,6 +599,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   };
   const resolveUseRemote = (remote: SharedDraftSnapshot) => {
     clearDeferredPull();
+    pendingClearFlush = false;
     setText(remote.text);
     remember(remote.revision, false);
     blocked = false;
@@ -551,6 +608,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
   };
   const stop = () => {
     active = false;
+    pendingClearFlush = false;
     clearTimers();
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', refresh);
     if (typeof window !== 'undefined') {
@@ -650,6 +708,9 @@ export function useSharedDraft(
     }
     engine.flushClear();
   }, [enabled, storage]);
+  const restoreLocal = useCallback((value: string) => {
+    change(value);
+  }, [change]);
   const keepLocal = useCallback(() => {
     const cur = conflictRef.current;
     if (cur) engineRef.current?.resolveKeepLocal(cur.revision);
@@ -666,8 +727,8 @@ export function useSharedDraft(
       : status;
 
   return useMemo(
-    () => ({ conflict, status: effectiveStatus, capability, errorKind, clear, flushClear, keepLocal, useRemote }),
-    [conflict, effectiveStatus, capability, errorKind, clear, flushClear, keepLocal, useRemote],
+    () => ({ conflict, status: effectiveStatus, capability, errorKind, clear, flushClear, restoreLocal, keepLocal, useRemote }),
+    [conflict, effectiveStatus, capability, errorKind, clear, flushClear, restoreLocal, keepLocal, useRemote],
   );
 }
 

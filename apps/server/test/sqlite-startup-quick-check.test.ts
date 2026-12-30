@@ -268,9 +268,9 @@ describe('SQLite startup PRAGMA quick_check(1) clean-shutdown gating', () => {
     const dbPath = seedLargeProductDb(dir);
     expect(existsSync(`${dbPath}.clean`)).toBe(true);
 
-    // Externally corrupt a data page near the end of the file (same size, updated mtime)
+    // Externally corrupt an allocated B-tree page (page 2, avoiding unallocated freelist tail pages; same size, updated mtime)
     const raw = Buffer.from(readFileSync(dbPath));
-    raw.fill(0xff, raw.length - 4096, raw.length);
+    raw.fill(0xff, 4096, 8192);
     writeFileSync(dbPath, raw);
     const st = statSync(dbPath);
     const bumped = new Date(st.mtimeMs + 1000);

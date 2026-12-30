@@ -11,6 +11,7 @@ import {
   evaluateToolApprovalRequirement,
   isReadonlyToolCall,
   isStrictReadonlyToolName,
+  resolveEffectiveSessionAllowedTools,
 } from './agent-loop-approval.js';
 import {
   ABORTED_LOOP_MESSAGE,
@@ -47,7 +48,7 @@ function shouldSkipSystemDeltaHydration(entry: SessionTreeEntry): boolean {
 }
 
 export function initializeLoopToolSurface(params: {
-  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'allowedToolNames' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId'>;
+  options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'allowedToolNames' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId' | 'webSearchMode'>;
   decision: HarnessDecision;
   surface: 'desktop' | 'android';
   adbConnected: boolean;
@@ -67,7 +68,10 @@ export function initializeLoopToolSurface(params: {
   const planMode = !readonlySubagent && permissionPolicy === 'plan';
   const readonlyOnly = readonlySubagent || planMode;
   const tiered = options.tieredTools ?? decision.resolvedMode === 'pi-sovereign';
-  const allowedName = (name: string) => !options.allowedToolNames || options.allowedToolNames.has(name);
+  const webSearchMode = options.webSearchMode ?? 'auto';
+  const allowedName = (name: string) =>
+    (webSearchMode !== 'off' || name !== 'web_search')
+    && (!options.allowedToolNames || options.allowedToolNames.has(name));
   const allowed = (tool: WireToolSchema) => allowedName(tool.name);
   const rawBaseTools = buildHarnessToolSchemas(decision, {
     tiered, surface, adbConnected, subagentDepth, readonlyOnly,
@@ -91,7 +95,6 @@ export function initializeLoopToolSurface(params: {
   const extraToolAliases = new Map<string, string>();
   if (options.extraTools?.length && !readonlySubagent) {
     for (const tool of options.extraTools) {
-      if (planMode && !isStrictReadonlyToolName(tool.name)) continue;
       let exposedName = tool.name;
       if (usedNames.has(exposedName)) {
         exposedName = `extra__${tool.name}`;
@@ -101,6 +104,7 @@ export function initializeLoopToolSurface(params: {
           suffix += 1;
         }
       }
+      if (planMode && (exposedName !== tool.name || !isStrictReadonlyToolName(exposedName))) continue;
       usedNames.add(exposedName);
       if (!allowedName(exposedName)) continue;
       if (exposedName !== tool.name) {
@@ -114,6 +118,16 @@ export function initializeLoopToolSurface(params: {
   const activeTools: WireToolSchema[] = [...baseTools];
   if (tiered) deferredToolPool.push(...extraResolved);
   else activeTools.push(...extraResolved);
+  if (webSearchMode === 'on' && allowedName('web_search') && !activeTools.some((t) => t.name === 'web_search')) {
+    const deferredIdx = deferredToolPool.findIndex((t) => t.name === 'web_search');
+    if (deferredIdx >= 0) {
+      activeTools.push(deferredToolPool.splice(deferredIdx, 1)[0]!);
+    } else {
+      const schema = buildHarnessToolSchemas(decision, { surface, adbConnected, subagentDepth, readonlyOnly })
+        .find((t) => t.name === 'web_search');
+      if (schema) activeTools.push(schema);
+    }
+  }
   if (deferredToolPool.length > 0 && !activeTools.some((t) => t.name === 'tool_search')) {
     activeTools.push(buildToolSearchSchema());
   }
@@ -308,15 +322,36 @@ export async function enforcePreToolApprovalGate(params: {
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', content: string, isError: boolean) => void;
   emitToolEnd: (call: WireToolCall, status: 'completed' | 'blocked' | 'failed', isError: boolean, content: string) => void;
 }): Promise<PreToolApprovalOutcome> {
-  if (params.permissionPolicy === 'plan' || !params.options.awaitToolApproval) return 'proceed';
+  if (params.permissionPolicy === 'plan') return 'proceed';
+  const effectiveSessionAllowedTools = resolveEffectiveSessionAllowedTools(
+    params.sessionAllowedTools,
+    params.options.getSessionAllowedTools,
+  );
   const approvalReq = evaluateToolApprovalRequirement({
     call: params.call,
     policy: params.permissionPolicy,
     autoApprove: params.options.autoApprove,
-    sessionAllowedTools: params.sessionAllowedTools,
+    sessionAllowedTools: effectiveSessionAllowedTools,
     extraToolAliases: params.extraToolAliases,
   });
   if (!approvalReq) return 'proceed';
+  if (!params.options.awaitToolApproval) {
+    if (approvalReq.code === 'CATASTROPHIC_SHELL_COMMAND') {
+      const blockedMsg = `[APPROVAL_REQUIRED] ${approvalReq.reason} (no interactive approval handler available; blocked fail-closed).`;
+      params.appendEntry({
+        kind: 'approval_gate',
+        title: `Approval Required (${params.call.name})`,
+        toolCallId: params.call.id,
+        toolName: params.call.name,
+        toolStatus: 'blocked',
+        content: blockedMsg,
+      });
+      params.emitToolExchange(params.call, 'blocked', blockedMsg, true);
+      params.emitToolEnd(params.call, 'blocked', true, blockedMsg);
+      return 'blocked';
+    }
+    return 'proceed';
+  }
   let decisionRes: Awaited<ReturnType<NonNullable<LiveAgentLoopOptions['awaitToolApproval']>>>;
   try {
     decisionRes = await params.options.awaitToolApproval({

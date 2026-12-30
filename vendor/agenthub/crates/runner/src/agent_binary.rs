@@ -379,10 +379,20 @@ impl CandidateSet {
             .push(BinaryCandidate::new(path, None, origin));
     }
 
-    /// Adds `<dir>/<stem>.exe` and the extension-less `<dir>/<stem>` variants
-    /// that npm shims use on Unix.
+    /// Adds `<dir>/<stem>.exe`, `<dir>/<stem>.cmd`, and the extension-less
+    /// `<dir>/<stem>` variants that npm shims use on Unix.
     pub fn push_suffixed(&mut self, dir: &Path, stem: &str, origin: CandidateOrigin) {
-        for suffix in ["exe", "cmd", ""] {
+        self.push_with_suffixes(dir, stem, &["exe", "cmd", ""], origin);
+    }
+
+    fn push_with_suffixes(
+        &mut self,
+        dir: &Path,
+        stem: &str,
+        suffixes: &[&str],
+        origin: CandidateOrigin,
+    ) {
+        for suffix in suffixes {
             let name = if suffix.is_empty() {
                 stem.to_owned()
             } else {
@@ -408,32 +418,54 @@ impl CandidateSet {
     }
 }
 
-/// Where the managed (provider-owned) install of a Claude Code CLI lives.
-///
-/// The layout includes a version directory and may include a build hash
-/// directory under that version.
-#[cfg(windows)]
-pub fn managed_claude_install_roots() -> Vec<PathBuf> {
+#[cfg(any(windows, test))]
+fn windows_managed_claude_roots_in(local: Option<&Path>, roaming: Option<&Path>) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(local) =
-        env_local_app_data().or_else(|| env_home().map(|home| home.join("AppData").join("Local")))
-    {
-        roots.push(local.join("Claude-3p"));
-        roots.push(local.join("Claude"));
+    if let Some(roaming) = roaming {
+        for profile in ["Claude-3p", "Claude", "Claude Nest-3p", "Claude Nest"] {
+            roots.push(roaming.join(profile));
+        }
+    }
+    if let Some(local) = local {
+        for profile in [
+            "Claude-3p",
+            "Claude",
+            "Claude Nest-3p",
+            "Claude Nest",
+            "AnthropicClaude",
+        ] {
+            roots.push(local.join(profile));
+        }
         roots.push(local.join("Programs").join("Claude"));
-        roots.extend(crate::claude_gateway::windows_msix_claude_roots_in(&local));
+        roots.extend(crate::claude_gateway::windows_msix_claude_roots_in(local));
     }
     roots
+}
+
+/// Where the managed (provider-owned) install of a Claude Code CLI lives.
+///
+/// The layout includes a version directory (`claude-code/<ver>[/<hash>]`) as
+/// well as the fixed A/B slots (`claude-code-fixed/{a,b}`).
+#[cfg(windows)]
+pub fn managed_claude_install_roots() -> Vec<PathBuf> {
+    let local =
+        env_local_app_data().or_else(|| env_home().map(|home| home.join("AppData").join("Local")));
+    let roaming = env_roaming_app_data()
+        .or_else(|| env_home().map(|home| home.join("AppData").join("Roaming")));
+    windows_managed_claude_roots_in(local.as_deref(), roaming.as_deref())
 }
 
 #[cfg(not(windows))]
 pub fn managed_claude_install_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(app_support) =
-        env_home().map(|home| home.join("Library").join("Application Support"))
-    {
-        roots.push(app_support.join("Claude"));
-        roots.push(app_support.join("Claude-3p"));
+    if let Some(home) = env_home() {
+        let app_support = home.join("Library").join("Application Support");
+        let xdg_config = home.join(".config");
+        for base in [app_support, xdg_config] {
+            for profile in ["Claude", "Claude-3p", "Claude Nest", "Claude Nest-3p"] {
+                roots.push(base.join(profile));
+            }
+        }
     }
     roots
 }
@@ -441,6 +473,13 @@ pub fn managed_claude_install_roots() -> Vec<PathBuf> {
 #[cfg(windows)]
 fn env_local_app_data() -> Option<PathBuf> {
     env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(windows)]
+fn env_roaming_app_data() -> Option<PathBuf> {
+    env::var_os("APPDATA")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
@@ -459,29 +498,88 @@ pub fn managed_claude_binaries() -> Vec<BinaryCandidate> {
 fn managed_claude_binaries_in(roots: &[PathBuf]) -> Vec<BinaryCandidate> {
     let mut set = CandidateSet::new();
     for root in roots {
-        let Ok(entries) = fs::read_dir(root.join("claude-code")) else {
-            continue;
-        };
-        for version in entries.flatten() {
-            if !version.file_type().is_ok_and(|kind| kind.is_dir()) {
-                continue;
-            }
-            let version_dir = version.path();
-            set.push_suffixed(&version_dir, "claude", CandidateOrigin::ManagedInstall);
-            let Ok(builds) = fs::read_dir(version_dir) else {
-                continue;
-            };
-            for build in builds.flatten() {
-                let name = build.file_name();
-                if name.to_str().is_some_and(|name| {
-                    (8..=64).contains(&name.len())
-                        && name.bytes().all(|byte| byte.is_ascii_hexdigit())
-                }) && build.file_type().is_ok_and(|kind| kind.is_dir())
-                {
-                    set.push_suffixed(&build.path(), "claude", CandidateOrigin::ManagedInstall);
+        if let Ok(entries) = fs::read_dir(root.join("claude-code")) {
+            for version in entries.flatten() {
+                if !version.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    continue;
+                }
+                let version_dir = version.path();
+                set.push_suffixed(&version_dir, "claude", CandidateOrigin::ManagedInstall);
+                let Ok(builds) = fs::read_dir(version_dir) else {
+                    continue;
+                };
+                for build in builds.flatten() {
+                    let name = build.file_name();
+                    if name.to_str().is_some_and(|name| {
+                        (8..=64).contains(&name.len())
+                            && name.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    }) && build.file_type().is_ok_and(|kind| kind.is_dir())
+                    {
+                        set.push_suffixed(&build.path(), "claude", CandidateOrigin::ManagedInstall);
+                    }
                 }
             }
         }
+        // Claude Desktop also manages fixed A/B slot binaries under `claude-code-fixed/{a,b}`.
+        let fixed_root = root.join("claude-code-fixed");
+        for slot in ["a", "b"] {
+            let slot_dir = fixed_root.join(slot);
+            if slot_dir.is_dir() {
+                set.push_suffixed(&slot_dir, "claude", CandidateOrigin::ManagedInstall);
+            }
+        }
+    }
+    set.candidates
+}
+
+fn user_claude_binaries_in(
+    home: &Path,
+    roaming: Option<&Path>,
+    local: Option<&Path>,
+) -> Vec<BinaryCandidate> {
+    let mut set = CandidateSet::new();
+    set.push_suffixed(
+        &home.join(".local").join("bin"),
+        "claude",
+        CandidateOrigin::UserInstall,
+    );
+    // Anthropic's native installer places versioned executables under `~/.local/share/claude/versions/`.
+    let versions_dir = home
+        .join(".local")
+        .join("share")
+        .join("claude")
+        .join("versions");
+    if let Ok(entries) = fs::read_dir(&versions_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                set.push_suffixed(&path, "claude", CandidateOrigin::UserInstall);
+            } else if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let stem = name.strip_suffix(".exe").unwrap_or(&name);
+                if AgentCliVersion::parse(stem).is_some() {
+                    set.push(path, CandidateOrigin::UserInstall);
+                }
+            }
+        }
+    }
+    if let Some(local) = local {
+        set.push_with_suffixes(
+            &local.join("Programs").join("claude-code"),
+            "claude",
+            &["exe", "cmd"],
+            CandidateOrigin::UserInstall,
+        );
+    }
+    if let Some(roaming) = roaming {
+        // On Windows npm writes both `claude.cmd` and an extensionless POSIX shell
+        // shim (`claude`) for Git Bash; skip the unspawnable POSIX text file.
+        set.push_with_suffixes(
+            &roaming.join("npm"),
+            "claude",
+            &["exe", "cmd"],
+            CandidateOrigin::UserInstall,
+        );
     }
     set.candidates
 }
@@ -506,11 +604,17 @@ pub fn claude_candidates() -> CandidateSet {
         set.push(binary.path, binary.origin);
     }
     if let Some(home) = env_home() {
-        set.push_suffixed(
-            &home.join(".local").join("bin"),
-            "claude",
-            CandidateOrigin::UserInstall,
-        );
+        #[cfg(windows)]
+        let local = env_local_app_data().or_else(|| Some(home.join("AppData").join("Local")));
+        #[cfg(not(windows))]
+        let local: Option<PathBuf> = None;
+        #[cfg(windows)]
+        let roaming = env_roaming_app_data().or_else(|| Some(home.join("AppData").join("Roaming")));
+        #[cfg(not(windows))]
+        let roaming: Option<PathBuf> = None;
+        for binary in user_claude_binaries_in(&home, roaming.as_deref(), local.as_deref()) {
+            set.push(binary.path, binary.origin);
+        }
     }
     for path in resolve_in_path("claude") {
         set.push(path, CandidateOrigin::PathLookup);

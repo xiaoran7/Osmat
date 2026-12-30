@@ -39,6 +39,7 @@ export interface GitExecResult {
   code: number;
   stdout: string;
   stderr: string;
+  maxBufferExceeded?: boolean;
 }
 
 export function execGit(cwd: string, args: string[], timeoutMs = 20_000, env?: Record<string, string>): Promise<GitExecResult> {
@@ -54,8 +55,9 @@ export function execGit(cwd: string, args: string[], timeoutMs = 20_000, env?: R
           done({ ok: true, code: 0, stdout: outStr, stderr: errStr });
           return;
         }
-        const code = typeof (err as { code?: unknown }).code === 'number' ? Number((err as { code: number }).code) : 1;
-        done({ ok: false, code, stdout: outStr, stderr: errStr || err.message });
+        const rawCode = (err as { code?: unknown }).code;
+        const code = typeof rawCode === 'number' ? Number(rawCode) : 1;
+        done({ ok: false, code, stdout: outStr, stderr: errStr || err.message, ...(rawCode === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? { maxBufferExceeded: true } : {}) });
       },
     );
   });
@@ -324,7 +326,7 @@ export function readWorktreeIncludeCandidates(
 ): string[] {
   let rawCandidates: string[] = [...DEFAULT_INCLUDE_FILES];
   try {
-    const { absPath: includeFile } = resolveJailedWorkspacePath(realMainRepo, '.worktreeinclude', dataDirCtx);
+    const { absPath: includeFile } = resolveJailedWorkspacePath(realMainRepo, '.worktreeinclude', dataDirCtx, false, { enforceIgnore: false });
     const includeLst = lstatSync(includeFile, { throwIfNoEntry: false });
     if (includeLst?.isFile() && includeLst.size <= MAX_INCLUDE_FILE_BYTES) {
       const raw = readFileSync(includeFile, 'utf8');
@@ -367,10 +369,10 @@ export function copyWorktreeIncludes(
   for (const cleanRel of candidates) {
     if (opts?.allowedRelPaths && !opts.allowedRelPaths.has(cleanRel)) continue;
     try {
-      const { absPath: src } = resolveJailedWorkspacePath(realMainRepo, cleanRel, dataDirCtx);
+      const { absPath: src } = resolveJailedWorkspacePath(realMainRepo, cleanRel, dataDirCtx, false, { enforceIgnore: false });
       const lst = lstatSync(src, { throwIfNoEntry: false });
       if (!lst || lst.isSymbolicLink() || !lst.isFile() || lst.size > MAX_INCLUDE_FILE_BYTES) continue;
-      const { absPath: dst } = resolveJailedWorkspacePath(realWorktree, cleanRel, dataDirCtx);
+      const { absPath: dst } = resolveJailedWorkspacePath(realWorktree, cleanRel, dataDirCtx, false, { enforceIgnore: false });
       if (lstatSync(dst, { throwIfNoEntry: false })) continue;
       mkdirSync(dirname(dst), { recursive: true });
       copyFileSync(src, dst);

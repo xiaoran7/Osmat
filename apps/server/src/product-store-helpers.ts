@@ -6,25 +6,24 @@
 import { randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 import {
-  deriveBranchPreview,
-  isReasoningEffort,
-  normalizeGenerationParams,
-  normalizeLegacyFlatEntryParents,
-  projectActiveBranchEntries,
-  resolveBranchTodos,
-  resolveEffectiveSessionLeafId,
-  truncateSessionTreeEntries,
+  deriveBranchPreview, isPermissionPolicy, isReasoningEffort, normalizeAssistantInstruction, normalizeGenerationParams,
+  normalizeLegacyFlatEntryParents, projectActiveBranchEntries, resolveBranchTodos,
+  resolveEffectiveSessionLeafId, truncateSessionTreeEntries,
 } from '@osmat/protocol';
+import { applySessionPersonaPatch } from './assistant-persona-runtime.js';
 import type {
   FileCheckpointRecord,
   ModelGenerationParams,
+  PermissionPolicy,
   PersistentChatSession, RunStreamSseEvent, SessionTreeEntry, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
-import { getBuiltinSkills } from '@osmat/harness';
+import { formatShanghaiDate, getBuiltinSkills } from '@osmat/harness';
 import { sameGenerationParams } from './generation-params-helpers.js';
-import type { ProductSqliteEngine, SessionSearchHit, SessionSummaryRow } from './product-sqlite.js';
-import { beginCorruptSqliteQuarantine, extractRawSnippet, isCorruptSqliteError } from './product-sqlite-schema.js';
+import type { ProductSqliteEngine, SessionSearchHit, SessionSearchOptions, SessionSummaryRow } from './product-sqlite.js';
+import { beginCorruptSqliteQuarantine, isCorruptSqliteError } from './product-sqlite-schema.js';
+import { searchSessionsInMemory } from './product-search-params.js';
 import { hasSessionBranches } from './session-page-helpers.js';
+import type { SteerRunConfig } from './steer-config.js';
 import {
   VALID_MODES,
   VALID_PLANES,
@@ -81,6 +80,7 @@ export interface ActiveRunController {
   steerQueue: WireUserMessage[];
   steerClosed?: boolean;
   acceptsSteerImages?: boolean;
+  lockedConfig?: SteerRunConfig;
   events: Array<{ seq: number; event: RunStreamSseEvent }>;
   lastSeq: number;
   maxEvictedSeq: number;
@@ -100,8 +100,8 @@ export interface ProductStoreOptions {
 
 export type CreateSessionInput = Partial<Pick<
   PersistentChatSession,
-  'sessionId' | 'title' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'
-  | 'modelId' | 'effort' | 'generationParams' | 'harnessMode' | 'executionPlane'
+  'sessionId' | 'title' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'assistantId' | 'assistantInstruction' | 'strengthProfile'
+  | 'modelId' | 'effort' | 'generationParams' | 'harnessMode' | 'permissionPolicy' | 'executionPlane'
   | 'pinned' | 'archived' | 'groupId' | 'entries' | 'todos' | 'parentSessionId' | 'branchedFromEntryId'
   | 'activeLeafId' | 'allowedTools'
 >>;
@@ -109,14 +109,19 @@ export type CreateSessionInput = Partial<Pick<
 /** What a run of a conversation takes from it. "Always allow" grants are left out: they belong to that one conversation. */
 export type SessionRunSettings = Pick<
   PersistentChatSession,
-  'modelId' | 'workspacePath' | 'agentId' | 'strengthProfile' | 'effort' | 'generationParams' | 'harnessMode' | 'executionPlane'
+  'modelId' | 'workspacePath' | 'agentId' | 'strengthProfile' | 'effort' | 'generationParams' | 'harnessMode' | 'permissionPolicy' | 'executionPlane'
 >;
 
 export type UpdateSessionPatch = Partial<Pick<
   PersistentChatSession,
   'title' | 'pinned' | 'archived' | 'groupId' | 'workspaceLabel' | 'workspacePath' | 'agentId' | 'strengthProfile'
   | 'modelId' | 'effort' | 'harnessMode' | 'executionPlane' | 'todos' | 'activeLeafId' | 'allowedTools'
->> & { generationParams?: ModelGenerationParams | null };
+>> & {
+  generationParams?: ModelGenerationParams | null;
+  permissionPolicy?: PermissionPolicy | null;
+  assistantId?: string | null;
+  assistantInstruction?: string | null;
+};
 
 export type PersistentChatSessionSummary = PersistentChatSession & {
   entryCount?: number;
@@ -124,27 +129,31 @@ export type PersistentChatSessionSummary = PersistentChatSession & {
   summaryOnly?: boolean;
 };
 
+export function conversationDate(createdAt?: string): string {
+  const start = createdAt ? Date.parse(createdAt) : NaN;
+  return formatShanghaiDate(Number.isFinite(start) ? new Date(start) : undefined);
+}
+
 export function cloneEntry(entry: SessionTreeEntry): SessionTreeEntry {
   return {
     ...entry,
     ...(entry.toolInput ? { toolInput: { ...entry.toolInput } } : {}),
     ...(entry.diffStat ? { diffStat: { ...entry.diffStat } } : {}),
-    ...(entry.compaction
-      ? {
-          compaction: {
-            ...entry.compaction,
-            constraints: [...entry.compaction.constraints],
-            ...(entry.compaction.userRules ? { userRules: [...entry.compaction.userRules] } : {}),
-            ...(entry.compaction.identifiers ? { identifiers: [...entry.compaction.identifiers] } : {}),
-            done: [...entry.compaction.done],
-            inProgress: [...entry.compaction.inProgress],
-            keyDecisions: [...entry.compaction.keyDecisions],
-            nextSteps: [...entry.compaction.nextSteps],
-            readFiles: [...entry.compaction.readFiles],
-            modifiedFiles: [...entry.compaction.modifiedFiles],
-          },
-        }
-      : {}),
+    ...(entry.usage ? { usage: { ...entry.usage } } : {}),
+    ...(entry.compaction ? {
+      compaction: {
+        ...entry.compaction,
+        constraints: [...entry.compaction.constraints],
+        ...(entry.compaction.userRules ? { userRules: [...entry.compaction.userRules] } : {}),
+        ...(entry.compaction.identifiers ? { identifiers: [...entry.compaction.identifiers] } : {}),
+        done: [...entry.compaction.done],
+        inProgress: [...entry.compaction.inProgress],
+        keyDecisions: [...entry.compaction.keyDecisions],
+        nextSteps: [...entry.compaction.nextSteps],
+        readFiles: [...entry.compaction.readFiles],
+        modifiedFiles: [...entry.compaction.modifiedFiles],
+      },
+    } : {}),
   };
 }
 
@@ -166,11 +175,14 @@ export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow
     workspaceLabel: s.workspaceLabel,
     ...(s.workspacePath ? { workspacePath: s.workspacePath } : {}),
     agentId: s.agentId ?? 'osmat',
+    ...(s.assistantId ? { assistantId: s.assistantId } : {}),
+    ...(s.assistantInstruction ? { assistantInstruction: s.assistantInstruction } : {}),
     strengthProfile: s.strengthProfile ?? 'auto',
     effort: s.effort ?? '',
     ...(s.generationParams ? { generationParams: { ...s.generationParams } } : {}),
     modelId: s.modelId,
     harnessMode: s.harnessMode,
+    ...(s.permissionPolicy ? { permissionPolicy: s.permissionPolicy } : {}),
     executionPlane: s.executionPlane,
     createdAt: s.createdAt,
     updatedAt: s.updatedAt,
@@ -183,6 +195,15 @@ export function sessionToSummaryRow(s: PersistentChatSession): SessionSummaryRow
     lastPreview: deriveBranchPreview(s.entries, s.activeLeafId),
     hasBranches: hasSessionBranches(s.entries),
   };
+}
+
+export function sortedSessionMeta(rows: Iterable<SessionSummaryRow>, includeArchived: boolean): SessionSummaryRow[] {
+  const visible: SessionSummaryRow[] = [];
+  for (const row of rows) {
+    if (includeArchived || !row.archived) visible.push(row);
+  }
+  return visible.sort((left, right) => left.pinned !== right.pinned ? (left.pinned ? -1 : 1)
+    : right.updatedAt > left.updatedAt ? 1 : right.updatedAt < left.updatedAt ? -1 : 0);
 }
 
 export function summaryRowToSession(
@@ -199,11 +220,14 @@ export function summaryRowToSession(
     workspaceLabel: meta.workspaceLabel,
     ...(meta.workspacePath ? { workspacePath: meta.workspacePath } : {}),
     agentId: meta.agentId,
+    ...(meta.assistantId ? { assistantId: meta.assistantId } : {}),
+    ...(meta.assistantInstruction ? { assistantInstruction: meta.assistantInstruction } : {}),
     strengthProfile: meta.strengthProfile,
     effort: meta.effort,
     ...(meta.generationParams ? { generationParams: { ...meta.generationParams } } : {}),
     modelId: meta.modelId,
     harnessMode: meta.harnessMode,
+    ...(meta.permissionPolicy ? { permissionPolicy: meta.permissionPolicy } : {}),
     executionPlane: meta.executionPlane,
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
@@ -260,7 +284,7 @@ export function buildBranchedSessionInput(
   source: PersistentChatSession,
   entryId?: string,
   newTitle?: string,
-  opts?: { beforeEntryId?: string },
+  opts?: { beforeEntryId?: string; groupId?: string | null },
 ): CreateSessionInput | undefined {
   const beforeEntryId = opts?.beforeEntryId?.trim() || undefined;
   const explicitEntryId = beforeEntryId ? undefined : (entryId?.trim() || undefined);
@@ -292,16 +316,22 @@ export function buildBranchedSessionInput(
   const copyFallbackTodos = !beforeEntryId && source.activeLeafId !== null
     && (effectiveLeafId !== null ? resolvedEntryId === effectiveLeafId : source.entries.length === 0);
   const branchTodos = resolveBranchTodos(source.entries, resolvedEntryId ?? null, copyFallbackTodos ? source.todos : []);
+  const rawGroupId = opts?.groupId !== undefined ? opts.groupId : source.groupId;
+  const branchedGroupId = typeof rawGroupId === 'string' && rawGroupId.trim() ? rawGroupId.trim() : undefined;
   return {
     title: newTitle?.trim() || `${source.title} (分支)`,
+    ...(branchedGroupId ? { groupId: branchedGroupId } : {}),
     workspaceLabel: source.workspaceLabel,
     workspacePath: source.workspacePath,
     agentId: source.agentId,
+    ...(source.assistantId ? { assistantId: source.assistantId } : {}),
+    ...(source.assistantInstruction ? { assistantInstruction: source.assistantInstruction } : {}),
     strengthProfile: source.strengthProfile,
     effort: source.effort,
     ...(source.generationParams ? { generationParams: { ...source.generationParams } } : {}),
     modelId: source.modelId,
     harnessMode: source.harnessMode,
+    ...(source.permissionPolicy ? { permissionPolicy: source.permissionPolicy } : {}),
     executionPlane: source.executionPlane,
     entries: sliced,
     todos: branchTodos,
@@ -475,11 +505,14 @@ export function buildNewSessionRecord(
     workspaceLabel: derivedLabel,
     ...(cleanWsPath ? { workspacePath: resolve(cleanWsPath) } : {}),
     agentId: input.agentId?.trim() || 'osmat',
+    ...(input.assistantId?.trim() ? { assistantId: input.assistantId.trim() } : {}),
+    ...(normalizeAssistantInstruction(input.assistantInstruction) ? { assistantInstruction: normalizeAssistantInstruction(input.assistantInstruction) } : {}),
     strengthProfile: input.strengthProfile && VALID_STRENGTH_PROFILES.has(input.strengthProfile) ? input.strengthProfile : 'auto',
     effort: isReasoningEffort(input.effort) ? input.effort : '',
     ...(generationParams ? { generationParams } : {}),
     modelId: input.modelId?.trim() || defaults.settings.defaultModelId,
     harnessMode: input.harnessMode && VALID_MODES.has(input.harnessMode) ? input.harnessMode : defaults.settings.defaultHarnessMode,
+    ...(isPermissionPolicy(input.permissionPolicy) ? { permissionPolicy: input.permissionPolicy } : {}),
     executionPlane: input.executionPlane && VALID_PLANES.has(input.executionPlane) ? input.executionPlane : defaults.settings.defaultExecutionPlane,
     createdAt: now,
     updatedAt: now,
@@ -592,6 +625,8 @@ export function applySessionMetaPatch(
   if (typeof patch.agentId === 'string' && patch.agentId.trim() && patch.agentId.trim() !== meta.agentId) {
     meta.agentId = patch.agentId.trim(); changed = true;
   }
+  const personaPatch = applySessionPersonaPatch(meta, patch);
+  if (personaPatch.changed) { changed = true; if (personaPatch.invalidateCache) invalidateCache = true; }
   if (patch.strengthProfile && VALID_STRENGTH_PROFILES.has(patch.strengthProfile) && patch.strengthProfile !== meta.strengthProfile) {
     meta.strengthProfile = patch.strengthProfile; invalidateCache = true; changed = true;
   }
@@ -611,6 +646,14 @@ export function applySessionMetaPatch(
   }
   if (patch.harnessMode && VALID_MODES.has(patch.harnessMode) && patch.harnessMode !== meta.harnessMode) {
     meta.harnessMode = patch.harnessMode; invalidateCache = true; changed = true;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'permissionPolicy')) {
+    const nextPolicy = isPermissionPolicy(patch.permissionPolicy) ? patch.permissionPolicy : undefined;
+    if (nextPolicy !== meta.permissionPolicy) {
+      if (nextPolicy) meta.permissionPolicy = nextPolicy;
+      else delete meta.permissionPolicy;
+      invalidateCache = true; changed = true;
+    }
   }
   if (patch.executionPlane && VALID_PLANES.has(patch.executionPlane) && patch.executionPlane !== meta.executionPlane) {
     meta.executionPlane = patch.executionPlane; invalidateCache = true; changed = true;
@@ -645,9 +688,13 @@ export function applySessionMetaPatch(
       if (meta.workspacePath) hot.workspacePath = meta.workspacePath;
       else delete hot.workspacePath;
       hot.agentId = meta.agentId; hot.strengthProfile = meta.strengthProfile; hot.effort = meta.effort;
+      if (meta.assistantId) hot.assistantId = meta.assistantId; else delete hot.assistantId;
+      if (meta.assistantInstruction) hot.assistantInstruction = meta.assistantInstruction; else delete hot.assistantInstruction;
       if (meta.generationParams) hot.generationParams = { ...meta.generationParams };
       else delete hot.generationParams;
       hot.modelId = meta.modelId; hot.harnessMode = meta.harnessMode;
+      if (meta.permissionPolicy) hot.permissionPolicy = meta.permissionPolicy;
+      else delete hot.permissionPolicy;
       hot.executionPlane = meta.executionPlane; hot.todos = meta.todos;
       if (meta.activeLeafId !== undefined) hot.activeLeafId = meta.activeLeafId;
       else delete hot.activeLeafId;
@@ -663,92 +710,12 @@ export function searchHotSessionsInMemory(
   query: string,
   limit = 20,
   offset = 0,
+  options?: SessionSearchOptions,
 ): SessionSearchHit[] {
-  const clean = query.trim();
-  if (!clean) return [];
-  const capped = Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 20)));
-  const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
-  const lower = clean.toLowerCase();
-  const ordered = Array.from(sessions).sort((a, b) => {
-    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-    const byTime = b.updatedAt.localeCompare(a.updatedAt);
-    return byTime !== 0 ? byTime : a.sessionId.localeCompare(b.sessionId);
-  });
-  const hits: SessionSearchHit[] = [];
-  for (const s of ordered) {
-    let matchedEntry: SessionTreeEntry | undefined;
-    for (let i = s.entries.length - 1; i >= 0; i -= 1) {
-      const e = s.entries[i]!;
-      if ((e.content ?? '').toLowerCase().includes(lower)) {
-        matchedEntry = e;
-        break;
-      }
-    }
-    if (matchedEntry) {
-      hits.push({
-        sessionId: s.sessionId,
-        title: s.title,
-        updatedAt: s.updatedAt,
-        entryId: matchedEntry.id,
-        snippet: extractRawSnippet(matchedEntry.content ?? '', clean, 180),
-      });
-    } else if (s.title.toLowerCase().includes(lower)) {
-      hits.push({
-        sessionId: s.sessionId,
-        title: s.title,
-        updatedAt: s.updatedAt,
-        snippet: extractRawSnippet(s.title, clean, 180),
-      });
-    }
-    if (hits.length >= safeOffset + capped) break;
-  }
-  return hits.slice(safeOffset, safeOffset + capped);
+  return searchSessionsInMemory(sessions, query, limit, offset, options);
 }
 
-export function formatSessionExportMarkdown(session: PersistentChatSession): { markdown: string; filename: string } {
-  const activeEntries = projectActiveBranchEntries(session.entries, session.activeLeafId);
-  const activeTodos = resolveBranchTodos(
-    session.entries,
-    session.activeLeafId,
-    session.activeLeafId === null ? [] : session.todos,
-  );
-  const lines: string[] = [
-    `# ${session.title}`, '',
-    `- **Session ID**: \`${session.sessionId}\``,
-    `- **Model**: \`${session.modelId}\``,
-    `- **Harness Mode**: \`${session.harnessMode}\``,
-    `- **Execution Plane**: \`${session.executionPlane}\``,
-    `- **Updated At**: ${session.updatedAt}`,
-    ...(session.parentSessionId ? [`- **Branched From**: \`${session.parentSessionId}\` (${session.branchedFromEntryId ?? 'latest'})`] : []),
-    '',
-  ];
-  if (activeTodos.length > 0) {
-    lines.push('## Checklist', '');
-    for (const item of activeTodos) {
-      lines.push(`- [${item.status === 'completed' ? 'x' : item.status === 'in_progress' ? '-' : ' '}] ${item.title}`);
-    }
-    lines.push('');
-  }
-  lines.push('## Transcript', '');
-  for (const entry of activeEntries) {
-    if (entry.kind === 'user') lines.push(`### User (${entry.timestamp})`, '', entry.content ?? '', '');
-    else if (entry.kind === 'assistant') {
-      lines.push(`### Assistant — ${entry.modelId ?? session.modelId} (${entry.timestamp})`, '');
-      if (entry.thinking) lines.push('<details><summary>Thinking</summary>', '', entry.thinking, '', '</details>', '');
-      if (entry.content) lines.push(entry.content, '');
-    } else if (entry.kind === 'tool_call') {
-      lines.push(`#### Tool Call: \`${entry.toolName ?? 'tool'}\` (${entry.timestamp})`, '', '```json', JSON.stringify(entry.toolInput ?? {}, null, 2), '```', '');
-    } else if (entry.kind === 'tool_result') {
-      lines.push(`#### Tool Result: \`${entry.toolName ?? 'tool'}\` [${entry.toolStatus ?? 'completed'}]`, '');
-      if (entry.diffStat?.patch) lines.push('```diff', entry.diffStat.patch, '```', '');
-      else if (entry.content) lines.push('```text', entry.content, '```', '');
-    } else if (entry.kind === 'compaction') {
-      lines.push(`> **Context Checkpoint (${entry.timestamp})**: ${entry.content ?? ''}`, '');
-    }
-  }
-  const slug = session.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'session';
-  return { markdown: `${lines.join('\n').trimEnd()}\n`, filename: `osmat-${slug}-${session.sessionId.slice(-6)}.md` };
-}
+export { formatSessionExportMarkdown } from './session-export-markdown.js';
 
 export interface SqliteBootSnapshot {
   sqlite: ProductSqliteEngine;

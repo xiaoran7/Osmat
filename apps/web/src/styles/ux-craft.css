@@ -164,6 +164,7 @@
     min-width: 0;
     overflow: hidden;
   }
+  .remote-header-left .mobile-menu-btn:focus-visible { outline-offset: -2px; }
   .remote-main-header-actions {
     gap: 4px !important;
   }

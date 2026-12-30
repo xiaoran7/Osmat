@@ -30,7 +30,10 @@ import {
 } from '../lib/gatewayBootPreload';
 import { isBrowserOnline, OSMAT_POWER_RESUMED_EVENT } from '../utils/experienceContinuity';
 import { attachPreAppWebPushDeepLinkSync, syncRemoteDeepLinkTargetToWindow } from '../lib/remoteDeepLink';
-import { attachPlatformWebPushSubscriptionSync } from '../lib/platformPush';
+import {
+  attachPlatformWebPushSubscriptionSync,
+  teardownForeignPlatformWebPush,
+} from '../lib/platformPush';
 import {
   applyFetchedPlatformAccount,
   performPlatformSignOut,
@@ -183,6 +186,18 @@ export function AccountGateView({
       statusInFlightRef.current = false;
     };
   }, [loadAuthStatus]);
+
+  useEffect(() => {
+    if (statusError === null || typeof window === 'undefined') return;
+    const onOnline = () => { loadAuthStatus(); };
+    const onPowerResumed = () => { if (isBrowserOnline()) loadAuthStatus(); };
+    window.addEventListener('online', onOnline);
+    window.addEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener(OSMAT_POWER_RESUMED_EVENT, onPowerResumed);
+    };
+  }, [statusError, loadAuthStatus]);
 
   const submitSignIn = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -451,11 +466,25 @@ export function PlatformGatewayShell({ children, onBootPreload }: { children: Re
   const [themeMode, setThemeMode] = useState<OsmatThemeMode>(readStoredOsmatTheme);
   const [account, setAccount] = useState<PlatformAccountView | null | undefined>(enabled ? undefined : null);
   const [bootError, setBootError] = useState<unknown>(null);
+  const [bootRetrying, setBootRetrying] = useState(false);
   const [authNoticeKey, setAuthNoticeKey] = useState<'' | 'expired'>('');
   const recheckingRef = useRef(false);
   const signingOutRef = useRef(false);
   const authGenRef = useRef(0);
+  const bootSeqRef = useRef(0);
+  const bootInFlightRef = useRef(false);
+  const mountedRef = useRef(true);
   const { applyAccountScope, forgetAccountScope } = usePlatformTenantScope();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      authGenRef.current += 1;
+      bootSeqRef.current += 1;
+      bootInFlightRef.current = false;
+    };
+  }, []);
 
   const toggleLocale = useCallback(() => {
     setLocaleState((prev) => {
@@ -503,7 +532,10 @@ export function PlatformGatewayShell({ children, onBootPreload }: { children: Re
   });
 
   const refreshAccount = useCallback(async (): Promise<PlatformAccountView | null> => {
+    if (!mountedRef.current || signingOutRef.current) return null;
+    const gen = authGenRef.current;
     const next = await fetchPlatformAccount();
+    if (!mountedRef.current || signingOutRef.current || authGenRef.current !== gen) return null;
     applyAccountScope(next);
     applyFetchedPlatformAccount(next);
     setBootError(null);
@@ -512,14 +544,29 @@ export function PlatformGatewayShell({ children, onBootPreload }: { children: Re
   }, [applyAccountScope]);
 
   const loadBootAccount = useCallback(async (): Promise<void> => {
-    setBootError(null);
+    if (!mountedRef.current || signingOutRef.current || bootInFlightRef.current) return;
+    bootInFlightRef.current = true;
+    const seq = ++bootSeqRef.current;
+    const gen = authGenRef.current;
+    setBootRetrying(true);
     try {
       const next = await refreshAccount();
+      if (!mountedRef.current || signingOutRef.current || bootSeqRef.current !== seq || authGenRef.current !== gen) {
+        return;
+      }
       const scope = onBootPreload ? resolvePlatformTenantScope(next) : '';
       if (scope) void startGatewaySessionsPreload(scope);
     } catch (err) {
+      if (!mountedRef.current || signingOutRef.current || bootSeqRef.current !== seq || authGenRef.current !== gen) {
+        return;
+      }
       discardGatewayBootPreload();
       setBootError(err);
+    } finally {
+      if (bootSeqRef.current === seq) {
+        bootInFlightRef.current = false;
+        if (mountedRef.current) setBootRetrying(false);
+      }
     }
   }, [onBootPreload, refreshAccount]);
 
@@ -555,8 +602,12 @@ export function PlatformGatewayShell({ children, onBootPreload }: { children: Re
     if (signingOutRef.current) return;
     signingOutRef.current = true;
     authGenRef.current += 1;
+    bootSeqRef.current += 1;
+    bootInFlightRef.current = false;
+    if (mountedRef.current) setBootRetrying(false);
     try {
       await performPlatformSignOut();
+      if (!mountedRef.current) return;
       syncRemoteDeepLinkTargetToWindow(null);
       forgetAccountScope();
       setLocaleState(readStoredLocale({ includeQuery: false }));
@@ -570,12 +621,16 @@ export function PlatformGatewayShell({ children, onBootPreload }: { children: Re
   }, [forgetAccountScope]);
 
   const notifyAuthExpired = useCallback(() => {
-    if (recheckingRef.current || signingOutRef.current) return;
+    if (!mountedRef.current || recheckingRef.current || signingOutRef.current) return;
     recheckingRef.current = true;
     const gen = authGenRef.current;
     void recheckPlatformAuthSession()
       .then((expired) => {
-        if (!expired || signingOutRef.current || authGenRef.current !== gen) return;
+        if (!expired || !mountedRef.current || signingOutRef.current || authGenRef.current !== gen) return;
+        authGenRef.current += 1;
+        bootSeqRef.current += 1;
+        bootInFlightRef.current = false;
+        setBootRetrying(false);
         forgetAccountScope();
         setLocaleState(readStoredLocale({ includeQuery: false }));
         setThemeMode(readStoredOsmatTheme());
@@ -655,9 +710,14 @@ export function PlatformGatewayShell({ children, onBootPreload }: { children: Re
               <h1>{isEn ? 'Unable to reach Osmat Gateway' : '暂时无法连接 Osmat 网关'}</h1>
               <p className="osmat-auth-sub">{platformAccountErrorMessage(bootError, isEn)}</p>
             </div>
-            <button type="button" className="osmat-auth-submit" onClick={() => void loadBootAccount()}>
+            <button
+              type="button"
+              className="osmat-auth-submit"
+              disabled={bootRetrying}
+              onClick={() => void loadBootAccount()}
+            >
               <IconRefresh size={16} />
-              <span>{isEn ? 'Retry' : '重新连接'}</span>
+              <span>{bootRetrying ? (isEn ? 'Retrying…' : '正在重试…') : (isEn ? 'Retry' : '重新连接')}</span>
             </button>
           </section>
         </main>
@@ -682,8 +742,12 @@ export function PlatformGatewayShell({ children, onBootPreload }: { children: Re
         notice={authNotice}
         onAuthenticated={(signedIn) => {
           authGenRef.current += 1;
+          bootSeqRef.current += 1;
+          bootInFlightRef.current = false;
+          setBootRetrying(false);
           clearPlatformTenantCaches();
           markGatewayAuthHint();
+          void teardownForeignPlatformWebPush(signedIn.user.user_id).catch(() => {});
           applyAccountScope(signedIn);
           const scope = onBootPreload ? resolvePlatformTenantScope(signedIn) : '';
           if (scope) void startGatewaySessionsPreload(scope);

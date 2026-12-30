@@ -147,6 +147,16 @@ dialog.v2-dialog:where(.shortcuts-dialog) { width: min(620px, calc(100vw / var(-
   border-radius: 12px; background: var(--cds-surface-popover); box-shadow: var(--cds-shadow-popover);
   display: flex; flex-direction: column; gap: 2px; animation: osmat-fade-in 0.1s ease-out both;
 }
+.remote-sidebar > .session-menu-popover {
+  overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
+  right: 12px; width: min(184px, 100% - 24px); min-width: 0; scroll-padding-block: 5px;
+}
+.remote-sidebar > .session-menu-popover .session-menu-item {
+  flex: none; min-height: 36px; font-size: 0.8125rem; line-height: 1.45; overflow-wrap: anywhere;
+}
+@media (pointer: coarse) {
+  .remote-sidebar > .session-menu-popover .session-menu-item { min-height: 40px; }
+}
 .session-menu-popover.is-header-export {
   right: 0; top: calc(100% + 6px); min-width: 184px;
 }
@@ -283,17 +293,14 @@ dialog.v2-dialog:where(.shortcuts-dialog) { width: min(620px, calc(100vw / var(-
   height: 0; overflow: visible; flex: none;
 }
 .timeline-find-bar {
-  display: flex; align-items: center; gap: 6px; padding: 8px 12px;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 12px;
   border-radius: 12px; border: 1px solid var(--cds-clay); background: var(--remote-surface); box-shadow: var(--cds-shadow-md);
   animation: osmat-fade-in 0.1s ease-out both;
 }
 @media (prefers-reduced-motion: no-preference) {
   .timeline-find-bar { animation: cds-menu-drop var(--dur-base) var(--ease-out) both; }
 }
-.composer-ws-search:has(input:focus-visible) {
-  outline: 2px solid var(--cds-clay-ink);
-  outline-offset: -2px;
-}
+.composer-ws-popover .composer-ws-search:has(input:focus-visible) { outline: 2px solid var(--cds-clay-ink); outline-offset: -2px; }
 .timeline-find-bar input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 13.5px; color: var(--remote-ink); }
 .timeline-find-bar input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
 .timeline-find-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -304,6 +311,15 @@ dialog.v2-dialog:where(.shortcuts-dialog) { width: min(620px, calc(100vw / var(-
 }
 .timeline-find-nav-btn:hover:not(:disabled) { background: var(--cds-alpha-1); border-color: var(--remote-line-strong); }
 .timeline-find-nav-btn:disabled { opacity: 0.42; cursor: not-allowed; }
+.timeline-find-history-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px;
+  flex: 1 0 100%; min-width: 0; padding-top: 6px; border-top: 1px solid var(--remote-line);
+  font-size: 12px; font-weight: 400; color: var(--remote-secondary);
+}
+.timeline-find-history-status { min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.timeline-find-history-status.is-error { color: var(--danger-ink); font-weight: 500; }
+.timeline-find-history-btn { flex: none; min-height: 28px; padding: 0 10px; font-size: 12px; font-weight: 500; color: var(--remote-ink); border-color: var(--remote-line-strong); }
+.timeline-find-history-btn[aria-busy="true"] { cursor: progress; }
 mark.chat-find-mark { background: rgba(246, 200, 95, 0.45); color: #3b2600; padding: 0 3px; border-radius: 4px; font-weight: 500; }
 mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow: 0 0 0 1.5px rgba(168, 75, 0, 0.35); }
 :root[data-theme="dark"] mark.chat-find-mark { background: rgba(245, 190, 66, 0.32); color: #fde9b2; }
@@ -332,11 +348,54 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
 }
 .todo-progress-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border-radius: 13px; border: 1px solid var(--remote-line); background: var(--remote-surface); box-shadow: var(--cds-shadow-sm); }
 
-/* Composer: Folded Pill, Inline Approval, Quote Tray, Queue Bar & Steer/Queue */
-.remote-composer-folded {
-  display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 42px; padding: 0 16px;
-  border-radius: 999px; border: 1px solid var(--remote-line-strong); background: var(--remote-surface);
-  color: var(--remote-muted); font-size: 14px; box-shadow: var(--cds-shadow-sm); cursor: pointer;
+/* Composer: Floating Compact Real Capsule, Inline Approval, Quote Tray, Queue Bar & Steer/Queue */
+:root[data-osmat-floating] .remote-composer-card.is-floating-compact,
+.remote-composer-card.is-floating-compact {
+  background: var(--remote-surface);
+  border-radius: 24px;
+  padding: 4px 5px 4px 12px;
+  gap: 4px;
+  min-height: 0;
+  max-height: 100%;
+  overflow: hidden;
+}
+.remote-composer-card.is-floating-compact .remote-composer-input-wrapper {
+  flex: 0 1 auto;
+  align-items: flex-end;
+  min-height: 36px;
+  gap: 4px;
+  overflow: hidden;
+}
+.remote-composer-card.is-floating-compact textarea {
+  min-height: 36px;
+  --extra-lines: 2lh;
+  font-size: 0.9375rem;
+  line-height: 1.45;
+  padding: 0 4px;
+  border-block: max(0px, (36px - 1lh) / 2) solid transparent;
+}
+.composer-floating-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 36px;
+}
+.remote-composer-card.is-floating-compact .composer-tool-btn.is-add-plus,
+.remote-composer-card.is-floating-compact .composer-tool-btn.composer-mic,
+.remote-composer-card.is-floating-compact .remote-send-btn,
+.remote-composer-card.is-floating-compact .remote-interrupt-btn {
+  width: 34px;
+  height: 34px;
+}
+.remote-composer-card.is-floating-compact .composer-tool-btn.is-add-plus {
+  background: transparent;
+  color: var(--remote-secondary);
+}
+.remote-composer-card.is-floating-compact .composer-tool-btn.is-add-plus:hover,
+.remote-composer-card.is-floating-compact .composer-tool-btn.is-add-plus.active {
+  background: var(--remote-hover);
+  color: var(--remote-ink);
 }
 .composer-approval-bar {
   display: flex; flex-direction: column; gap: 8px; margin-bottom: 8px; padding: 12px 14px;
@@ -412,6 +471,11 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
 .cmdk-search-row:focus-within { border-color: var(--cds-clay-ink); }
 .cmdk-search-row input { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; font-size: 16px; color: var(--remote-ink); }
 .cmdk-search-row input::-webkit-search-cancel-button { appearance: none; }
+.cmdk-search-row .cmdk-search-clear { color: var(--remote-secondary); border-radius: 8px; }
+.cmdk-search-row .cmdk-search-clear:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .cmdk-search-row .cmdk-search-clear { min-width: 44px; min-height: 44px; }
+}
 .cmdk-modes { display: flex; gap: 6px; margin-inline: 14px; }
 .cmdk-modes button, .cmdk-filter {
   color: var(--remote-secondary); font-size: .875rem; font-weight: 500; border: 0; border-radius: 18px;
@@ -438,11 +502,24 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
   .timeline-find-bar { gap: 4px; padding: 4px 6px; }
   .timeline-find-bar .timeline-find-nav-btn { height: 34px; width: 34px; border: 0; }
   .timeline-find-bar input { font-size: 16px; }
+  .timeline-find-history-row { padding-top: 5px; gap: 6px; }
+  .timeline-find-history-btn { min-height: 32px; }
   .cmdk-item { min-height: 46px; border-radius: 12px; font-size: 15px; }
   .cmdk-item .pill { border: 0; background: transparent; color: var(--remote-secondary); font-size: 12px; }
   .cmdk-item:active { background: var(--remote-hover); }
   dialog.v2-dialog.cmdk-dialog { height: min(610px, calc(var(--vvh, 100dvh) - var(--safe-top) - 40px)); }
+}
+@media (width < 540px) {
   body:has(.remote-sidebar.drawer-open) > .product-toast-viewport { top: auto; bottom: calc(72px + var(--safe-bottom)); }
+  body:has(.remote-sidebar.drawer-open :is(.session-menu-popover, .ah-sb-batch-bar)) > .product-toast-viewport {
+    inset: calc(6px + var(--safe-top)) auto auto calc(8px + var(--safe-left));
+    max-width: calc(min(75vw, 18.25rem) - 72px);
+  }
+}
+@media (min-width: 540px) {
+  body:has(.remote-sidebar.drawer-open) > .product-toast-viewport {
+    left: auto; right: calc(12px + var(--safe-right)); max-width: min(360px, 100vw - 18.25rem - 24px);
+  }
 }
 .cmdk-item-with-snippet { align-items: flex-start; padding: 8px 10px; }
 .cmdk-item-with-snippet svg { margin-top: 2px; flex-shrink: 0; }

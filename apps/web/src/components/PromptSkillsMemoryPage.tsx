@@ -7,12 +7,15 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
-import { analyzeTaskPrompt, buildHarnessToolSchemas, routeTaskAndModel } from '@osmat/harness';
-import { DEFAULT_DIY_PROFILE, classifyModel } from '@osmat/plugins';
+import { analyzeTaskPrompt, buildHarnessToolSchemas, initializeLoopToolSurface, isStrictReadonlyToolName, routeTaskAndModel } from '@osmat/harness';
+import { classifyModel } from '@osmat/plugins/model-catalog';
+import { DEFAULT_DIY_PROFILE } from '@osmat/plugins/registry';
 import type { CompiledPromptToolDescriptor, SkillCategory, SkillDocument } from '@osmat/protocol';
 import { WorkspaceMemoryPanel } from './WorkspaceMemoryPanel';
 import { CommandsHubTab } from './CommandsHubTab';
+import { HooksHubTab } from './HooksHubTab';
 import { RulesHubTab } from './RulesHubTab';
+import { AssistantPersonasPanel } from './AssistantPersonasPanel';
 import { consumePendingRulesHubTab, subscribeRulesHubTabRequest } from '../state/productRulesApi';
 import { useI18n } from '../i18n/messages';
 import { loadSkillForEdit, updateProductSession } from '../state/productApiClient';
@@ -30,7 +33,7 @@ import {
   hasLiveAndroidToolCatalog,
 } from './promptToolsCatalog';
 
-type HubTabId = 'skills' | 'rules' | 'commands' | 'tools' | 'memory';
+type HubTabId = 'skills' | 'personas' | 'rules' | 'hooks' | 'commands' | 'tools' | 'memory';
 
 function formatSkillScope(skill: Pick<SkillDocument, 'source' | 'builtin'>, isEn: boolean): { label: string; className: string } {
   if (skill.source === 'project') return { label: isEn ? 'Project' : '项目', className: 'pill pill-ok' };
@@ -85,7 +88,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   }, [activeTab, store.compiledPrompt, store.refreshCompiledPrompt]);
 
   useEffect(() => {
-    if (activeTab === 'tools') void store.refreshCompiledPrompt(true);
+    if (activeTab === 'tools') void store.refreshCompiledPrompt(false);
   }, [activeTab, store.refreshCompiledPrompt]);
 
   const handleRevokeAllowedTools = async (targetTool?: string) => {
@@ -148,12 +151,16 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   };
 
   const useLiveAndroidCatalog = hasLiveAndroidToolCatalog(isAndroidStandalone, store.compiledPrompt);
+  const isPlanMode = store.permissionPolicy === 'plan';
 
   const allRegisteredTools = useMemo<ReadonlyArray<CompiledPromptToolDescriptor>>(() => {
     if ((store.connectionMode === 'server-hub' || isAndroidStandalone) && store.compiledPrompt?.registeredTools?.length) {
       return store.compiledPrompt.registeredTools;
     }
-    if (isAndroidStandalone) return getAndroidNativeToolSchemas(isEn);
+    if (isAndroidStandalone) {
+      const androidTools = getAndroidNativeToolSchemas(isEn);
+      return isPlanMode ? androidTools.filter((t) => isStrictReadonlyToolName(t.name)) : androidTools;
+    }
     const modelId = store.selectedModelId || store.models[0]?.id || 'default';
     const found = store.models.find((m) => m.id === modelId);
     const model = found?.modalities?.input ? found : classifyModel({ id: modelId });
@@ -164,8 +171,19 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
       DEFAULT_DIY_PROFILE,
       'pi-sovereign',
     );
+    if (isPlanMode) {
+      return initializeLoopToolSurface({
+        options: { tieredTools: false },
+        decision,
+        surface,
+        adbConnected: hasAdbDevices,
+        subagentDepth: 0,
+        readonlySubagent: false,
+        permissionPolicy: 'plan',
+      }).activeTools;
+    }
     return buildHarnessToolSchemas({ ...decision, selfCompactionEnabled: true });
-  }, [store.connectionMode, store.compiledPrompt?.registeredTools, isAndroidStandalone, isEn, store.selectedModelId, store.models, store.hostCapabilities.platform]);
+  }, [store.connectionMode, store.compiledPrompt?.registeredTools, isAndroidStandalone, isEn, isPlanMode, hasAdbDevices, store.selectedModelId, store.models, store.hostCapabilities.platform]);
 
   const toolDescriptionMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -243,10 +261,12 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const activeToolSet = useMemo(
     () => new Set(
       isAndroidStandalone && !useLiveAndroidCatalog
-        ? getAndroidNativeToolSchemas(isEn).map((t) => t.name)
+        ? getAndroidNativeToolSchemas(isEn)
+            .filter((t) => !isPlanMode || isStrictReadonlyToolName(t.name))
+            .map((t) => t.name)
         : (store.compiledPrompt?.activeToolNames ?? []),
     ),
-    [isAndroidStandalone, isEn, useLiveAndroidCatalog, store.compiledPrompt?.activeToolNames],
+    [isAndroidStandalone, isEn, isPlanMode, useLiveAndroidCatalog, store.compiledPrompt?.activeToolNames],
   );
   const deferredToolSet = useMemo(() => {
     if (isAndroidStandalone && !useLiveAndroidCatalog) return new Set<string>();
@@ -266,11 +286,13 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   );
   const tabs = useMemo<ReadonlyArray<TabSpec<HubTabId>>>(() => [
     { id: 'skills', label: isEn ? 'Skills' : '技能库', badge: `${visibleSkills.filter((s) => s.enabled).length}` },
+    { id: 'personas', label: isEn ? 'Personas' : '角色', badge: `${store.settings?.assistantPersonas?.length ?? 0}` },
     { id: 'rules', label: isEn ? 'Rules' : '规则', badge: `${store.rulesSummary?.enabledCount ?? 0}` },
+    { id: 'hooks', label: isEn ? 'Hooks' : '钩子', badge: `${store.hooksSummary?.enabledCount ?? 0}` },
     { id: 'commands', label: isEn ? 'Commands' : '命令', badge: `${(store.commands?.length ?? 0) + (store.settings?.promptSnippets?.length ?? 0)}` },
     { id: 'tools', label: isEn ? 'Tools' : '工具范围' },
     ...(store.connectionMode === 'server-hub' || isAndroidStandalone ? [{ id: 'memory' as const, label: isEn ? 'Memory' : '记忆' }] : []),
-  ], [isEn, visibleSkills, store.rulesSummary, store.commands, store.settings?.promptSnippets, store.connectionMode, isAndroidStandalone]);
+  ], [isEn, visibleSkills, store.settings?.assistantPersonas, store.rulesSummary, store.hooksSummary, store.commands, store.settings?.promptSnippets, store.connectionMode, isAndroidStandalone]);
 
   return (
     <div className="product-subpage-inner">
@@ -291,10 +313,12 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
           minHeight={420}
         >
           {(tab) => {
+            if (tab === 'personas') return activeTab === tab ? <AssistantPersonasPanel store={store} isEn={isEn} /> : null;
             if (tab === 'rules') return activeTab === tab ? <RulesHubTab store={store} isEn={isEn} /> : null;
+            if (tab === 'hooks') return activeTab === tab ? <HooksHubTab store={store} isEn={isEn} /> : null;
             if (tab === 'commands') return activeTab === tab ? <CommandsHubTab store={store} isEn={isEn} /> : null;
             if (tab === 'memory') {
-              const root = isAndroidStandalone ? '' : store.activeSession?.workspacePath || store.selectedWorkspacePath || '';
+              const root = isAndroidStandalone ? '' : store.selectedWorkspacePath || store.activeSession?.workspacePath || '';
               return activeTab === tab ? <WorkspaceMemoryPanel key={JSON.stringify([store.gatewayBaseUrl, root])} store={store} root={root} en={isEn} /> : null;
             }
             if (tab === 'skills') {
@@ -630,6 +654,11 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
                     </strong>
                   </div>
                   <div style={{ display: 'inline-flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                    {isPlanMode ? (
+                      <span className="pill pill-muted" data-plan-mode-readonly="true">
+                        {isEn ? 'Plan Mode · Read-only' : '规划模式 · 只读'}
+                      </span>
+                    ) : null}
                     <span className="pill pill-ok tabular">
                       {isEn ? `${displayedActiveCount} active` : `当前分层已启用 ${displayedActiveCount} 项`}
                     </span>

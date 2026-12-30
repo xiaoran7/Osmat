@@ -2,7 +2,11 @@ import type { Server } from 'node:http';
 import { stopAllBackgroundProcesses } from './bg-process-manager.js';
 import { disposeLocalMcpPool } from './mcp-client.js';
 import { removeLocalHubRuntimeFile } from './osmat-acp-plugin-bridge.js';
+import { DEFAULT_RUN_DRAIN_TIMEOUT_MS } from './product-run-registry.js';
 import { disposeQuickJsWarmPool } from './quickjs-runner.js';
+
+export const DEFAULT_CHILD_CLEANUP_TIMEOUT_MS = 1500;
+export const DEFAULT_HARD_EXIT_TIMEOUT_MS = 5000;
 
 export interface ServerShutdownDeps {
   server: Server;
@@ -14,6 +18,7 @@ export interface ServerShutdownDeps {
   store: { flush: () => Promise<void> };
   productStore: {
     abortAllActiveRuns: () => void;
+    abortAndDrainActiveRuns?: (timeoutMs?: number) => Promise<unknown>;
     flush: () => Promise<void>;
     close: () => void;
   };
@@ -22,6 +27,117 @@ export interface ServerShutdownDeps {
   stopBackgroundProcesses?: () => Promise<unknown>;
   disposeMcpPool?: () => Promise<unknown>;
   disposeQuickJsPool?: () => void;
+  runDrainTimeoutMs?: number;
+  childCleanupTimeoutMs?: number;
+}
+
+export interface RunShutdownWithHardExitOptions {
+  exitCode?: number;
+  hardExitTimeoutMs?: number;
+  shouldExit?: boolean;
+  exit?: (code: number) => void;
+  onError?: (err: unknown) => void;
+}
+
+async function awaitChildCleanupsWithBudget(
+  tasks: Array<{ name: string; run: () => Promise<unknown> }>,
+  timeoutMs: number,
+  recordError: (err: unknown) => void,
+): Promise<void> {
+  const budgetMs = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : DEFAULT_CHILD_CLEANUP_TIMEOUT_MS;
+  const settled = new Array<boolean>(tasks.length).fill(false);
+  const reasons = new Array<unknown>(tasks.length);
+  const hasReason = new Array<boolean>(tasks.length).fill(false);
+
+  const wrapped = tasks.map((task, idx) =>
+    Promise.resolve()
+      .then(() => task.run())
+      .then(
+        () => {
+          settled[idx] = true;
+        },
+        (err) => {
+          settled[idx] = true;
+          hasReason[idx] = true;
+          reasons[idx] = err;
+        },
+      ),
+  );
+
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.all(wrapped),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, budgetMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+
+  for (let i = 0; i < tasks.length; i += 1) {
+    if (hasReason[i]) recordError(reasons[i]);
+  }
+  if (timedOut) {
+    const pendingNames = tasks.filter((_, idx) => !settled[idx]).map((task) => task.name);
+    if (pendingNames.length > 0) {
+      recordError(
+        new Error(`Server shutdown child cleanup timed out after ${budgetMs}ms (${pendingNames.join(', ')})`),
+      );
+    }
+  }
+}
+
+export function runShutdownWithHardExit(
+  shutdown: () => Promise<void>,
+  options: RunShutdownWithHardExitOptions = {},
+): Promise<void> {
+  const {
+    exitCode = 0,
+    hardExitTimeoutMs = DEFAULT_HARD_EXIT_TIMEOUT_MS,
+    shouldExit = true,
+    exit = (code: number) => process.exit(code),
+    onError = (err: unknown) => {
+      console.error('[osmat-hub] Shutdown failed', err);
+    },
+  } = options;
+
+  const budgetMs = Number.isFinite(hardExitTimeoutMs) ? Math.max(0, hardExitTimeoutMs) : DEFAULT_HARD_EXIT_TIMEOUT_MS;
+  let finished = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (shouldExit && budgetMs > 0) {
+    timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      onError(new Error(`Server shutdown exceeded hard-exit budget (${budgetMs}ms); forcing exit.`));
+      exit(1);
+    }, budgetMs);
+    timer.unref?.();
+  }
+
+  return Promise.resolve()
+    .then(() => shutdown())
+    .then(
+      () => {
+        if (timer) clearTimeout(timer);
+        if (finished) return;
+        finished = true;
+        if (shouldExit) exit(exitCode);
+      },
+      (err) => {
+        if (timer) clearTimeout(timer);
+        if (finished) return;
+        finished = true;
+        onError(err);
+        if (shouldExit) exit(1);
+      },
+    );
 }
 
 export function createServerShutdown(deps: ServerShutdownDeps): () => Promise<void> {
@@ -39,6 +155,8 @@ export function createServerShutdown(deps: ServerShutdownDeps): () => Promise<vo
     stopBackgroundProcesses = stopAllBackgroundProcesses,
     disposeMcpPool = disposeLocalMcpPool,
     disposeQuickJsPool = disposeQuickJsWarmPool,
+    runDrainTimeoutMs = DEFAULT_RUN_DRAIN_TIMEOUT_MS,
+    childCleanupTimeoutMs = DEFAULT_CHILD_CLEANUP_TIMEOUT_MS,
   } = deps;
 
   let shutdownPromise: Promise<void> | null = null;
@@ -48,7 +166,10 @@ export function createServerShutdown(deps: ServerShutdownDeps): () => Promise<vo
     shutdownPromise = (async () => {
       stopRemoteControlAnnounce();
       automation.dispose();
-      productStore.abortAllActiveRuns();
+      const drainPromise = productStore.abortAndDrainActiveRuns
+        ? Promise.resolve().then(() => productStore.abortAndDrainActiveRuns!(runDrainTimeoutMs))
+        : null;
+      if (!drainPromise) productStore.abortAllActiveRuns();
       if (waitForPendingStart) await waitForPendingStart();
       removeLocalHubRuntimeFile(dataDir);
       for (const cleanup of [...sseCleanups]) cleanup();
@@ -76,19 +197,27 @@ export function createServerShutdown(deps: ServerShutdownDeps): () => Promise<vo
       } catch (err) {
         recordError(err);
       } finally {
+        if (drainPromise) {
+          try {
+            await drainPromise;
+          } catch (err) {
+            recordError(err);
+          }
+        }
         productStore.abortAllActiveRuns();
-        const cleanupResults = await Promise.allSettled([
-          Promise.resolve().then(() => runnerSidecar.shutdown()),
-          Promise.resolve().then(() => stopBackgroundProcesses()),
-          Promise.resolve().then(() => disposeMcpPool()),
-        ]);
+        await awaitChildCleanupsWithBudget(
+          [
+            { name: 'runnerSidecar.shutdown', run: () => runnerSidecar.shutdown() },
+            { name: 'stopBackgroundProcesses', run: () => stopBackgroundProcesses() },
+            { name: 'disposeMcpPool', run: () => disposeMcpPool() },
+          ],
+          childCleanupTimeoutMs,
+          recordError,
+        );
         const flushResults = await Promise.allSettled([
           Promise.resolve().then(() => store.flush()),
           Promise.resolve().then(() => productStore.flush()),
         ]);
-        for (const result of cleanupResults) {
-          if (result.status === 'rejected') recordError(result.reason);
-        }
         for (const result of flushResults) {
           if (result.status === 'rejected') recordError(result.reason);
         }

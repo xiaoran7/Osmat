@@ -27,8 +27,27 @@ declare global {
 
 const INTERACTIVE_TOPBAR_SELECTOR =
   'button, select, input, textarea, a, summary, [role="button"], [role="tab"], [data-no-drag="true"]';
-const CAPTION_SUPPRESS_OVERLAY_SELECTOR =
-  'dialog[open], .ht-sheet-backdrop, .rd-overlay, .remote-drawer-backdrop.open';
+const ALWAYS_SUPPRESS_OVERLAY_CLASSES = [
+  'ht-sheet-backdrop',
+  'rd-overlay',
+  'ws-sheet-backdrop',
+  'osmat-lazy-modal-backdrop',
+] as const;
+const CAPTION_SUPPRESS_OVERLAY_SELECTOR = [
+  'dialog[open]',
+  ...ALWAYS_SUPPRESS_OVERLAY_CLASSES.map((cls) => `.${cls}`),
+  '.remote-drawer-backdrop.open',
+].join(', ');
+const OVERLAY_NODE_CLASSES = [
+  ...ALWAYS_SUPPRESS_OVERLAY_CLASSES,
+  'remote-drawer-backdrop',
+  'settings-page',
+  'ht-settings-header',
+] as const;
+const OVERLAY_SELECTOR = [
+  'dialog',
+  ...OVERLAY_NODE_CLASSES.map((cls) => `.${cls}`),
+].join(', ');
 
 export type DesktopWindowThemeMode = 'light' | 'dark' | 'system';
 
@@ -324,6 +343,58 @@ export async function setDesktopLaunchAtLogin(enabled: boolean): Promise<Desktop
   }
 }
 
+export interface DesktopGlobalHotkeyStatus {
+  enabled: boolean;
+  accelerator: string;
+  registered: boolean;
+  errorCode?: string;
+  error?: string;
+}
+
+export interface DesktopGlobalHotkeyUpdateResult extends DesktopGlobalHotkeyStatus {
+  ok: boolean;
+}
+
+export async function getDesktopGlobalHotkey(): Promise<DesktopGlobalHotkeyStatus | null> {
+  if (!isTauriDesktopHost()) return null;
+  try {
+    return await invokeTauriCommand<DesktopGlobalHotkeyStatus>('osmat_get_global_hotkey');
+  } catch {
+    return null;
+  }
+}
+
+export async function setDesktopGlobalHotkey(
+  enabled: boolean,
+  accelerator: string,
+): Promise<DesktopGlobalHotkeyUpdateResult> {
+  if (!isTauriDesktopHost()) {
+    return {
+      ok: false,
+      enabled: false,
+      accelerator,
+      registered: false,
+      errorCode: 'host_unavailable',
+      error: 'Desktop host unavailable',
+    };
+  }
+  try {
+    return await invokeTauriCommand<DesktopGlobalHotkeyUpdateResult>('osmat_set_global_hotkey', {
+      enabled,
+      accelerator,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      enabled: false,
+      accelerator,
+      registered: false,
+      errorCode: 'ipc_error',
+      error: err instanceof Error ? err.message : String(err || 'IPC error'),
+    };
+  }
+}
+
 export async function closeDesktopWindow(): Promise<boolean> {
   if (!isTauriDesktopHost()) return false;
   flushPreReleaseSync();
@@ -570,7 +641,6 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
       scheduleSync();
     }, 80);
 
-    const OVERLAY_SELECTOR = 'dialog, .ht-sheet-backdrop, .rd-overlay, .remote-drawer-backdrop, .ht-settings-header';
     const hasOverlayNode = (list: NodeList): boolean => {
       for (let i = 0; i < list.length; i += 1) {
         const node = list[i];
@@ -578,10 +648,7 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
         const el = node as HTMLElement;
         if (
           el.tagName === 'DIALOG' ||
-          el.classList.contains('ht-sheet-backdrop') ||
-          el.classList.contains('rd-overlay') ||
-          el.classList.contains('remote-drawer-backdrop') ||
-          el.classList.contains('settings-page') ||
+          OVERLAY_NODE_CLASSES.some((cls) => el.classList.contains(cls)) ||
           (el.firstElementChild && el.querySelector(OVERLAY_SELECTOR))
         ) {
           return true;

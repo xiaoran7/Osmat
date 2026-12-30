@@ -15,7 +15,6 @@ import type { RemoteDraft } from '../state/useRemotePromptQueue';
 import type { RemoteAttachmentPayload } from '../lib/agentHubAttachmentIntake';
 import type { QuotedSnippet } from '../types/product';
 import {
-  findRemoteModel,
   formatRemoteModelTriggerLabel,
   type RemoteAgentModelChoice,
 } from '../lib/agenthubWorkspaceFormat';
@@ -24,7 +23,7 @@ import { useComposerPopoverFocus, useComposerPopoverStyle } from './ComposerMode
 import { ComposerModelControl } from './ComposerEffortOptions';
 import { useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { buildMenuContainerProps } from '../utils/useAccessibleOverlay';
-import { IconCheck, IconClose, IconImage, IconPaperclip, IconSearch, IconSlash, IconSpark, IconStop } from './Icons';
+import { IconCheck, IconClose, IconImage, IconPaperclip, IconSearch, IconShieldKey, IconSlash, IconSpark, IconStop } from './Icons';
 import { ComposerPermissionButton } from './ComposerToolbar';
 import { ModelVendorIcon } from './ModelVendorIcon';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
@@ -69,7 +68,7 @@ function RemoteModelList({
 
   return (
     <>
-      <div className="composer-ws-search" style={{ margin: '0 2px 6px' }}>
+      <div className="composer-ws-search">
         <IconSearch size={13} className="composer-ws-search-icon" />
         <input
           type="search"
@@ -198,10 +197,10 @@ export function RemoteModelControl({
   return (
     <ComposerModelControl value={effort} supported={supportedEfforts} onSelect={onSelectEffort} modelLabel={modelLabel}
       isEn={isEn} isMobile={isMobile} composerCardRef={composerCardRef} open={open} onToggle={onToggle}>
-      {onPicked => <RemoteModelList options={modelOptions} selectedModelId={selectedModelId || sessionModel || ''}
+      {onClose => <RemoteModelList options={modelOptions} selectedModelId={selectedModelId || sessionModel || ''}
         agentLabel={agentLabel} isEn={isEn} onSelectModel={modelId => {
           onSelectModel(modelId);
-          onPicked(Boolean(findRemoteModel(modelOptions, modelId || sessionModel)?.reasoningEfforts?.length));
+          onClose();
         }} />}
     </ComposerModelControl>
   );
@@ -339,6 +338,7 @@ export function AgentHubComposerPopover({
   onInsertMemory,
   onStop,
   onOpenSlash,
+  onOpenPermission,
   onSelectPermission,
   onClose,
 }: {
@@ -354,6 +354,7 @@ export function AgentHubComposerPopover({
   onInsertMemory?: (text: string) => void;
   onStop?: () => void;
   onOpenSlash?: () => void;
+  onOpenPermission?: () => void;
   onSelectPermission: (next: ComposerPermission) => void;
   onClose: () => void;
 }) {
@@ -391,6 +392,10 @@ export function AgentHubComposerPopover({
         {onOpenSlash && <button type="button" className="ah-composer-popover-item" onClick={onOpenSlash}>
           <IconSlash size={14} />
           <span>{isEn ? 'Native slash commands (/)' : '原生斜杠命令 (/)'}</span>
+        </button>}
+        {onOpenPermission && <button type="button" className="ah-composer-popover-item" onClick={onOpenPermission}>
+          <IconShieldKey size={14} />
+          <span>{isEn ? 'Permission mode' : '权限模式'}</span>
         </button>}
         {onStop && <button type="button" className="ah-composer-popover-item" onClick={() => { onClose(); onStop(); }}>
           <IconStop size={14} />
@@ -444,6 +449,7 @@ export interface AgentHubComposerProps {
   nativeCommands?: ReadonlyArray<NativeSlashCommand>;
   customCommands?: ReadonlyArray<SlashCommandDocument>;
   promptSnippets?: ReadonlyArray<PromptSnippet>;
+  onOpenLibrary?: () => void;
   isMobile: boolean;
   isEn: boolean;
   stageVisible?: boolean;
@@ -458,6 +464,7 @@ export interface AgentHubComposerProps {
   canEnqueuePrompt?: boolean;
   writeBlockedReason?: string;
   canSteer?: boolean;
+  canFlushQueuedNow?: boolean;
   runningSend?: RunningSendMode;
   queueLength?: number;
   queueItemId?: string;
@@ -487,7 +494,7 @@ export interface AgentHubComposerProps {
   onInterrupt: () => void;
   onRetryQueued?: () => void;
   onFlushQueuedNow: () => void;
-  onEditQueued: () => void;
+  onEditQueued: () => boolean | Promise<boolean | void> | void;
   onCancelQueued: () => void;
   onToast?: (message: string) => void;
   isInputActiveRef?: MutableRefObject<() => boolean>;

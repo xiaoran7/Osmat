@@ -13,7 +13,12 @@ import type { ModelPricePerMillion, PersistentChatSession, WireTokenUsage } from
 import { ContextBreakdown, computeContextUsageBreakdown } from '../src/components/ComposerContextRing';
 import { SettingsUsagePanel } from '../src/components/SettingsUsagePanel';
 import { I18nProvider } from '../src/i18n/messages';
-import { estimateTokenUsageUsd, formatOptionalUsd, resolveModelPriceFromCatalog } from '../src/lib/usageCost';
+import {
+  estimateTokenUsageUsd,
+  formatOptionalUsd,
+  resolveModelPriceFromCatalog,
+  resolveTotalPromptTokens,
+} from '../src/lib/usageCost';
 import {
   clearSessionRunUsage,
   getLocalUsageAggregate,
@@ -131,6 +136,47 @@ describe('estimateTokenUsageUsd', () => {
     // uncached = 5500 - 4000 - 500 = 1000 => 1000*3 + 4000*0.3 + 500*3.75 + 200*15 = 3000 + 1200 + 1875 + 3000 = 9075 / 1e6
     expect(usd).toBeCloseTo(0.009075, 9);
     expect(formatOptionalUsd(usd)).toBe('$0.0091');
+  });
+
+  it('falls back to cacheInputTokens when cacheInputTokens > inputTokens on Anthropic-style payloads without totalInputTokens', () => {
+    const usage: WireTokenUsage = {
+      inputTokens: 1_000,
+      cacheInputTokens: 5_500,
+      cacheReadTokens: 4_000,
+      cacheWriteTokens: 500,
+      outputTokens: 200,
+      reported: true,
+    };
+    expect(resolveTotalPromptTokens(usage)).toBe(5_500);
+    // uncached = 5500 - 4000 - 500 = 1000 (not clamped to 0!) => 0.009075
+    expect(estimateTokenUsageUsd(usage, CLAUDE_PRICE)).toBeCloseTo(0.009075, 9);
+  });
+
+  it('preserves inputTokens lower bound when aggregated usage has cacheInputTokens < inputTokens and no totalInputTokens', () => {
+    const usage: WireTokenUsage = {
+      inputTokens: 1_200,
+      cacheInputTokens: 200,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: 20,
+      reported: true,
+    };
+    expect(resolveTotalPromptTokens(usage)).toBe(1_200);
+    // (1200 * 2.5 + 20 * 10) / 1e6 = 0.0032 (must not undercount as 200 -> 0.0007)
+    expect(estimateTokenUsageUsd(usage, OPENAI_PRICE)).toBeCloseTo(0.0032, 9);
+
+    recordSessionRunUsage('sess-partial-cache-agg', {
+      turnsExecuted: 2,
+      usage,
+      price: OPENAI_PRICE,
+    });
+    const sessionSnap = getSessionRunUsage('sess-partial-cache-agg');
+    expect(sessionSnap?.sessionUsage?.inputTokens).toBe(1_200);
+    expect(sessionSnap?.sessionUsage?.outputTokens).toBe(20);
+    expect(sessionSnap?.sessionUsage?.totalCostUsd).toBeCloseTo(0.0032, 9);
+    const agg = getLocalUsageAggregate();
+    expect(agg.totalTokens).toBe(1_220);
+    expect(agg.totalCostUsd).toBeCloseTo(0.0032, 9);
   });
 
   it('computes OpenAI and Gemini inclusive cache token cost without double-counting cached input', () => {
@@ -374,8 +420,10 @@ describe('ContextBreakdown & SettingsUsagePanel USD rendering', () => {
       );
 
     const htmlEmpty = renderLocal('en');
-    expect(htmlEmpty).toContain('Current Session Tokens (In-Memory)');
-    expect(htmlEmpty).toContain('Current Session Est. Spend (In-Memory)');
+    expect(htmlEmpty).toContain('Active Session Tokens (In-Memory)');
+    expect(htmlEmpty).toContain('Active Session Est. Spend (In-Memory)');
+    expect(htmlEmpty).toContain('Workspace Tokens (In-Memory)');
+    expect(htmlEmpty).toContain('Workspace Est. Spend (In-Memory)');
     expect(htmlEmpty).toContain('>--<');
     expect(htmlEmpty).not.toContain('$0.00');
 
@@ -389,8 +437,10 @@ describe('ContextBreakdown & SettingsUsagePanel USD rendering', () => {
     expect(htmlWithSpendEn).toContain('$0.06');
 
     const htmlWithSpendZh = renderLocal('zh');
-    expect(htmlWithSpendZh).toContain('本次会话 Token（内存统计）');
-    expect(htmlWithSpendZh).toContain('本次会话预估费用（内存统计）');
+    expect(htmlWithSpendZh).toContain('当前会话 Token（内存统计）');
+    expect(htmlWithSpendZh).toContain('当前会话预估费用（内存统计）');
+    expect(htmlWithSpendZh).toContain('工作区累计 Token（内存统计）');
+    expect(htmlWithSpendZh).toContain('工作区预估费用（内存统计）');
     expect(htmlWithSpendZh).toContain('$0.06');
   });
 });

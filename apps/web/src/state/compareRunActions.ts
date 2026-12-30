@@ -5,12 +5,14 @@
  * Author: Tanner
  */
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { expandSlashCommandPrompt } from '@osmat/harness';
+import { expandSlashCommandPrompt } from '@osmat/harness/slash-commands';
 import type {
   ExecutionPlane,
   HarnessMode,
   ModelDescriptor,
+  ModelGenerationParams,
   ModelStrengthProfile,
+  PermissionPolicy,
   PersistentChatSession,
   RunErrorCode,
   WireImageAttachment,
@@ -18,6 +20,7 @@ import type {
 } from '@osmat/protocol';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
+import { resolveModelPriceFromCatalog } from '../lib/usageCost';
 import type {
   ActiveCompareRun,
   ActiveStreamingRun,
@@ -30,7 +33,7 @@ import type {
   RetryCompareTargetParams,
   SendComparePromptOptions,
 } from '../types/product';
-import { getComposerText, setComposerTextValue } from './ephemeralStores';
+import { getComposerText, recordSessionRunUsage, setComposerTextValue } from './ephemeralStores';
 import {
   createProductSession,
   fetchProductJson,
@@ -48,11 +51,16 @@ export interface CompareRunActionsDeps {
   models: ModelDescriptor[];
   selectedWorkspacePath: string;
   selectedAgentId: string;
+  selectedAssistantId?: string;
+  assistantPersonas?: ReadonlyArray<import('@osmat/protocol').AssistantPersona>;
   strengthProfile: ModelStrengthProfile;
   selectedModelId: string;
   harnessMode: HarnessMode;
+  permissionPolicy?: PermissionPolicy | null;
   executionPlane: ExecutionPlane;
   effortLevel: ProductEffortLevel;
+  generationParams?: ModelGenerationParams;
+  setDraftGenerationParams?: Dispatch<SetStateAction<ModelGenerationParams | undefined>>;
   quotesByScopeRef: MutableRefObject<Record<string, QuotedSnippet[]>>;
   imagesByScopeRef: MutableRefObject<Record<string, ComposerImageAttachment[]>>;
   clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
@@ -110,6 +118,25 @@ function updateTarget(
     return updater(t);
   });
   return changed ? { ...run, targets } : run;
+}
+
+export function recordCompareTargetUsage(
+  sessionId: string,
+  ev: Pick<CompareSsePayload, 'type' | 'sessionId' | 'modelId' | 'resolvedModel' | 'usage' | 'ok'>,
+  models: ReadonlyArray<ModelDescriptor>,
+): boolean {
+  if (ev.type !== 'compare_target_done' || (!ev.usage && !ev.ok)) return false;
+  const targetSessionId = (ev.sessionId || sessionId).trim();
+  if (!targetSessionId) return false;
+  const price =
+    resolveModelPriceFromCatalog(models, ev.resolvedModel) ??
+    resolveModelPriceFromCatalog(models, ev.modelId);
+  recordSessionRunUsage(targetSessionId, {
+    turnsExecuted: 1,
+    usage: ev.usage ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false },
+    ...(price ? { price } : {}),
+  });
+  return true;
 }
 
 export function applyCompareSseEvent(
@@ -223,16 +250,116 @@ export function applyCompareSseEvent(
   return prev;
 }
 
+export function pruneCompareModelIds(
+  selectedIds: string[],
+  models: ReadonlyArray<Pick<ModelDescriptor, 'id'>>,
+): string[] {
+  if (models.length === 0 || selectedIds.length === 0) return selectedIds;
+  const validIds = new Set(models.map((m) => m.id));
+  const next = selectedIds.filter((id) => validIds.has(id.trim()));
+  return next.length === selectedIds.length ? selectedIds : next;
+}
+
+export interface ComparePendingDelta {
+  text: string;
+  thinking: string;
+}
+
+export function applyCompareBatchedDeltas(
+  prev: ActiveCompareRun | null,
+  batch: ReadonlyMap<string, ComparePendingDelta>,
+): ActiveCompareRun | null {
+  if (!prev || batch.size === 0) return prev;
+  let changed = false;
+  const targets = prev.targets.map((t) => {
+    const delta = batch.get(t.runId);
+    if (!delta || (!delta.text && !delta.thinking)) return t;
+    changed = true;
+    return {
+      ...t,
+      ...(delta.text ? { assistantText: t.assistantText + delta.text } : {}),
+      ...(delta.thinking ? { thinkingText: t.thinkingText + delta.thinking } : {}),
+    };
+  });
+  return changed ? { ...prev, targets } : prev;
+}
+
+export interface CompareDeltaBatcherOptions {
+  scheduleFrame?: (cb: () => void) => number;
+  cancelFrame?: (id: number) => void;
+}
+
+export function createCompareDeltaBatcher(
+  onFlush: (batch: ReadonlyMap<string, ComparePendingDelta>) => void,
+  options?: CompareDeltaBatcherOptions,
+) {
+  const pending = new Map<string, ComparePendingDelta>();
+  let rafId: number | null = null;
+  const schedule = options?.scheduleFrame
+    ?? (typeof globalThis.requestAnimationFrame === 'function'
+      ? (cb: () => void) => globalThis.requestAnimationFrame(cb)
+      : null);
+  const cancelScheduled = options?.cancelFrame
+    ?? (typeof globalThis.cancelAnimationFrame === 'function'
+      ? (id: number) => globalThis.cancelAnimationFrame(id)
+      : null);
+
+  const flush = () => {
+    if (rafId !== null) {
+      cancelScheduled?.(rafId);
+      rafId = null;
+    }
+    if (pending.size === 0) return;
+    const snapshot = new Map(pending);
+    pending.clear();
+    onFlush(snapshot);
+  };
+
+  return {
+    enqueueDelta(runId: string, kind: 'text' | 'thinking', delta: string) {
+      if (!runId || !delta) return;
+      const existing = pending.get(runId);
+      if (existing) {
+        if (kind === 'text') existing.text += delta;
+        else existing.thinking += delta;
+      } else {
+        pending.set(runId, kind === 'text' ? { text: delta, thinking: '' } : { text: '', thinking: delta });
+      }
+      if (!schedule) {
+        flush();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = schedule(() => {
+        rafId = null;
+        flush();
+      });
+    },
+    flush,
+    cancel() {
+      if (rafId !== null) {
+        cancelScheduled?.(rafId);
+        rafId = null;
+      }
+      pending.clear();
+    },
+  };
+}
+
 export function useCompareRunActions(deps: CompareRunActionsDeps) {
   const {
     connectionMode,
+    models,
     selectedWorkspacePath,
     selectedAgentId,
     strengthProfile,
     selectedModelId,
     harnessMode,
+    permissionPolicy,
     executionPlane,
     effortLevel,
+    generationParams,
+    setDraftGenerationParams,
     quotesByScopeRef,
     imagesByScopeRef,
     clearQuotes,
@@ -248,12 +375,20 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     runEpochRef,
     deletedSessionIdsRef,
     commandsRef,
+    selectedAssistantId,
+    assistantPersonas,
   } = deps;
 
   const [compareModelIds, setCompareModelIdsState] = useState<string[]>([]);
+  const activeCompareModelIds = pruneCompareModelIds(compareModelIds, models);
+  const reconcileCompareModels = useCallback((catalog: ReadonlyArray<Pick<ModelDescriptor, 'id'>>) => {
+    setCompareModelIdsState((prev) => pruneCompareModelIds(prev, catalog));
+  }, []);
   const [activeCompareRun, setActiveCompareRun] = useState<ActiveCompareRun | null>(null);
   const activeCompareRunRef = useRef<ActiveCompareRun | null>(null);
   activeCompareRunRef.current = activeCompareRun;
+  const modelsRef = useRef<ModelDescriptor[]>(models);
+  modelsRef.current = models;
   const compareStreamAbortsRef = useRef<Set<AbortController>>(new Set());
   const startingCompareCtrlRef = useRef<AbortController | null>(null);
 
@@ -341,14 +476,18 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
 
     try {
       if (!sid) {
+        const pickedPersona = selectedAssistantId ? assistantPersonas?.find((p) => p.id === selectedAssistantId) : undefined;
         const created = await createProductSession({
           title: autoTitle,
           workspacePath: selectedWorkspacePath || undefined,
           agentId: selectedAgentId || 'osmat',
+          ...(pickedPersona ? { assistantId: pickedPersona.id, assistantInstruction: pickedPersona.systemInstruction } : {}),
           strengthProfile,
           modelId: selectedModelId || modelIds[0],
           effort: effortLevel,
+          ...(generationParams ? { generationParams } : {}),
           harnessMode,
+          ...(permissionPolicy ? { permissionPolicy } : {}),
           executionPlane,
         });
         if (runEpochRef.current !== entryEpoch) return false;
@@ -358,12 +497,14 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
         }
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
+        setDraftGenerationParams?.(undefined);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
         if (activeSessionIdRef.current === initialSid) setActiveSessionId(sid);
       }
       if (deletedSessionIdsRef.current.has(sid)) return false;
 
       const targetSession = sessionsRef.current.find((s) => s.sessionId === sid);
+      const effectiveGenerationParams = targetSession?.generationParams ?? generationParams;
       const url = resolveHubApiUrl('/v1/runs/compare');
       const reqInit = withAndroidLoopbackAuth(url, {
         method: 'POST',
@@ -381,6 +522,7 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
           harnessMode: targetSession?.harnessMode ?? harnessMode,
           executionPlane: targetSession?.executionPlane ?? executionPlane,
           effort: effortLevel,
+          ...(effectiveGenerationParams ? { generationParams: effectiveGenerationParams } : {}),
         }),
         signal: streamAbortCtrl.signal,
       });
@@ -448,7 +590,13 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
       }
     }
 
-    // Consume multiplexed SSE stream
+    // Consume multiplexed SSE stream with per-frame delta batching
+    const deltaBatcher = createCompareDeltaBatcher((batch) => {
+      if (runEpochRef.current !== entryEpoch || streamAbortCtrl.signal.aborted) return;
+      updateActiveCompareRun((prev) => applyCompareBatchedDeltas(prev, batch));
+    });
+    const onStreamAbort = () => deltaBatcher.cancel();
+    streamAbortCtrl.signal.addEventListener('abort', onStreamAbort, { once: true });
     try {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -469,8 +617,13 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
           if (parsed?.data) {
             try {
               const ev = JSON.parse(parsed.data) as CompareSsePayload;
-              if (ev.type === 'compare_done') {
+              if (ev.type === 'text_delta' && ev.runId && typeof ev.delta === 'string') {
+                if (runEpochRef.current === entryEpoch) deltaBatcher.enqueueDelta(ev.runId, 'text', ev.delta);
+              } else if (ev.type === 'thinking_delta' && ev.runId && typeof ev.delta === 'string') {
+                if (runEpochRef.current === entryEpoch) deltaBatcher.enqueueDelta(ev.runId, 'thinking', ev.delta);
+              } else if (ev.type === 'compare_done') {
                 if (runEpochRef.current !== entryEpoch) break;
+                deltaBatcher.flush();
                 // Reconcile persisted session entries from server
                 const refreshed = await fetchProductSession(sid);
                 if (runEpochRef.current !== entryEpoch) break;
@@ -480,6 +633,10 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
                   );
                 }
               } else if (runEpochRef.current === entryEpoch) {
+                if (ev.type === 'compare_target_done') {
+                  recordCompareTargetUsage(sid, ev, modelsRef.current);
+                }
+                deltaBatcher.flush();
                 updateActiveCompareRun((prev) => applyCompareSseEvent(prev, ev));
               }
             } catch { /* ignore malformed frame */ }
@@ -490,6 +647,12 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     } catch {
       // Stream aborted or network ended; reconcile below
     } finally {
+      streamAbortCtrl.signal.removeEventListener('abort', onStreamAbort);
+      if (runEpochRef.current !== entryEpoch || streamAbortCtrl.signal.aborted) {
+        deltaBatcher.cancel();
+      } else {
+        deltaBatcher.flush();
+      }
       compareStreamAbortsRef.current.delete(streamAbortCtrl);
       if (runEpochRef.current === entryEpoch) {
         const refreshed = await fetchProductSession(sid).catch(() => null);
@@ -511,12 +674,17 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     deletedSessionIdsRef,
     effortLevel,
     executionPlane,
+    generationParams,
     harnessMode,
+    permissionPolicy,
+    setDraftGenerationParams,
     imagesByScopeRef,
     pushToast,
     quotesByScopeRef,
     runEpochRef,
     selectedAgentId,
+    selectedAssistantId,
+    assistantPersonas,
     selectedModelId,
     selectedWorkspacePath,
     sessionsRef,
@@ -565,8 +733,9 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
   }, [sendComparePrompt]);
 
   return {
-    compareModelIds,
+    compareModelIds: activeCompareModelIds,
     setCompareModelIds,
+    reconcileCompareModels,
     activeCompareRun,
     sendComparePrompt,
     abortCompareTarget,

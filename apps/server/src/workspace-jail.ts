@@ -8,14 +8,19 @@
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { dirname, join, relative, resolve } from 'node:path';
+import { stripLeadingSlashWindowsDrivePath } from '@osmat/harness';
 
+import { decodeUtf8Prefix } from './workspace-fs-helpers.js';
 import { hasForbiddenPathSegment, isPathInsideRoot, isRelativeEscape } from './workspace-path-guard.js';
+import { assertWorkspaceIgnoreAccess, type WorkspaceIgnoreAccessMode } from './workspace-ignore.js';
 
 export const MAX_READ_FILE_BYTES = 16 * 1024 * 1024;
 export const BINARY_CHECK_BYTES = 8_192;
 
 export function isBinaryBuffer(buf: Buffer): boolean {
-  return buf.subarray(0, Math.min(BINARY_CHECK_BYTES, buf.length)).includes(0);
+  const truncated = buf.length > BINARY_CHECK_BYTES;
+  const sniff = truncated ? buf.subarray(0, BINARY_CHECK_BYTES) : buf;
+  return decodeUtf8Prefix(sniff, truncated) === null;
 }
 
 /** Count lines directly over raw UTF-8 Buffer bytes without decoding or regex splitting; returns undefined if binary (NUL byte). */
@@ -52,11 +57,11 @@ export async function readBoundedTextFile(
     };
   }
   const buf = await readFile(absPath);
-  if (isBinaryBuffer(buf)) {
+  if (decodeUtf8Prefix(buf, false) === null) {
     const verb = action === 'edit' ? 'edited' : 'overwritten';
     return {
       ok: false,
-      error: `File "${relPath}" appears to be binary (contains NUL bytes) and cannot be ${verb} as UTF-8 text.`,
+      error: `File "${relPath}" appears to be binary (contains NUL bytes or invalid UTF-8) and cannot be ${verb} as UTF-8 text.`,
     };
   }
   return { ok: true, buf };
@@ -128,28 +133,43 @@ export function isProtectedDataPath(
   return false;
 }
 
+export interface ResolveJailedPathOptions {
+  /** Evaluate `.osmatignore` rules on canonicalized `relPath` (default: `true`; pass `false` for internal setup helpers). */
+  enforceIgnore?: boolean;
+  /** Access mode for `.osmatignore` self-protection (`'write'` blocks mutations to `.osmatignore`). */
+  ignoreMode?: WorkspaceIgnoreAccessMode;
+  /** Optional hint that the target path is a directory (used when path does not exist yet). */
+  isDirectory?: boolean;
+}
+
 export function resolveJailedWorkspacePath(
   realRoot: string,
   rawPath: string,
   dataDirCtx: ProtectedDataDirContext,
   allowRoot = false,
+  options?: ResolveJailedPathOptions,
 ): { absPath: string; relPath: string } {
+  const enforceIgnore = options?.enforceIgnore !== false;
   if (typeof rawPath !== 'string' || rawPath.includes('\0')) {
     throw new Error('WorkspaceBoundaryError: invalid or null-byte path rejected.');
   }
   const trimmed = rawPath.trim().replaceAll('\\', '/');
   if (!trimmed) {
-    if (allowRoot) return { absPath: realRoot, relPath: '' };
+    if (allowRoot) {
+      if (enforceIgnore) assertWorkspaceIgnoreAccess(realRoot, '', { mode: options?.ignoreMode, isDirectory: true });
+      return { absPath: realRoot, relPath: '' };
+    }
     throw new Error('WorkspaceBoundaryError: empty path rejected.');
   }
   if (trimmed.startsWith('//')) {
     throw new Error(`WorkspaceBoundaryError: UNC path "${trimmed}" rejected.`);
   }
-  const drivePrefix = process.platform === 'win32' && /^[a-z]:\//i.test(trimmed);
-  if ((drivePrefix ? trimmed.slice(2) : trimmed).includes(':')) {
+  const normalized = stripLeadingSlashWindowsDrivePath(trimmed, process.platform);
+  const drivePrefix = process.platform === 'win32' && /^[a-z]:\//i.test(normalized);
+  if ((drivePrefix ? normalized.slice(2) : normalized).includes(':')) {
     throw new Error(`WorkspaceBoundaryError: NTFS alternate data stream ":" in "${rawPath}" rejected.`);
   }
-  const candidate = resolve(realRoot, trimmed);
+  const candidate = resolve(realRoot, normalized);
   const rel = relative(realRoot, candidate);
   if (isRelativeEscape(rel) || (!allowRoot && rel === '')) {
     throw new Error(`WorkspaceBoundaryError: path "${rawPath}" escapes workspace root.`);
@@ -204,5 +224,17 @@ export function resolveJailedWorkspacePath(
     throw new Error(`WorkspaceBoundaryError: symlink target for "${rawPath}" enters Osmat dataDir.`);
   }
   const canonical = relative(realRoot, join(probeReal, relative(probe, candidate)));
-  return { absPath: candidate, relPath: canonical.replaceAll('\\', '/') };
+  const relPath = canonical.replaceAll('\\', '/');
+  if (enforceIgnore) {
+    let isDir = Boolean(options?.isDirectory);
+    if (!isDir && existsSync(candidate)) {
+      try { isDir = statSync(candidate).isDirectory(); } catch { /* ignore */ }
+    }
+    assertWorkspaceIgnoreAccess(realRoot, relPath, { mode: options?.ignoreMode, isDirectory: isDir });
+    const rawRelNorm = rel.replaceAll('\\', '/');
+    if (rawRelNorm && rawRelNorm !== relPath) {
+      assertWorkspaceIgnoreAccess(realRoot, rawRelNorm, { mode: options?.ignoreMode, isDirectory: isDir });
+    }
+  }
+  return { absPath: candidate, relPath };
 }

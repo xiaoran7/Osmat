@@ -1,5 +1,6 @@
 package dev.tanner.osmat.magpie
 
+import android.os.SystemClock
 import java.util.concurrent.Callable
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
@@ -31,6 +32,7 @@ internal class MagpieFanoutCoordinator(
         private val ttlMs: Long,
         private val maxEntries: Int,
         private val coalescedWaitTimeoutMs: Long,
+        private val monotonicClockMs: () -> Long = { defaultMonotonicClockMs() },
     ) {
         private data class CachedEntry(val atMs: Long, val result: MagpieCloudGatewayClient.GatewayCallResult)
         private data class InFlightEntry(
@@ -67,7 +69,7 @@ internal class MagpieFanoutCoordinator(
                     cache.remove(cacheKey)
                     supersededEntry = inFlight.remove(cacheKey)?.also { it.superseded = true }
                 } else {
-                    val now = System.currentTimeMillis()
+                    val now = monotonicClockMs()
                     val hit = cache[cacheKey]
                     if (hit != null && now - hit.atMs < ttlMs) return hit.result
                     if (hit != null) cache.remove(cacheKey)
@@ -126,7 +128,7 @@ internal class MagpieFanoutCoordinator(
                     if (isCurrentOwner) {
                         inFlight.remove(cacheKey)
                         if (anyOk && !handle.isCancelled()) {
-                            cache[cacheKey] = CachedEntry(System.currentTimeMillis(), result)
+                            cache[cacheKey] = CachedEntry(monotonicClockMs(), result)
                             if (cache.size > maxEntries) {
                                 cache.keys.firstOrNull()?.let { cache.remove(it) }
                             }
@@ -259,6 +261,11 @@ internal class MagpieFanoutCoordinator(
     companion object {
         const val DEFAULT_POOL_SIZE = 32
         val SHARED = MagpieFanoutCoordinator(DEFAULT_POOL_SIZE)
+
+        private fun defaultMonotonicClockMs(): Long {
+            val elapsed = SystemClock.elapsedRealtime()
+            return if (elapsed > 0L) elapsed else TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+        }
 
         private fun timeoutResult(): MagpieCloudGatewayClient.GatewayCallResult =
             MagpieCloudGatewayClient.GatewayCallResult(

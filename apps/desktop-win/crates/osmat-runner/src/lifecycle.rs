@@ -32,6 +32,7 @@ pub struct OsmatRunnerStatus {
     pub managed_by_osmat: bool,
     pub supervised_by: String,
     pub port_occupied_by_other: bool,
+    pub runner_starting: bool,
     pub host_not_running: bool,
     pub binary_found: bool,
     pub binary_name: Option<String>,
@@ -166,6 +167,27 @@ pub fn read_runner_boot_log_tail(log_path: &Path) -> String {
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "osmat-runner 启动超时未就绪".to_string())
+}
+
+pub fn resolve_runner_starting(
+    http_reachable: bool,
+    http_starting: bool,
+    port_conflict: bool,
+) -> bool {
+    !http_reachable && !port_conflict && http_starting
+}
+
+pub fn is_within_starting_grace(
+    managed_pid: Option<u32>,
+    started_at: Option<(u32, Instant)>,
+    now: Instant,
+) -> bool {
+    match (managed_pid, started_at) {
+        (Some(pid), Some((tracked_pid, since))) if pid == tracked_pid => {
+            now.saturating_duration_since(since) < Duration::from_secs(MANAGED_STARTING_GRACE_SECS)
+        }
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -685,5 +707,65 @@ mod tests {
         assert_eq!(outcome, LegacyTakeoverWaitOutcome::ShuttingDown);
         assert_eq!(probes, 1);
         assert_eq!(sleeps, 0, "must exit before sleeping once shutdown is set");
+    }
+
+    #[test]
+    fn resolves_runner_starting_and_serializes_camel_case_field() {
+        assert!(resolve_runner_starting(false, true, false));
+        assert!(!resolve_runner_starting(true, true, false));
+        assert!(!resolve_runner_starting(false, true, true));
+        assert!(!resolve_runner_starting(false, false, false));
+
+        let t0 = Instant::now();
+        assert!(is_within_starting_grace(
+            Some(42),
+            Some((42, t0)),
+            t0 + Duration::from_secs(MANAGED_STARTING_GRACE_SECS - 1),
+        ));
+        assert!(!is_within_starting_grace(
+            Some(42),
+            Some((42, t0)),
+            t0 + Duration::from_secs(MANAGED_STARTING_GRACE_SECS),
+        ));
+        assert!(!is_within_starting_grace(
+            Some(99),
+            Some((42, t0)),
+            t0 + Duration::from_secs(1),
+        ));
+        assert!(!is_within_starting_grace(None, Some((42, t0)), t0));
+
+        let status = OsmatRunnerStatus {
+            state: "stopped".to_string(),
+            running: false,
+            managed_by_osmat: true,
+            supervised_by: "tauri-host".to_string(),
+            port_occupied_by_other: false,
+            runner_starting: true,
+            host_not_running: false,
+            binary_found: true,
+            binary_name: Some("osmat-runner.exe".to_string()),
+            binary_path: Some("C:\\Osmat\\runner\\osmat-runner.exe".to_string()),
+            running_binary_path: None,
+            running_binary_kind: "none".to_string(),
+            port: 4200,
+            console_url: "http://127.0.0.1:4200".to_string(),
+            device_id: None,
+            device_name: None,
+            bound_gateway: None,
+            remote_connected: None,
+            remote_transport: None,
+            remote_endpoint: None,
+            config_dir: "C:\\Osmat\\.Osmat\\runner".to_string(),
+            config_source: "osmat-home".to_string(),
+            unified_home_active: true,
+            legacy_migration_available: false,
+            legacy_autostart_entries: Vec::new(),
+            auto_start_with_osmat: true,
+            launch_at_login: false,
+            pid: Some(42),
+            last_error: None,
+        };
+        let json = serde_json::to_value(&status).expect("serialize OsmatRunnerStatus");
+        assert_eq!(json["runnerStarting"], serde_json::json!(true));
     }
 }

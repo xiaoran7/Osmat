@@ -81,6 +81,81 @@ fn managed_claude_discovers_flat_and_build_hash_layouts() {
 }
 
 #[test]
+fn managed_claude_discovers_fixed_ab_slots_and_windows_roaming_nest_roots() {
+    let root = tempfile::tempdir().unwrap();
+    let slot_a = root.path().join("claude-code-fixed/a/claude.exe");
+    let slot_b = root.path().join("claude-code-fixed/b/claude");
+    for binary in [&slot_a, &slot_b] {
+        fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        fs::write(binary, "").unwrap();
+    }
+    let mut found: Vec<_> = managed_claude_binaries_in(&[root.path().to_owned()])
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    found.sort();
+    assert_eq!(found, [slot_a, slot_b]);
+
+    let local = root.path().join("Local");
+    let roaming = root.path().join("Roaming");
+    fs::create_dir_all(local.join("Packages/Claude_abc/LocalCache/Roaming")).unwrap();
+    let win_roots = windows_managed_claude_roots_in(Some(&local), Some(&roaming));
+    assert!(win_roots.contains(&roaming.join("Claude")));
+    assert!(win_roots.contains(&roaming.join("Claude Nest")));
+    assert!(win_roots.contains(&local.join("Claude Nest")));
+    assert!(win_roots.iter().any(|p| {
+        p.ends_with(
+            PathBuf::from("LocalCache")
+                .join("Roaming")
+                .join("Claude Nest"),
+        )
+    }));
+}
+
+#[test]
+fn user_claude_discovers_native_versions_and_windows_npm_shim() {
+    let home = tempfile::tempdir().unwrap();
+    let local_bin = home.path().join(".local/bin/claude");
+    let native_direct = home.path().join(".local/share/claude/versions/2.1.334.exe");
+    let native_nested = home
+        .path()
+        .join(".local/share/claude/versions/2.1.300/claude.exe");
+    let non_version_file = home.path().join(".local/share/claude/versions/README.txt");
+    let roaming = home.path().join("AppData/Roaming");
+    let local = home.path().join("AppData/Local");
+    let npm_shim = roaming.join("npm/claude.cmd");
+    let npm_posix_shim = roaming.join("npm/claude");
+    let local_prog = local.join("Programs/claude-code/claude.exe");
+    for file in [
+        &local_bin,
+        &native_direct,
+        &native_nested,
+        &non_version_file,
+        &npm_shim,
+        &npm_posix_shim,
+        &local_prog,
+    ] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    }
+
+    let mut found: Vec<_> = user_claude_binaries_in(home.path(), Some(&roaming), Some(&local))
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    found.sort();
+    let mut expected = vec![
+        local_bin,
+        native_direct,
+        native_nested,
+        npm_shim,
+        local_prog,
+    ];
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[test]
 fn environment_override_is_used_exclusively() {
     let mut set = CandidateSet::new();
     set.push_override(PathBuf::from("/pinned/claude"));

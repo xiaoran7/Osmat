@@ -1,6 +1,5 @@
 package dev.tanner.osmat.agenthub
 
-import dev.tanner.osmat.keepalive.LoopbackHttpSupport
 import dev.tanner.osmat.security.SecureConfigStore
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -32,6 +31,7 @@ class NativeAgentHubKeepAliveStream(
     private val maxSingleFrameBytes: Int = DEFAULT_MAX_SINGLE_FRAME_BYTES,
     private val clientQueueCapacity: Int = maxRingCapacity.coerceAtLeast(16) + 8,
     private val backoffPolicy: NativeAgentHubScreenBackoffPolicy = NativeAgentHubScreenBackoffPolicy(),
+    private val nowNanos: () -> Long = System::nanoTime,
 ) : AutoCloseable {
 
     class BufferedSseEvent(
@@ -129,7 +129,7 @@ class NativeAgentHubKeepAliveStream(
 
     fun activeCooldownRetryAfterSeconds(): Long? {
         if (!running.get() || isPaused() || !networkAvailable.get()) return null
-        return NativeAgentHubStreamPolicy.remainingCooldownSeconds(cooldownUntilNanos)
+        return NativeAgentHubStreamPolicy.remainingCooldownSeconds(cooldownUntilNanos, nowNanos())
     }
 
     private fun isPaused(): Boolean = authPaused.get() || redirectPaused.get()
@@ -235,11 +235,12 @@ class NativeAgentHubKeepAliveStream(
     /** Updates screen interactivity from `ACTION_SCREEN_ON` / `ACTION_SCREEN_OFF`. */
     fun setScreenInteractive(interactive: Boolean) {
         val prev = screenInteractive.getAndSet(interactive)
-        if (interactive && !prev) {
+        if (!interactive || prev) return
+        if (NativeAgentHubStreamPolicy.shouldWakeOnScreenInteractive(interactive, prev, cooldownUntilNanos, nowNanos())) {
             backoffResetRequested.set(true)
             signalWake()
-            if (upstreamConnected.get()) subscribers.forEach { it.onHeartbeat() }
         }
+        if (upstreamConnected.get()) subscribers.forEach { it.onHeartbeat() }
     }
 
     private fun currentWakeSeq(): Long = wakeLock.withLock { wakeSeq }
@@ -287,19 +288,16 @@ class NativeAgentHubKeepAliveStream(
         lastReplayEpoch = null
     }
 
-    private fun elapsedTransientDisconnectMs(): Long? {
-        val sinceNanos = transientDisconnectedSinceNanos ?: return null
-        return TimeUnit.NANOSECONDS.toMillis((System.nanoTime() - sinceNanos).coerceAtLeast(0L))
-    }
-
-    private fun computeClientPollTimeoutMs(): Long {
-        if (upstreamConnected.get()) return backoffPolicy.heartbeatIntervalMs(screenInteractive.get())
-        val elapsedMs = elapsedTransientDisconnectMs() ?: return MIN_GRACE_POLL_MS
-        return NativeAgentHubStreamPolicy.remainingTransientGraceMs(elapsedMs).coerceAtLeast(MIN_GRACE_POLL_MS)
-    }
+    private fun computeClientPollTimeoutMs(): Long = NativeAgentHubStreamPolicy.computeClientPollTimeoutMs(
+        upstreamConnected = upstreamConnected.get(),
+        heartbeatIntervalMs = backoffPolicy.heartbeatIntervalMs(screenInteractive.get()),
+        transientDisconnectedSinceNanos = transientDisconnectedSinceNanos,
+        minGracePollMs = MIN_GRACE_POLL_MS,
+        nowNanos = nowNanos(),
+    )
 
     private fun disconnectIfTransientGraceExpired(failedRetries: Int) {
-        val elapsedMs = elapsedTransientDisconnectMs() ?: return
+        val elapsedMs = NativeAgentHubStreamPolicy.elapsedMsSince(transientDisconnectedSinceNanos, nowNanos()) ?: return
         if (NativeAgentHubStreamPolicy.shouldDisconnectAfterTransientFailure(elapsedMs, failedRetries)) {
             transientDisconnectedSinceNanos = null
             bumpGenerationAndDisconnectClients()
@@ -307,7 +305,7 @@ class NativeAgentHubKeepAliveStream(
     }
 
     private fun isTransientGraceExpired(): Boolean {
-        val elapsedMs = elapsedTransientDisconnectMs() ?: return true
+        val elapsedMs = NativeAgentHubStreamPolicy.elapsedMsSince(transientDisconnectedSinceNanos, nowNanos()) ?: return true
         return NativeAgentHubStreamPolicy.remainingTransientGraceMs(elapsedMs) <= 0L
     }
 
@@ -559,10 +557,7 @@ class NativeAgentHubKeepAliveStream(
                     backoffMs = backoffPolicy.initialBackoffMs
                     continue
                 }
-                val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
-                if (code < 100) {
-                    throw java.io.IOException("Upstream closed before HTTP status (code=$code)")
-                }
+                val code = AgentHubHttpCancelSupport.readResponseCodeWithWatchdog(conn, agentHubClient.ssePreHeaderTimeoutMs)
                 if (code !in 200..299) {
                     val retryAfterHeader = runCatching { conn.getHeaderField("Retry-After") }.getOrNull()
                     resetFailedConnectState(conn, loopGeneration)
@@ -620,7 +615,6 @@ class NativeAgentHubKeepAliveStream(
                     backoffMs = recordAndWaitBackoff(backoffMs, null)
                     continue
                 }
-                conn.readTimeout = AgentHubGatewayClient.SSE_READ_TIMEOUT_MS
 
                 val epoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }
                 var epochChanged = false
@@ -762,12 +756,15 @@ class NativeAgentHubKeepAliveStream(
         reconnectCount.incrementAndGet()
         val active = if (backoffResetRequested.getAndSet(false)) backoffPolicy.initialBackoffMs else currentBackoffMs
         val effectiveDelayMs = backoffPolicy.retryDelayMs(active, retryAfterMs, screenInteractive.get()).coerceAtLeast(50L)
-        if (trackCooldown) cooldownUntilNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(effectiveDelayMs)
-        try {
-            waitInterruptibly(effectiveDelayMs, currentWakeSeq())
-        } finally {
-            if (trackCooldown) cooldownUntilNanos = 0L
-        }
+        NativeAgentHubStreamPolicy.waitBackoffOrCooldown(
+            delayMs = effectiveDelayMs,
+            trackCooldown = trackCooldown,
+            nowNanos = nowNanos,
+            setCooldownDeadline = { cooldownUntilNanos = it },
+            getCooldownDeadline = { cooldownUntilNanos },
+            shouldContinue = { running.get() && networkAvailable.get() && !isPaused() },
+            awaitMs = { ms -> waitInterruptibly(ms, currentWakeSeq()) },
+        )
         return backoffPolicy.advanceBackoffMs(active, screenInteractive.get(), backoffResetRequested.getAndSet(false))
     }
 

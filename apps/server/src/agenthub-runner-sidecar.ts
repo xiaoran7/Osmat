@@ -21,6 +21,7 @@ import {
 } from './osmat-home.js';
 import {
   hasConfirmedRunnerBindingFor,
+  isLegacyRuntimeStateCompatible,
   readCandidateRunnerTexts,
   readRunnerPublicMetadata,
 } from './osmat-runner-migration.js';
@@ -355,7 +356,11 @@ export class AgentHubRunnerSidecarManager {
     const osmatIdentityPath = join(this.osmatRunnerDir, 'identity.json');
     const osmatDbPath = join(this.osmatRunnerDir, 'agenthub.db');
     const legacyDbPath = join(this.agentHubHomeDir, 'agenthub.db');
-    if (existsSync(legacyDbPath) && !existsSync(osmatDbPath)) {
+    if (
+      existsSync(legacyDbPath) &&
+      !existsSync(osmatDbPath) &&
+      isLegacyRuntimeStateCompatible(this.osmatRunnerDir, this.agentHubHomeDir)
+    ) {
       try {
         copyFileSync(legacyDbPath, osmatDbPath);
         for (const sfx of ['-wal', '-shm']) {
@@ -588,7 +593,7 @@ export class AgentHubRunnerSidecarManager {
           return buildHostSupervisedNotRunningResult(current);
         }
       } else {
-        if (!current.binaryFound) {
+        if (!current.binaryFound && !current.runnerStarting) {
           return {
             ok: false,
             status: current,

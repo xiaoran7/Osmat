@@ -6,7 +6,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RemoteEventEnvelope, SnapshotBindingUpdate } from '../src/lib/agenthubRemoteClient';
-import { createRateLimitCooldownTracker } from '../src/lib/rateLimitCooldown';
+import { bindRateLimitCooldown, createRateLimitCooldownTracker } from '../src/lib/rateLimitCooldown';
 import { createAuthPauseGuard } from '../src/lib/remoteStreamGuard';
 import {
   resolveGatewaySnapshotFeedback,
@@ -104,7 +104,24 @@ function encodeBindingSseFrame(cursor: number, turnId: string): Uint8Array {
   );
 }
 
-function createHarness(initialCursor: number) {
+function encodeReadySseFrame(cursor: number): Uint8Array {
+  return new TextEncoder().encode(
+    `id: ${cursor}\nevent: message\ndata: ${JSON.stringify({
+      cursor,
+      runner_id: 'r1',
+      payload: { type: 'ready' },
+    })}\n\n`,
+  );
+}
+
+interface HarnessOptions {
+  endpointKey?: string;
+  timersRef?: { current: ReturnType<typeof createTimerBag> };
+  preCooldownMs?: number;
+}
+
+function createHarness(initialCursor: number, opts: HarnessOptions = {}) {
+  const endpointKey = opts.endpointKey ?? 'ep-wake';
   const globalCursorRef = { current: initialCursor };
   const snapshotCursorRef = { current: initialCursor };
   const cursorRegressionRef: { current: GatewayCursorRegressionState } = {
@@ -117,7 +134,11 @@ function createHarness(initialCursor: number) {
   const backoffAttemptRef = { current: 0 };
   const authGuardRef = { current: createAuthPauseGuard() };
   const rateLimitRef = { current: createRateLimitCooldownTracker() };
-  const timersRef = { current: createTimerBag() };
+  if (opts.preCooldownMs && opts.preCooldownMs > 0) {
+    bindRateLimitCooldown(rateLimitRef.current, endpointKey).onRateLimited(opts.preCooldownMs);
+  }
+  const timersRef = opts.timersRef ?? { current: createTimerBag() };
+  const ownsTimersRef = !opts.timersRef;
   const preloader = {
     resync: vi.fn(),
     accept: vi.fn(),
@@ -130,6 +151,7 @@ function createHarness(initialCursor: number) {
   const applyBindings = vi.fn((updates: SnapshotBindingUpdate[]) => {
     appliedBindings.push(...updates);
   });
+  const hydrateRunnerHello = vi.fn();
   const feedbackResults: Array<ReturnType<typeof resolveGatewaySnapshotFeedback>> = [];
   const snapshotRunner = createSnapshotRequestRunner(() => 1);
   const refreshSnapshot = vi.fn(async () => {
@@ -155,7 +177,7 @@ function createHarness(initialCursor: number) {
   const refreshActiveHistory = vi.fn(async () => {});
 
   const stop = startAgentHubStreamSync({
-    endpointKey: 'ep-wake',
+    endpointKey,
     globalCursorRef,
     snapshotCursorRef,
     cursorRegressionRef,
@@ -170,7 +192,7 @@ function createHarness(initialCursor: number) {
     preloader,
     applyBindings,
     commitActiveEvents: () => {},
-    hydrateRunnerHello: () => {},
+    hydrateRunnerHello,
     refreshSnapshot,
     refreshActiveHistory,
     setStreamState: () => {},
@@ -183,16 +205,19 @@ function createHarness(initialCursor: number) {
     globalCursorRef,
     snapshotCursorRef,
     cursorRegressionRef,
+    timersRef,
     preloader,
     appliedBindings,
     applyBindings,
+    hydrateRunnerHello,
     feedbackResults,
     refreshSnapshot,
     refreshActiveHistory,
+    stop,
     cleanup() {
       stop();
       snapshotRunner.abort();
-      timersRef.current.clearAll();
+      if (ownsTimersRef) timersRef.current.clearAll();
     },
   };
 }
@@ -438,5 +463,244 @@ describe('onWake cursor regression arming', () => {
     } finally {
       h.cleanup();
     }
+  });
+
+  it('accepts a post-wake ": cursor" rollback heartbeat inside the 5s window and delivers post-restart frames', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const { mockDoc } = setupDom();
+
+    let gatewayCursor = 500;
+    let resolveInitialStream: ((resp: Response) => void) | null = null;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>((input) => {
+        const url = String(input);
+        if (url.includes('/v3/remote/stream')) {
+          return new Promise<Response>((resolve) => {
+            resolveInitialStream = resolve;
+          });
+        }
+        if (url.includes('/v3/remote/sessions')) {
+          return Promise.resolve(
+            Response.json({ ok: true, cursor: gatewayCursor, runners: [], sessions: [] }, { status: 200 }),
+          );
+        }
+        return Promise.resolve(Response.json({ ok: true }, { status: 200 }));
+      }),
+    );
+
+    const h = createHarness(500);
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(resolveInitialStream).not.toBeNull();
+
+      mockDoc.setHidden(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      h.refreshSnapshot.mockClear();
+      h.refreshActiveHistory.mockClear();
+      h.preloader.resync.mockClear();
+      mockDoc.setHidden(false);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(h.refreshSnapshot).toHaveBeenCalledTimes(1);
+
+      // Stream opens for the first time inside the 5s post-wake window (onConnected(true), no replayableReconnect)
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+        },
+      });
+      resolveInitialStream!(new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      await vi.advanceTimersByTimeAsync(20);
+      expect(streamController).not.toBeNull();
+
+      // Gateway restarts and emits ": cursor 12" rollback heartbeat (meta === undefined) inside the 5s wake window
+      gatewayCursor = 12;
+      streamController!.enqueue(new TextEncoder().encode(': cursor 12\n\n'));
+      await vi.advanceTimersByTimeAsync(30);
+
+      expect(h.refreshSnapshot).toHaveBeenCalledTimes(2);
+      expect(h.refreshActiveHistory).toHaveBeenCalledTimes(2);
+      expect(h.preloader.resync).toHaveBeenCalledTimes(2);
+      expect(h.snapshotCursorRef.current).toBe(12);
+      expect(h.feedbackResults.at(-1)?.cursorReset).toBe(true);
+
+      // Post-restart SSE binding at cursor 13 must be accepted instead of dropped
+      streamController!.enqueue(encodeBindingSseFrame(13, 'turn-after-rollback'));
+      await vi.advanceTimersByTimeAsync(20);
+
+      expect(h.appliedBindings).toHaveLength(1);
+      expect(h.appliedBindings[0]).toMatchObject({
+        runnerId: 'r1',
+        cursor: 13,
+        binding: expect.objectContaining({ hub_session_id: 'hub-1', current_turn_id: 'turn-after-rollback' }),
+      });
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('cancels hello-bind, hello, reconcile, and sse-cooldown timers on cleanup while preserving unrelated timers', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    setupDom();
+
+    let streamFetchCalls = 0;
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>(async (input) => {
+        const url = String(input);
+        if (url.includes('/v3/remote/stream')) {
+          streamFetchCalls += 1;
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              streamController = controller;
+            },
+          });
+          return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+        }
+        return Response.json({ ok: true }, { status: 200 });
+      }),
+    );
+
+    const sharedTimersRef = { current: createTimerBag() };
+    const unrelatedFired = vi.fn();
+    sharedTimersRef.current.schedule('unrelated:store-timer', unrelatedFired, 200);
+
+    const hActive = createHarness(500, { endpointKey: 'ep-active', timersRef: sharedTimersRef });
+    const hCooldown = createHarness(500, {
+      endpointKey: 'ep-cooldown',
+      timersRef: sharedTimersRef,
+      preCooldownMs: 500,
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(20);
+      expect(streamFetchCalls).toBe(1);
+      expect(streamController).not.toBeNull();
+
+      // Schedule hello-bind:* (1200ms), hello:* (150ms), and reconcile:* (120ms)
+      streamController!.enqueue(encodeBindingSseFrame(501, 'turn-501'));
+      streamController!.enqueue(encodeReadySseFrame(502));
+      await vi.advanceTimersByTimeAsync(20);
+
+      // Dispose both instances before any owned timer fires
+      hActive.stop();
+      hCooldown.stop();
+
+      // Advance past all owned delays (120ms, 150ms, 500ms, 1200ms) and unrelated delay (200ms)
+      await vi.advanceTimersByTimeAsync(1_500);
+
+      expect(hActive.hydrateRunnerHello).not.toHaveBeenCalled();
+      expect(hActive.refreshActiveHistory).not.toHaveBeenCalled();
+      expect(streamFetchCalls).toBe(1);
+      expect(unrelatedFired).toHaveBeenCalledTimes(1);
+    } finally {
+      hActive.cleanup();
+      hCooldown.cleanup();
+      sharedTimersRef.current.clearAll();
+    }
+  });
+
+  it('passes N=50 deterministic regression trials for post-wake rollback acceptance and dispose timer cleanup', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+
+    let rollbackAcceptedCount = 0;
+    let droppedPostRestartFrames = 0;
+    let leakedTimerCallbacks = 0;
+    let unrelatedPreservedCount = 0;
+
+    for (let trial = 0; trial < 50; trial += 1) {
+      const { mockDoc } = setupDom();
+      let gatewayCursor = 500;
+      let resolveStream: ((resp: Response) => void) | null = null;
+      let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
+      let streamFetches = 0;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn<typeof fetch>((input) => {
+          const url = String(input);
+          if (url.includes('/v3/remote/stream')) {
+            streamFetches += 1;
+            return new Promise<Response>((resolve) => {
+              resolveStream = resolve;
+            });
+          }
+          if (url.includes('/v3/remote/sessions')) {
+            return Promise.resolve(
+              Response.json({ ok: true, cursor: gatewayCursor, runners: [], sessions: [] }, { status: 200 }),
+            );
+          }
+          return Promise.resolve(Response.json({ ok: true }, { status: 200 }));
+        }),
+      );
+
+      const sharedTimersRef = { current: createTimerBag() };
+      const unrelatedFired = vi.fn();
+      const h = createHarness(500, { endpointKey: `ep-trial-${trial}`, timersRef: sharedTimersRef });
+      const hCooldown = createHarness(500, {
+        endpointKey: `ep-cool-${trial}`,
+        timersRef: sharedTimersRef,
+        preCooldownMs: 400,
+      });
+
+      try {
+        await vi.advanceTimersByTimeAsync(10);
+        mockDoc.setHidden(true);
+        await vi.advanceTimersByTimeAsync(10_000);
+        mockDoc.setHidden(false);
+        await vi.advanceTimersByTimeAsync(10);
+
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controllerRef = controller;
+          },
+        });
+        resolveStream!(new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+        await vi.advanceTimersByTimeAsync(10);
+
+        gatewayCursor = 12;
+        controllerRef!.enqueue(new TextEncoder().encode(': cursor 12\n\n'));
+        await vi.advanceTimersByTimeAsync(20);
+        if (h.snapshotCursorRef.current === 12) rollbackAcceptedCount += 1;
+
+        controllerRef!.enqueue(encodeBindingSseFrame(13, `turn-${trial}`));
+        await vi.advanceTimersByTimeAsync(10);
+        if (h.appliedBindings.length !== 1) droppedPostRestartFrames += 1;
+
+        // Schedule hello-bind, hello, reconcile, and unrelated timer then dispose immediately
+        h.hydrateRunnerHello.mockClear();
+        h.refreshActiveHistory.mockClear();
+        sharedTimersRef.current.schedule(`unrelated:${trial}`, unrelatedFired, 200);
+        controllerRef!.enqueue(encodeReadySseFrame(14));
+        await vi.advanceTimersByTimeAsync(10);
+
+        h.stop();
+        hCooldown.stop();
+        await vi.advanceTimersByTimeAsync(1_500);
+
+        if (
+          h.hydrateRunnerHello.mock.calls.length > 0 ||
+          h.refreshActiveHistory.mock.calls.length > 0 ||
+          streamFetches > 1
+        ) {
+          leakedTimerCallbacks += 1;
+        }
+        if (unrelatedFired.mock.calls.length === 1) unrelatedPreservedCount += 1;
+      } finally {
+        h.cleanup();
+        hCooldown.cleanup();
+        sharedTimersRef.current.clearAll();
+      }
+    }
+
+    expect(rollbackAcceptedCount).toBe(50);
+    expect(droppedPostRestartFrames).toBe(0);
+    expect(leakedTimerCallbacks).toBe(0);
+    expect(unrelatedPreservedCount).toBe(50);
   });
 });

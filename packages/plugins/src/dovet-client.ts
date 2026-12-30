@@ -559,15 +559,16 @@ export class DovetRelayClient {
         return norm !== '' && norm !== 'identity';
       });
     const rawContentLength = resp.headers.get('content-length');
-    let contentLength: number | null = null;
+    let parsedContentLength: number | null = null;
     if (rawContentLength !== null && rawContentLength.trim() !== '') {
       const parsedLen = Number(rawContentLength.trim());
       if (Number.isInteger(parsedLen) && parsedLen >= 0) {
-        contentLength = parsedLen;
+        parsedContentLength = parsedLen;
       }
     }
-    const expectedMinBytes = !hasNonIdentityEncoding && contentLength !== null ? contentLength : null;
-    if (contentLength !== null && contentLength > DOVET_MAX_FILE_BYTES) {
+    const contentLength = hasNonIdentityEncoding ? null : parsedContentLength;
+    const expectedMinBytes = contentLength;
+    if (parsedContentLength !== null && parsedContentLength > DOVET_MAX_FILE_BYTES) {
       await resp.body?.cancel().catch(() => undefined);
       streamAbort.abort();
       throw new DovetRelayError('DOVET_FILE_TOO_LARGE', `"${safeName}" 超过 256 MB 安全下载上限。`, 413);

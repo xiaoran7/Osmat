@@ -12,6 +12,7 @@ import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
 import dev.tanner.osmat.push.AgentHubFcmPayloadHandler
+import dev.tanner.osmat.push.InterventionNotificationReconciler
 import dev.tanner.osmat.push.OsmatPushManager
 import dev.tanner.osmat.security.BiometricGuard
 import dev.tanner.osmat.security.GatewayModelProfiles
@@ -47,6 +48,7 @@ internal class LoopbackV2Routes(
     private val crossDeviceBridge: AndroidCrossDeviceBridge? = null,
     private val magpieClient: MagpieCloudGatewayClient? = null,
     private val dovetClient: DovetGatewayClient? = null,
+    private val onQuiesceRemotePcApprovals: (() -> Unit)? = null,
 ) {
 
     private val historyReads = LoopbackHistoryReads(agentHubClient)
@@ -82,11 +84,13 @@ internal class LoopbackV2Routes(
     private fun quiesceAgentHubAccountState(
         previousHubConfig: SecureConfigStore.AgentHubGatewayConfig? = null,
     ) {
+        onQuiesceRemotePcApprovals?.invoke()
         crossDeviceBridge?.suspendRelayForAccountChange()
         agentHubClient.invalidateActiveTransport(accountSwitch = true)
         OsmatPushManager.resetAgentHubSyncState()
         OsmatWorkOverlayManager.resetRemoteAccountState()
         DeepLinkAccountFence.resetForAccountSwitch()
+        InterventionNotificationReconciler.resetForAccountSwitch()
         AgentHubFcmPayloadHandler.resetForAccountSwitch(context)
         OsmatPushManager.unregisterCachedTokenAsync(context, previousHubConfig)
     }
@@ -129,6 +133,7 @@ internal class LoopbackV2Routes(
                     crossDeviceBridge = crossDeviceBridge,
                     sessionId = req.query["sessionId"],
                     harnessMode = req.query["harnessMode"],
+                    permissionPolicy = req.query["permissionPolicy"],
                 )
                 respond(200, snapshot.toJsonString())
                 return true
@@ -394,18 +399,14 @@ internal class LoopbackV2Routes(
                     return true
                 }
                 val cmd = body["command"].strOrNull().orEmpty()
-                val workdir = body["workdir"].strOrNull()?.trim().orEmpty()
+                val sessionId = body["sessionId"].strOrNull() ?: EmbeddedPosixShell.DEFAULT_SESSION_ID
+                val workdir = body["workdir"].strOrNull()
                 val timeoutMs = body["timeoutMs"].longOrNull() ?: EmbeddedPosixShell.DEFAULT_TIMEOUT_MS
-                val effectiveCmd = if (workdir.isNotEmpty() && !workdir.contains('\n') && !workdir.contains('\r')) {
-                    val escapedDir = workdir.replace("'", "'\"'\"'")
-                    "cd '$escapedDir' && $cmd"
-                } else {
-                    cmd
-                }
                 val outcome = runBlocking {
-                    posixShell.execute(effectiveCmd, engine = EmbeddedPosixShell.ENGINE_EMBEDDED_TERMUX, timeoutMs = timeoutMs)
+                    posixShell.execute(command = cmd, sessionId = sessionId, engine = EmbeddedPosixShell.ENGINE_EMBEDDED_TERMUX, timeoutMs = timeoutMs, workdir = workdir)
                 }
-                respond(200, outcome.toJson().toString())
+                val status = if (outcome.errorCode == "EMPTY_COMMAND" || outcome.errorCode == "INVALID_WORKDIR") 400 else 200
+                respond(status, outcome.toJson().toString())
                 return true
             }
 

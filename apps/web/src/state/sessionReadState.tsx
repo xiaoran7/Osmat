@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
 import { isAnyLiveExecutionState, isRemoteSessionRunning } from '../lib/agenthubSessionTree';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import type { OsmatProductStore } from '../types/product';
 import { safeGetStorage, safeSetStorage } from '../utils/experienceContinuity';
 import { knownSessionEntryCount } from './productSessionTree';
@@ -34,6 +35,15 @@ export function SessionReadProvider({ store, hub, activeKey, children }: {
   const key = useMemo(() => `osmat:session-read:${computeDeterministicPrefixHash(scope)}`, [scope]);
   const markers = useMemo(() => loadMarkers(key), [key]);
   const [unread, setUnread] = useState(new Set<string>());
+
+  useEffect(
+    () =>
+      registerPlatformTenantCacheResetHook(() => {
+        markers.clear();
+        setUnread((previous) => (previous.size === 0 ? previous : new Set()));
+      }),
+    [markers],
+  );
   const remote = !!hub.activeSession;
   const visible = activeKey && !store.drawerOpen && !store.settingsOpen && !store.commandPaletteOpen &&
     (remote ? hub.historyVerified && !hub.loadingHistory && !hub.historyFailed && !hub.fromCache : !store.sessionHistory && !hub.activeTarget);
@@ -60,9 +70,12 @@ export function SessionReadProvider({ store, hub, activeKey, children }: {
       if (session.archived) continue;
       present.add(session.sessionId);
       const count = knownSessionEntryCount(session);
-      const last = session.entries.at(-1);
+      const activeLeafId = session.activeLeafId || undefined;
+      const last = activeLeafId
+        ? session.entries.find((entry) => entry.id === activeLeafId)
+        : session.entries.at(-1);
       if (last && last.kind !== 'assistant' && markers.has(session.sessionId)) continue;
-      update(session.sessionId, count, false, false, last?.id ?? session.activeLeafId ?? undefined);
+      update(session.sessionId, count, false, false, last?.id ?? activeLeafId);
     }
     for (const session of hub.sessions) {
       const id = `ah:${session.runnerId}::${session.hubSessionId}`;
@@ -90,7 +103,7 @@ export function SessionReadProvider({ store, hub, activeKey, children }: {
       document.removeEventListener('visibilitychange', markVisible);
       document.removeEventListener('scroll', markVisible, true);
     };
-  }, [key, markers, activeKey, visible, store.sessions, hub.sessions, hub.fromCache]);
+  }, [key, markers, activeKey, visible, store.rightSidebarOpen, store.sessions, hub.sessions, hub.fromCache]);
   return <Unread.Provider value={unread}>{children}</Unread.Provider>;
 }
 

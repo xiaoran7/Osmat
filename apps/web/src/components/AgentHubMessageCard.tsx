@@ -10,9 +10,11 @@ import { memo, useMemo } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
 import { splitThinkingContent, type ConversationItem } from '../lib/agenthubRemoteFold';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
+import { startMessageTranslation } from '../state/messageTranslationStore';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
+import { MessageTranslationBlock } from './MessageTranslationBlock';
 import { MessageActionRow } from './TimelineMessageActions';
 import { highlightFind } from './MarkdownCodeAndBlocks';
 import { copyTextUniversal, MarkdownView } from './MarkdownView';
@@ -233,6 +235,7 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
       retryDisabled={retryDisabled}
       exportSource="remote"
       thinking={parsed.thinking ?? undefined}
+      onTranslate={startMessageTranslation}
     />
   );
 
@@ -272,6 +275,9 @@ export const AgentHubMessageCard = memo(function AgentHubMessageCard({
             {actionButtons}
             {durationMs !== undefined ? <TurnDuration durationMs={durationMs} isEn={isEn} /> : null}
           </footer>
+        ) : null}
+        {parsed.cleanText.trim() ? (
+          <MessageTranslationBlock messageId={item.id} sourceText={parsed.cleanText} isEn={isEn} />
         ) : null}
       </div>
     </article>

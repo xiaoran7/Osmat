@@ -57,6 +57,56 @@ export interface RepoIdentity {
   isGitRepo: boolean;
 }
 
+export interface RepoArbiterOptions {
+  ownerPid?: number;
+  ownerInstanceId?: string;
+  isRunActive?: (runId: string) => boolean;
+  isPidAlive?: (pid: number) => boolean;
+  pruneCooldownMs?: number;
+}
+
+export interface AcquireLeaseInput {
+  runId: string;
+  sessionId?: string;
+  repoKey: string;
+  workspacePath: string;
+  slotId?: string;
+  mode: CollabDispatchMode;
+  implicit?: boolean;
+  agentLabel: string;
+  taskTitle: string;
+  intentSummary?: string;
+  writeScope?: WriteScopeSpec;
+  ttlMs?: number;
+  force?: boolean;
+  ownerPid?: number | null;
+  ownerInstanceId?: string | null;
+}
+
+export interface AcquireLeaseOutcome {
+  ok: boolean;
+  lease?: CollabWriteLease;
+  code?: 'LEASE_SCOPE_OVERLAP' | 'INVALID_WORKTREE_SLOT';
+  reason?: string;
+  conflictingLeases?: CollabWriteLease[];
+}
+
+export interface RecordChangeInput {
+  repoKey: string;
+  workspacePath?: string;
+  relPath: string;
+  prevHash: string;
+  nextHash: string;
+  authorRunId: string;
+  authorSessionId?: string;
+  authorLabel?: string;
+  taskTitle?: string;
+  intentSummary?: string;
+  additions?: number;
+  deletions?: number;
+  changedSummary?: string;
+}
+
 /**
  * Normalizes a workspace directory path for working-tree scoping:
  * resolves real paths when present, converts backslashes to `/`, and lowercases on `win32`.
@@ -368,65 +418,128 @@ export function defaultIsPidAlive(pid: number): boolean {
   }
 }
 
-export function pruneCollabLiveness(
-  db: SqliteDatabaseLike,
-  params: {
-    nowIso: string;
-    ownerPid: number;
-    ownerInstanceId: string;
-    isPidAlive: (pid: number) => boolean;
-    isRunActive?: (runId: string) => boolean;
-  },
-): void {
-  prepareCachedStatement(
-    db,
-    'DELETE FROM run_read_snapshots WHERE run_id IN (SELECT run_id FROM write_leases WHERE expires_at <= ?)',
-  ).run(params.nowIso);
-  prepareCachedStatement(db, 'DELETE FROM write_leases WHERE expires_at <= ?').run(params.nowIso);
-  prepareCachedStatement(db, 'DELETE FROM resource_locks WHERE expires_at <= ?').run(params.nowIso);
+export const DEFAULT_LIVENESS_PRUNE_COOLDOWN_MS = 2_000;
 
-  const pidCache = new Map<number, boolean>();
-  const checkPidAlive = (pid: number): boolean => {
-    const cached = pidCache.get(pid);
-    if (cached !== undefined) return cached;
-    const alive = params.isPidAlive(pid);
-    pidCache.set(pid, alive);
-    return alive;
-  };
-  const isOwnerDead = (ownerPid: number, ownerInstanceId: string | null, runId: string): boolean => {
-    if (ownerPid !== params.ownerPid) return !checkPidAlive(ownerPid);
-    if (params.isRunActive && ownerInstanceId === params.ownerInstanceId) {
-      return !params.isRunActive(runId);
-    }
-    return false;
-  };
+export interface PruneCollabLivenessParams {
+  nowIso: string;
+  ownerPid: number;
+  ownerInstanceId: string;
+  isPidAlive: (pid: number) => boolean;
+  isRunActive?: (runId: string) => boolean;
+  inTransaction?: boolean;
+}
 
-  const leaseRows = prepareCachedStatement(
-    db,
-    'SELECT run_id, owner_pid, owner_instance_id FROM write_leases WHERE owner_pid IS NOT NULL',
-  ).all();
-  for (const row of leaseRows) {
-    const runId = String(row.run_id ?? '');
-    const ownerPid = Number(row.owner_pid);
-    const ownerInstanceId = typeof row.owner_instance_id === 'string' && row.owner_instance_id ? row.owner_instance_id : null;
-    if (isOwnerDead(ownerPid, ownerInstanceId, runId)) {
-      prepareCachedStatement(db, 'DELETE FROM write_leases WHERE run_id = ?').run(runId);
-      prepareCachedStatement(db, 'DELETE FROM run_read_snapshots WHERE run_id = ?').run(runId);
-    }
+export class LivenessPruneGuard {
+  private readonly cooldownMs: number;
+  private lastPruneMonoMs = Number.NEGATIVE_INFINITY;
+
+  constructor(cooldownMs?: number) {
+    this.cooldownMs =
+      typeof cooldownMs === 'number' && Number.isFinite(cooldownMs)
+        ? Math.max(0, cooldownMs)
+        : DEFAULT_LIVENESS_PRUNE_COOLDOWN_MS;
   }
 
-  const lockRows = prepareCachedStatement(
-    db,
-    'SELECT lock_key, holder_run_id, owner_pid, owner_instance_id FROM resource_locks WHERE owner_pid IS NOT NULL',
-  ).all();
-  for (const row of lockRows) {
-    const lockKey = String(row.lock_key ?? '');
-    const holderRunId = String(row.holder_run_id ?? '');
-    const ownerPid = Number(row.owner_pid);
-    const ownerInstanceId = typeof row.owner_instance_id === 'string' && row.owner_instance_id ? row.owner_instance_id : null;
-    if (isOwnerDead(ownerPid, ownerInstanceId, holderRunId)) {
-      prepareCachedStatement(db, 'DELETE FROM resource_locks WHERE lock_key = ?').run(lockKey);
+  isDue(nowMonoMs = performance.now()): boolean {
+    return this.cooldownMs <= 0 || nowMonoMs - this.lastPruneMonoMs >= this.cooldownMs;
+  }
+
+  run(db: SqliteDatabaseLike, params: PruneCollabLivenessParams, throttle = false): boolean {
+    if (throttle && !this.isDue()) return false;
+    pruneCollabLiveness(db, params);
+    this.lastPruneMonoMs = performance.now();
+    return true;
+  }
+
+  runImmediateTransaction<T>(db: SqliteDatabaseLike, fn: () => T): T {
+    const prevMonoMs = this.lastPruneMonoMs;
+    try {
+      return runInImmediateTransaction(db, fn);
+    } catch (err) {
+      this.lastPruneMonoMs = prevMonoMs;
+      throw err;
     }
+  }
+}
+
+export function pruneCollabLiveness(
+  db: SqliteDatabaseLike,
+  params: PruneCollabLivenessParams,
+): void {
+  const execute = (): void => {
+    prepareCachedStatement(
+      db,
+      'DELETE FROM run_read_snapshots WHERE run_id IN (SELECT run_id FROM write_leases WHERE expires_at <= ?)',
+    ).run(params.nowIso);
+    prepareCachedStatement(db, 'DELETE FROM write_leases WHERE expires_at <= ?').run(params.nowIso);
+    prepareCachedStatement(db, 'DELETE FROM resource_locks WHERE expires_at <= ?').run(params.nowIso);
+
+    const pidCache = new Map<number, boolean>();
+    const checkPidAlive = (pid: number): boolean => {
+      const cached = pidCache.get(pid);
+      if (cached !== undefined) return cached;
+      const alive = params.isPidAlive(pid);
+      pidCache.set(pid, alive);
+      return alive;
+    };
+    const isOwnerDead = (ownerPid: number, ownerInstanceId: string | null, runId: string): boolean => {
+      if (ownerPid !== params.ownerPid) return !checkPidAlive(ownerPid);
+      if (params.isRunActive && ownerInstanceId === params.ownerInstanceId) {
+        return !params.isRunActive(runId);
+      }
+      return false;
+    };
+
+    const leaseRows = prepareCachedStatement(
+      db,
+      'SELECT run_id, owner_pid, owner_instance_id FROM write_leases WHERE owner_pid IS NOT NULL',
+    ).all();
+    const deadLeaseRunIds: string[] = [];
+    for (const row of leaseRows) {
+      const runId = String(row.run_id ?? '');
+      const ownerPid = Number(row.owner_pid);
+      const ownerInstanceId = typeof row.owner_instance_id === 'string' && row.owner_instance_id ? row.owner_instance_id : null;
+      if (isOwnerDead(ownerPid, ownerInstanceId, runId)) {
+        deadLeaseRunIds.push(runId);
+      }
+    }
+
+    const lockRows = prepareCachedStatement(
+      db,
+      'SELECT lock_key, holder_run_id, owner_pid, owner_instance_id FROM resource_locks WHERE owner_pid IS NOT NULL',
+    ).all();
+    const deadLockKeys: string[] = [];
+    for (const row of lockRows) {
+      const lockKey = String(row.lock_key ?? '');
+      const holderRunId = String(row.holder_run_id ?? '');
+      const ownerPid = Number(row.owner_pid);
+      const ownerInstanceId = typeof row.owner_instance_id === 'string' && row.owner_instance_id ? row.owner_instance_id : null;
+      if (isOwnerDead(ownerPid, ownerInstanceId, holderRunId)) {
+        deadLockKeys.push(lockKey);
+      }
+    }
+
+    if (deadLeaseRunIds.length > 0) {
+      const delLease = prepareCachedStatement(db, 'DELETE FROM write_leases WHERE run_id = ?');
+      const delSnapshot = prepareCachedStatement(db, 'DELETE FROM run_read_snapshots WHERE run_id = ?');
+      for (const runId of deadLeaseRunIds) {
+        delLease.run(runId);
+        delSnapshot.run(runId);
+      }
+    }
+
+    if (deadLockKeys.length > 0) {
+      const delLock = prepareCachedStatement(db, 'DELETE FROM resource_locks WHERE lock_key = ?');
+      for (const lockKey of deadLockKeys) {
+        delLock.run(lockKey);
+      }
+    }
+  };
+
+  if (params.inTransaction) {
+    execute();
+  } else {
+    runInImmediateTransaction(db, execute);
   }
 }
 

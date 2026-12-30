@@ -1,5 +1,6 @@
 package dev.tanner.osmat.agenthub
 
+import dev.tanner.osmat.keepalive.LoopbackHttpSupport
 import dev.tanner.osmat.security.SecureConfigStore
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -13,19 +14,94 @@ import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLKeyException
 import javax.net.ssl.SSLPeerUnverifiedException
 
 /**
- * Abort-hook and cooperative cancellation helpers for [AgentHubGatewayClient].
+ * Abort-hook, first-byte watchdog, and bounded body-reader helpers for [AgentHubGatewayClient].
  * Extracted so `AgentHubGatewayClient.kt` stays strictly `<= 800` lines while enabling
- * immediate `HttpURLConnection.disconnect()` on mid-flight cancel and handover/config-switch GET abort.
+ * immediate `HttpURLConnection.disconnect()` on mid-flight cancel, pre-header stalls, and slow-drip reads.
  *
  * Author: Tanner
  */
 internal object AgentHubHttpCancelSupport {
+
+    const val DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+    const val DEFAULT_MAX_LOGIN_RESPONSE_BYTES = 1 * 1024 * 1024
+
+    class ResponseBodyTooLargeException(val maxBytes: Int) :
+        IOException("Upstream response body exceeded $maxBytes bytes limit")
+
+    private val watchdogThreadSeq = AtomicInteger(0)
+    private val watchdogExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
+        Thread(runnable, "osmat-http-watchdog-${watchdogThreadSeq.incrementAndGet()}").apply { isDaemon = true }
+    }.apply {
+        removeOnCancelPolicy = true
+        setKeepAliveTime(30L, TimeUnit.SECONDS)
+        allowCoreThreadTimeOut(true)
+    }
+
+    private fun armDisconnectWatchdog(
+        conn: HttpURLConnection,
+        timeoutMs: Long,
+        completed: AtomicBoolean,
+        timedOut: AtomicBoolean,
+    ): ScheduledFuture<*>? {
+        if (timeoutMs <= 0L) return null
+        return watchdogExecutor.schedule(
+            {
+                if (completed.compareAndSet(false, true)) {
+                    timedOut.set(true)
+                    runCatching { conn.disconnect() }
+                }
+            },
+            timeoutMs,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    /**
+     * Reads a valid HTTP status code (`>= 100`) while arming a cancellable [timeoutMs] first-byte
+     * watchdog that calls `conn.disconnect()` if response headers do not arrive in time.
+     * The watchdog is always cancelled in `finally` before returning.
+     */
+    fun readResponseCodeWithWatchdog(
+        conn: HttpURLConnection,
+        timeoutMs: Long,
+        isCancelled: (() -> Boolean)? = null,
+    ): Int {
+        val completed = AtomicBoolean(false)
+        val timedOut = AtomicBoolean(false)
+        val watchdog = armDisconnectWatchdog(conn, timeoutMs, completed, timedOut)
+        return try {
+            val code = LoopbackHttpSupport.readResponseCodeSafely(conn) {
+                timedOut.get() || isRequestCancelled(isCancelled)
+            }
+            if (timedOut.get() && !isRequestCancelled(isCancelled)) {
+                throw SocketTimeoutException("Upstream response headers exceeded ${timeoutMs}ms first-byte deadline")
+            }
+            if (code < 100) {
+                throw IOException("Upstream closed before HTTP status (code=$code)")
+            }
+            code
+        } catch (e: IOException) {
+            if (timedOut.get() && !isRequestCancelled(isCancelled)) {
+                throw SocketTimeoutException("Upstream response headers exceeded ${timeoutMs}ms first-byte deadline").apply {
+                    initCause(e)
+                }
+            }
+            throw e
+        } finally {
+            completed.set(true)
+            watchdog?.cancel(false)
+        }
+    }
 
     fun isRequestCancelled(
         isCancelled: (() -> Boolean)?,
@@ -59,25 +135,53 @@ internal object AgentHubHttpCancelSupport {
     }
 
     /**
-     * Combines caller cancellation with transport-generation invalidation strictly for idempotent
-     * `GET` requests. Non-idempotent writes (`POST`/`PUT`/`DELETE`) never abort on handover.
+     * Combines caller cancellation with account-generation fencing for all methods and
+     * transport-generation invalidation strictly for idempotent `GET` requests.
+     * Non-idempotent writes (`POST`/`PUT`/`DELETE`) never abort on network handover,
+     * but do abort when `accountGeneration` changes.
      */
     fun effectiveCancelCheck(
         upperMethod: String,
         isCancelled: (() -> Boolean)?,
         activeGets: ActiveSseConnectionRegistry,
         transportGeneration: Long,
-    ): (() -> Boolean)? {
-        if (upperMethod != "GET") return isCancelled
-        return { isCancelled?.invoke() == true || !activeGets.isGenerationCurrent(transportGeneration) }
+        currentAccountGen: () -> Long,
+        requestAccountGen: Long,
+    ): () -> Boolean {
+        if (upperMethod != "GET") {
+            return { isCancelled?.invoke() == true || currentAccountGen() != requestAccountGen }
+        }
+        return {
+            isCancelled?.invoke() == true ||
+                currentAccountGen() != requestAccountGen ||
+                !activeGets.isGenerationCurrent(transportGeneration)
+        }
     }
 
     /**
-     * Discards a completed `GET` result if the account generation or cancellation/transport state
-     * changed while the response body was being read. Non-idempotent writes (`POST`/`PUT`/`DELETE`)
-     * stay write-once and are never converted to `499 CLIENT_ABORTED`.
+     * Checks cancellation and account generation right before writing a request body so
+     * `POST`/`PUT` calls abort pre-send without transmitting stale credentials.
      */
-    fun fenceCompletedGetResult(
+    fun writeBodyIfNotCancelled(
+        conn: HttpURLConnection,
+        requestBody: String,
+        isCancelled: (() -> Boolean)?,
+        abortedByHook: AtomicBoolean,
+    ): Boolean {
+        if (isRequestCancelled(isCancelled, abortedByHook)) {
+            abortedByHook.set(true)
+            runCatching { conn.disconnect() }
+            return false
+        }
+        conn.outputStream.use { it.write(requestBody.toByteArray(StandardCharsets.UTF_8)) }
+        return true
+    }
+
+    /**
+     * Discards a completed response if the account generation changed (for all methods, including
+     * `POST`/`PUT`/`DELETE`) or if a `GET` request was cancelled or invalidated by transport handover.
+     */
+    fun fenceCompletedResult(
         upperMethod: String,
         result: AgentHubGatewayClient.GatewayCallResult,
         currentAccountGen: Long,
@@ -85,8 +189,10 @@ internal object AgentHubHttpCancelSupport {
         effectiveCancelled: (() -> Boolean)?,
         abortedByHook: AtomicBoolean,
     ): AgentHubGatewayClient.GatewayCallResult {
-        if (upperMethod != "GET") return result
-        if (currentAccountGen != requestAccountGen || isRequestCancelled(effectiveCancelled, abortedByHook)) {
+        if (currentAccountGen != requestAccountGen) {
+            return clientAbortedResult()
+        }
+        if (upperMethod == "GET" && isRequestCancelled(effectiveCancelled, abortedByHook)) {
             return clientAbortedResult()
         }
         return result
@@ -101,6 +207,7 @@ internal object AgentHubHttpCancelSupport {
         isCancelled: (() -> Boolean)?,
         onAbortableConnection: (((() -> Unit)?) -> Unit)?,
         abortedByHook: AtomicBoolean,
+        requestFinished: AtomicBoolean? = null,
     ): Boolean {
         if (onAbortableConnection == null) {
             if (isRequestCancelled(isCancelled, abortedByHook)) {
@@ -110,9 +217,24 @@ internal object AgentHubHttpCancelSupport {
             }
             return true
         }
+        val retryScheduled = AtomicBoolean(false)
         val abortHook: () -> Unit = {
             abortedByHook.set(true)
             runCatching { conn.disconnect() }
+            if (requestFinished != null && !requestFinished.get() && retryScheduled.compareAndSet(false, true)) {
+                Thread({
+                    for (i in 0 until 10) {
+                        if (requestFinished.get()) break
+                        try {
+                            Thread.sleep(25L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        if (requestFinished.get()) break
+                        runCatching { conn.disconnect() }
+                    }
+                }, "osmat-http-abort-retry").apply { isDaemon = true; start() }
+            }
         }
         onAbortableConnection.invoke(abortHook)
         if (isRequestCancelled(isCancelled, abortedByHook)) {
@@ -148,24 +270,67 @@ internal object AgentHubHttpCancelSupport {
     }
 
     /**
-     * Reads UTF-8 response body text while checking [isCancelled] before and after each read chunk
-     * so deadline-aborted connections exit promptly instead of draining remaining slow chunks.
+     * Reads UTF-8 response body text while enforcing [maxBytes], an optional total wall-clock
+     * [maxDurationMs] deadline (paired with a disconnect watchdog on [conn]), and cooperative
+     * [isCancelled] checks so slow-drip or oversized responses abort cleanly without pinning threads.
      */
-    fun readTextWithCancel(stream: InputStream?, isCancelled: (() -> Boolean)?): String {
+    fun readTextWithCancel(
+        stream: InputStream?,
+        isCancelled: (() -> Boolean)?,
+        conn: HttpURLConnection? = null,
+        maxDurationMs: Long? = null,
+        maxBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
+    ): String {
         if (stream == null) return ""
-        if (isCancelled == null) return stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+        val effectiveMaxBytes = maxBytes.coerceAtLeast(1)
+        val deadlineNanos = maxDurationMs?.takeIf { it > 0L }?.let {
+            System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(it)
+        }
+        val completed = AtomicBoolean(false)
+        val timedOut = AtomicBoolean(false)
+        val watchdog = if (conn != null && maxDurationMs != null && maxDurationMs > 0L) {
+            armDisconnectWatchdog(conn, maxDurationMs, completed, timedOut)
+        } else {
+            null
+        }
         val out = ByteArrayOutputStream()
         val buf = ByteArray(4096)
-        stream.use { input ->
-            while (true) {
-                if (isRequestCancelled(isCancelled)) throw IOException("Request cancelled")
-                val n = input.read(buf)
-                if (n < 0) break
-                if (n > 0) out.write(buf, 0, n)
-                if (isRequestCancelled(isCancelled)) throw IOException("Request cancelled")
+        var totalBytes = 0
+        try {
+            stream.use { input ->
+                while (true) {
+                    if (isRequestCancelled(isCancelled)) throw IOException("Request cancelled")
+                    if (deadlineNanos != null && System.nanoTime() >= deadlineNanos) {
+                        throw SocketTimeoutException("Upstream response body exceeded ${maxDurationMs}ms total deadline")
+                    }
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (n > 0) {
+                        totalBytes += n
+                        if (totalBytes > effectiveMaxBytes) {
+                            throw ResponseBodyTooLargeException(effectiveMaxBytes)
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    if (isRequestCancelled(isCancelled)) throw IOException("Request cancelled")
+                    if (deadlineNanos != null && System.nanoTime() >= deadlineNanos) {
+                        throw SocketTimeoutException("Upstream response body exceeded ${maxDurationMs}ms total deadline")
+                    }
+                }
             }
+            return out.toString(StandardCharsets.UTF_8.name())
+        } catch (e: IOException) {
+            if (isRequestCancelled(isCancelled)) throw IOException("Request cancelled", e)
+            if (timedOut.get()) {
+                throw SocketTimeoutException("Upstream response body exceeded ${maxDurationMs}ms total deadline").apply {
+                    initCause(e)
+                }
+            }
+            throw e
+        } finally {
+            completed.set(true)
+            watchdog?.cancel(false)
         }
-        return out.toString(StandardCharsets.UTF_8.name())
     }
 
     /**

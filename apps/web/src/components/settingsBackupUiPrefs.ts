@@ -6,7 +6,6 @@
 import {
   hasRedactedPlaceholder,
   isPlainRecord,
-  parseContextPolicy,
   REDACTED_SECRET_PLACEHOLDER,
   redactUrlSecrets,
   resolveRedactedUrl,
@@ -14,53 +13,35 @@ import {
 } from '@osmat/protocol';
 import { validateNtfyServerUrl } from '../state/notificationValidation';
 import {
+  CURRENT_CHAT_SCHEMA_VER,
+  CURRENT_GLASS_SCHEMA_VER,
+  CURRENT_NOTIF_SCHEMA_VER,
+  CURRENT_PALETTE_VER,
   DEFAULT_UI_PREFS,
   type AccentPresetId,
-  type BackdropStrengthKind,
   type BackgroundMode,
-  type DynamicPresetId,
-  type MotionSpeedKind,
   type OsmatBackgroundPrefs,
-  type OsmatChatUiPrefs,
-  type OsmatCrossDevicePrefs,
-  type OsmatNotificationPrefs,
   type OsmatUiPreferences,
   type SurfaceMaterialStyle,
   type TextScaleStop,
 } from '../state/uiPreferences';
 import { ACCENT_PALETTES, isValidExternalMediaUrl } from '../state/uiPrefsAppearance';
+import {
+  emitUiPrefSanitizeWarning,
+  isLegacyDefaultGlassAppearance,
+  normalizeMediaRevision,
+  sanitizeBackgroundPrefs,
+  sanitizeChatUiPrefs,
+  sanitizeCrossDevicePrefs,
+  sanitizeNotificationPrefs,
+  VALID_BG_MODES,
+} from '../state/uiPrefsSanitize';
+import { sanitizeShortcutKeybindings } from '../utils/shortcutKeybindings';
 
 export { redactUrlSecrets, resolveRedactedUrl };
 
 const VALID_SURFACE_STYLES = new Set<SurfaceMaterialStyle>(['solid', 'acrylic', 'liquid']);
 const VALID_TEXT_SIZES = new Set<TextScaleStop>(['small', 'default', 'large', 'largest']);
-const VALID_BG_MODES = new Set<BackgroundMode>(['default', 'none', 'preset', 'diy', 'media']);
-const VALID_DYNAMIC_PRESETS = new Set<DynamicPresetId>(['aurora', 'bokeh', 'ocean', 'sunset', 'prism', 'emerald']);
-const VALID_MOTION_SPEEDS = new Set<MotionSpeedKind>(['paused', 'calm', 'vivid']);
-const VALID_STRENGTHS = new Set<BackdropStrengthKind>(['faint', 'medium', 'strong']);
-const VALID_WRAP_CODE = new Set<OsmatChatUiPrefs['wrapCode']>(['auto', 'always', 'never']);
-const VALID_ZOOM_PCT = new Set<OsmatChatUiPrefs['zoomPct']>([90, 100, 110]);
-
-function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-  return Math.min(max, Math.max(min, value));
-}
-
-function pickBool(value: unknown, fallback: boolean): boolean {
-  return typeof value === 'boolean' ? value : fallback;
-}
-
-function pickOptionalBool(value: unknown, fallback: boolean | undefined): boolean | undefined {
-  return typeof value === 'boolean' ? value : fallback;
-}
-
-function pickOptionalFinite(value: unknown, fallback: number | undefined): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
-
-function pickNonEmptyString(value: unknown, fallback: string): string {
-  return typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback;
-}
 
 function resolveNormalizedNtfyTarget(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -80,6 +61,7 @@ function resolveNormalizedNtfyTarget(raw: unknown): string | null {
  * Produces a portable declarative snapshot of client UI preferences:
  * - Excludes IndexedDB wallpaper blobs (`hasStoredBlob: false`, `mediaRevision: ''`)
  * - Redacts `notifications.ntfyToken` and embedded URL credentials unless `includeSecrets` is explicitly true
+ * - Includes sanitized custom `keybindings`
  */
 export function sanitizeUiPrefsForBackup(
   prefs: OsmatUiPreferences,
@@ -113,12 +95,14 @@ export function sanitizeUiPrefsForBackup(
     notifications,
     chat: { ...prefs.chat },
     ...(prefs.crossDevice ? { crossDevice: { ...prefs.crossDevice } } : {}),
+    keybindings: sanitizeShortcutKeybindings(prefs.keybindings),
   };
 }
 
 /**
  * Applies validated `uiPreferences` from a backup bundle onto current client preferences.
- * Enforces typed per-field sanitization, redacted URL resolution, and origin-bound `ntfyToken` inheritance.
+ * Enforces typed per-field sanitization, redacted URL resolution, origin-bound `ntfyToken` inheritance,
+ * local IndexedDB wallpaper preservation on partial merge, schema upgrades, and shortcut keybinding sync.
  */
 export function mergeRestoredUiPrefs(
   prev: OsmatUiPreferences,
@@ -126,12 +110,37 @@ export function mergeRestoredUiPrefs(
   mode: RestoreMode,
 ): OsmatUiPreferences {
   const base = mode === 'replace' ? DEFAULT_UI_PREFS : prev;
+  const invalidPaths: string[] = [];
+  const onInvalid = (path: string) => {
+    invalidPaths.push(path);
+  };
   const rawBg = isPlainRecord(incoming.background) ? incoming.background : {};
   const rawNotif = isPlainRecord(incoming.notifications) ? incoming.notifications : {};
-  const rawChat = isPlainRecord(incoming.chat) ? incoming.chat : {};
-  const rawCross = isPlainRecord(incoming.crossDevice) ? incoming.crossDevice : {};
 
-  // Background external URL & mode sanitization
+  let surfaceStyle: SurfaceMaterialStyle = base.surfaceStyle;
+  if (typeof incoming.surfaceStyle === 'string' && VALID_SURFACE_STYLES.has(incoming.surfaceStyle as SurfaceMaterialStyle)) {
+    surfaceStyle = incoming.surfaceStyle as SurfaceMaterialStyle;
+  } else if (incoming.surfaceStyle !== undefined) {
+    onInvalid('surfaceStyle');
+  }
+  const fallbackGlassSchemaVer = base.background.glassSchemaVer ?? CURRENT_GLASS_SCHEMA_VER;
+  const oldDefault = isLegacyDefaultGlassAppearance(rawBg, surfaceStyle, base.background, fallbackGlassSchemaVer);
+  if (oldDefault) {
+    surfaceStyle = 'solid';
+  }
+
+  // Background external URL & local IndexedDB blob preservation
+  const hasLocalBlob =
+    mode === 'merge' &&
+    prev.background.mode === 'media' &&
+    prev.background.hasStoredBlob === true;
+  const incomingOverridesBgMode =
+    typeof rawBg.mode === 'string' &&
+    VALID_BG_MODES.has(rawBg.mode as BackgroundMode) &&
+    rawBg.mode !== 'media';
+  const incomingOverridesMediaUrl = typeof rawBg.mediaExternalUrl === 'string';
+  const preserveLocalBlob = hasLocalBlob && !incomingOverridesBgMode && !incomingOverridesMediaUrl;
+
   let resolvedMediaUrl = isValidExternalMediaUrl(base.background.mediaExternalUrl)
     ? base.background.mediaExternalUrl.trim()
     : '';
@@ -143,47 +152,41 @@ export function mergeRestoredUiPrefs(
       resolvedMediaUrl = '';
     } else if (isValidExternalMediaUrl(rawBg.mediaExternalUrl)) {
       resolvedMediaUrl = rawBg.mediaExternalUrl.trim();
+    } else {
+      onInvalid('background.mediaExternalUrl');
     }
+  } else if (rawBg.mediaExternalUrl !== undefined) {
+    onInvalid('background.mediaExternalUrl');
   }
 
-  const incomingBgMode: BackgroundMode =
-    typeof rawBg.mode === 'string' && VALID_BG_MODES.has(rawBg.mode as BackgroundMode)
-      ? (rawBg.mode as BackgroundMode)
-      : base.background.mode;
-  const safeBgMode: BackgroundMode = incomingBgMode === 'media' && !resolvedMediaUrl ? 'none' : incomingBgMode;
-  const incomingMediaKind: OsmatBackgroundPrefs['mediaKind'] =
-    rawBg.mediaKind === 'image' || rawBg.mediaKind === 'video' || rawBg.mediaKind === null
-      ? rawBg.mediaKind
-      : base.background.mediaKind;
+  const bgInput = isPlainRecord(incoming.background)
+    ? { ...incoming.background, mediaExternalUrl: undefined, hasStoredBlob: undefined, mediaRevision: undefined }
+    : incoming.background;
+  const sanitizedBg = sanitizeBackgroundPrefs(bgInput, base.background, {
+    currentSchemaVer: CURRENT_GLASS_SCHEMA_VER,
+    fallbackSchemaVer: fallbackGlassSchemaVer,
+    applySchemaMigrations: true,
+    forceModeNone: oldDefault,
+    surfaceStyle,
+    migrationDefaults: DEFAULT_UI_PREFS.background,
+    onInvalid,
+  });
+  const safeBgMode: BackgroundMode =
+    sanitizedBg.mode === 'media' && !resolvedMediaUrl && !preserveLocalBlob ? 'none' : sanitizedBg.mode;
   const safeMediaKind: OsmatBackgroundPrefs['mediaKind'] =
-    incomingBgMode === 'media' && safeBgMode === 'none' ? null : incomingMediaKind;
+    sanitizedBg.mode === 'media' && safeBgMode === 'none'
+      ? null
+      : preserveLocalBlob
+        ? prev.background.mediaKind
+        : sanitizedBg.mediaKind;
 
   const background: OsmatBackgroundPrefs = {
+    ...sanitizedBg,
     mode: safeBgMode,
-    preset:
-      typeof rawBg.preset === 'string' && VALID_DYNAMIC_PRESETS.has(rawBg.preset as DynamicPresetId)
-        ? (rawBg.preset as DynamicPresetId)
-        : base.background.preset,
-    diyColorA: pickNonEmptyString(rawBg.diyColorA, base.background.diyColorA),
-    diyColorB: pickNonEmptyString(rawBg.diyColorB, base.background.diyColorB),
-    diyColorC: pickNonEmptyString(rawBg.diyColorC, base.background.diyColorC),
-    motionSpeed:
-      typeof rawBg.motionSpeed === 'string' && VALID_MOTION_SPEEDS.has(rawBg.motionSpeed as MotionSpeedKind)
-        ? (rawBg.motionSpeed as MotionSpeedKind)
-        : base.background.motionSpeed,
-    strength:
-      typeof rawBg.strength === 'string' && VALID_STRENGTHS.has(rawBg.strength as BackdropStrengthKind)
-        ? (rawBg.strength as BackdropStrengthKind)
-        : base.background.strength,
-    acrylicBlurPx: clampFinite(rawBg.acrylicBlurPx, 0, 48, base.background.acrylicBlurPx),
-    glassAlpha: clampFinite(rawBg.glassAlpha, 0, 1, base.background.glassAlpha),
-    specularPct: clampFinite(rawBg.specularPct, 0, 100, base.background.specularPct),
-    veilPct: clampFinite(rawBg.veilPct, 0, 75, base.background.veilPct),
-    glassSchemaVer: pickOptionalFinite(rawBg.glassSchemaVer, base.background.glassSchemaVer),
     mediaKind: safeMediaKind,
-    mediaExternalUrl: resolvedMediaUrl,
-    hasStoredBlob: false,
-    mediaRevision: '',
+    mediaExternalUrl: preserveLocalBlob ? '' : resolvedMediaUrl,
+    hasStoredBlob: preserveLocalBlob,
+    mediaRevision: preserveLocalBlob ? normalizeMediaRevision(prev.background.mediaRevision) : '',
   };
 
   // Notification ntfyServer & origin-bound ntfyToken sanitization
@@ -194,6 +197,7 @@ export function mergeRestoredUiPrefs(
   if (rawNotif.ntfyServer !== undefined) {
     if (typeof rawNotif.ntfyServer !== 'string') {
       incomingServerFailed = true;
+      onInvalid('notifications.ntfyServer');
     } else if (hasRedactedPlaceholder(rawNotif.ntfyServer)) {
       const resolved = resolveRedactedUrl(rawNotif.ntfyServer, prev.notifications.ntfyServer, mode);
       if (resolved.ok) {
@@ -216,6 +220,7 @@ export function mergeRestoredUiPrefs(
         resolvedNtfyServer = validated.normalizedUrl;
       } else {
         incomingServerFailed = true;
+        onInvalid('notifications.ntfyServer');
       }
     }
   }
@@ -233,92 +238,96 @@ export function mergeRestoredUiPrefs(
     }
   }
 
-  const notifications: OsmatNotificationPrefs = {
-    enabled: pickOptionalBool(rawNotif.enabled, base.notifications.enabled),
-    notifSchemaVer: pickOptionalFinite(rawNotif.notifSchemaVer, base.notifications.notifSchemaVer),
-    notifyApprovals: pickBool(rawNotif.notifyApprovals, base.notifications.notifyApprovals),
-    notifyReplies: pickBool(rawNotif.notifyReplies, base.notifications.notifyReplies),
-    notifyErrors: pickOptionalBool(rawNotif.notifyErrors, base.notifications.notifyErrors),
-    soundEnabled: pickOptionalBool(rawNotif.soundEnabled, base.notifications.soundEnabled),
-    quietHoursEnabled: pickOptionalBool(rawNotif.quietHoursEnabled, base.notifications.quietHoursEnabled),
-    quietHoursStart:
-      typeof rawNotif.quietHoursStart === 'string' && rawNotif.quietHoursStart.trim() !== ''
-        ? rawNotif.quietHoursStart.trim()
-        : base.notifications.quietHoursStart,
-    quietHoursEnd:
-      typeof rawNotif.quietHoursEnd === 'string' && rawNotif.quietHoursEnd.trim() !== ''
-        ? rawNotif.quietHoursEnd.trim()
-        : base.notifications.quietHoursEnd,
-    inAppBanner: pickBool(rawNotif.inAppBanner, base.notifications.inAppBanner),
-    haptics: pickBool(rawNotif.haptics, base.notifications.haptics),
-    fcmEnabled: pickBool(rawNotif.fcmEnabled, base.notifications.fcmEnabled),
-    agentHubFcmEnabled: pickOptionalBool(rawNotif.agentHubFcmEnabled, base.notifications.agentHubFcmEnabled),
-    smartPcActiveMute: pickOptionalBool(rawNotif.smartPcActiveMute, base.notifications.smartPcActiveMute),
-    ntfyEnabled: pickBool(rawNotif.ntfyEnabled, base.notifications.ntfyEnabled),
+  const notifInput = isPlainRecord(incoming.notifications)
+    ? { ...incoming.notifications, ntfyServer: resolvedNtfyServer, ntfyToken: resolvedNtfyToken }
+    : incoming.notifications;
+  const sanitizedNotif = sanitizeNotificationPrefs(notifInput, base.notifications, CURRENT_NOTIF_SCHEMA_VER, {
+    fallbackSchemaVer: base.notifications.notifSchemaVer ?? CURRENT_NOTIF_SCHEMA_VER,
+    onInvalid,
+  });
+  const notifications = {
+    ...sanitizedNotif,
     ntfyServer: resolvedNtfyServer,
-    ntfyTopic: typeof rawNotif.ntfyTopic === 'string' ? rawNotif.ntfyTopic : base.notifications.ntfyTopic,
     ntfyToken: resolvedNtfyToken,
   };
 
   // Chat preferences sanitization (covers both native Osmat & remote AgentHub shared prefs)
-  const parsedContextPolicy = isPlainRecord(rawChat.contextPolicy)
-    ? parseContextPolicy(rawChat.contextPolicy)
-    : base.chat.contextPolicy;
-
-  const chat: OsmatChatUiPrefs = {
-    ...(parsedContextPolicy !== undefined ? { contextPolicy: parsedContextPolicy } : {}),
-    syncDrafts: pickOptionalBool(rawChat.syncDrafts, base.chat.syncDrafts),
-    runningSend:
-      rawChat.runningSend === 'steer' || rawChat.runningSend === 'queue'
-        ? rawChat.runningSend
-        : base.chat.runningSend,
-    showReasoning: pickBool(rawChat.showReasoning, base.chat.showReasoning),
-    chatSchemaVer: pickOptionalFinite(rawChat.chatSchemaVer, base.chat.chatSchemaVer),
-    showToolActivity: pickBool(rawChat.showToolActivity, base.chat.showToolActivity),
-    mergeAdjacentTools: pickOptionalBool(rawChat.mergeAdjacentTools, base.chat.mergeAdjacentTools),
-    showTimestamps: pickBool(rawChat.showTimestamps, base.chat.showTimestamps),
-    wrapCode:
-      typeof rawChat.wrapCode === 'string' && VALID_WRAP_CODE.has(rawChat.wrapCode as OsmatChatUiPrefs['wrapCode'])
-        ? (rawChat.wrapCode as OsmatChatUiPrefs['wrapCode'])
-        : base.chat.wrapCode,
-    suggestedReplies: pickBool(rawChat.suggestedReplies, base.chat.suggestedReplies),
-    closeToTray: pickBool(rawChat.closeToTray, base.chat.closeToTray),
-    zoomPct:
-      typeof rawChat.zoomPct === 'number' && VALID_ZOOM_PCT.has(rawChat.zoomPct as OsmatChatUiPrefs['zoomPct'])
-        ? (rawChat.zoomPct as OsmatChatUiPrefs['zoomPct'])
-        : base.chat.zoomPct,
-  };
+  const chat = sanitizeChatUiPrefs(incoming.chat, base.chat, CURRENT_CHAT_SCHEMA_VER, {
+    fallbackSchemaVer: base.chat.chatSchemaVer ?? CURRENT_CHAT_SCHEMA_VER,
+    onInvalid,
+  });
 
   // Cross-device preferences sanitization
   const baseCross = base.crossDevice ?? DEFAULT_UI_PREFS.crossDevice!;
-  const crossDevice: OsmatCrossDevicePrefs = {
-    enablePcControlTools: pickBool(rawCross.enablePcControlTools, baseCross.enablePcControlTools),
-    enablePhoneControlTools: pickBool(rawCross.enablePhoneControlTools, baseCross.enablePhoneControlTools),
-    allowRemoteDeviceControl: pickBool(rawCross.allowRemoteDeviceControl, baseCross.allowRemoteDeviceControl),
-    reuseRunnerForRemoteControl: pickBool(rawCross.reuseRunnerForRemoteControl, baseCross.reuseRunnerForRemoteControl),
-  };
+  const crossDevice = sanitizeCrossDevicePrefs(incoming.crossDevice, baseCross, onInvalid);
 
-  const accent: AccentPresetId =
-    typeof incoming.accent === 'string' && Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, incoming.accent)
-      ? (incoming.accent as AccentPresetId)
-      : base.accent;
+  // Shortcut keybindings sanitization & merge/replace semantics
+  const baseKeybindings = sanitizeShortcutKeybindings(base.keybindings);
+  let keybindings = baseKeybindings;
+  if (incoming.keybindings !== undefined) {
+    if (isPlainRecord(incoming.keybindings)) {
+      const incomingKeybindings = sanitizeShortcutKeybindings(incoming.keybindings);
+      keybindings =
+        mode === 'replace'
+          ? incomingKeybindings
+          : sanitizeShortcutKeybindings({ ...baseKeybindings, ...incomingKeybindings });
+    } else {
+      onInvalid('keybindings');
+    }
+  }
+
+  const explicitPaletteVer =
+    typeof incoming.paletteVer === 'number' && Number.isFinite(incoming.paletteVer)
+      ? incoming.paletteVer
+      : undefined;
+  let accent: AccentPresetId = base.accent;
+  if (typeof incoming.accent === 'string' && Object.prototype.hasOwnProperty.call(ACCENT_PALETTES, incoming.accent)) {
+    accent = incoming.accent as AccentPresetId;
+  } else if (incoming.accent !== undefined) {
+    onInvalid('accent');
+  }
+  const accentSchemaVer =
+    incoming.accent !== undefined
+      ? (explicitPaletteVer ?? (base.paletteVer ?? CURRENT_PALETTE_VER))
+      : (base.paletteVer ?? CURRENT_PALETTE_VER);
+  if (accentSchemaVer < CURRENT_PALETTE_VER && accent === 'forest') {
+    accent = 'osmanthus';
+  }
+
+  let pureBlack = base.pureBlack;
+  if (typeof incoming.pureBlack === 'boolean') {
+    pureBlack = incoming.pureBlack;
+  } else if (incoming.pureBlack !== undefined) {
+    onInvalid('pureBlack');
+  }
+
+  let textSize: TextScaleStop = base.textSize;
+  if (typeof incoming.textSize === 'string' && VALID_TEXT_SIZES.has(incoming.textSize as TextScaleStop)) {
+    textSize = incoming.textSize as TextScaleStop;
+  } else if (incoming.textSize !== undefined) {
+    onInvalid('textSize');
+  }
+
+  let locale = base.locale;
+  if (incoming.locale === 'zh' || incoming.locale === 'en') {
+    locale = incoming.locale;
+  } else if (incoming.locale !== undefined) {
+    onInvalid('locale');
+  }
+
+  emitUiPrefSanitizeWarning(invalidPaths, 'backup');
 
   return {
-    locale: incoming.locale === 'zh' || incoming.locale === 'en' ? incoming.locale : base.locale,
-    surfaceStyle:
-      typeof incoming.surfaceStyle === 'string' && VALID_SURFACE_STYLES.has(incoming.surfaceStyle as SurfaceMaterialStyle)
-        ? (incoming.surfaceStyle as SurfaceMaterialStyle)
-        : base.surfaceStyle,
+    locale,
+    surfaceStyle,
     accent,
-    paletteVer: pickOptionalFinite(incoming.paletteVer, base.paletteVer),
-    pureBlack: pickBool(incoming.pureBlack, base.pureBlack),
-    textSize:
-      typeof incoming.textSize === 'string' && VALID_TEXT_SIZES.has(incoming.textSize as TextScaleStop)
-        ? (incoming.textSize as TextScaleStop)
-        : base.textSize,
+    paletteVer: CURRENT_PALETTE_VER,
+    pureBlack,
+    textSize,
     background,
     notifications,
     chat,
     crossDevice,
+    keybindings,
   };
 }

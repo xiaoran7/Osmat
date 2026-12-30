@@ -3,8 +3,9 @@
 // Collects real CPU, memory, disk, power, user activity, OS build, and non-secret OpenUU/Sunshine/RDP discovery.
 // NEVER reads or emits plaintext remote-desktop PINs, passwords, or private keys.
 
+use crate::desktop_session::DesktopSession;
 use crate::safety_gate::take_process_snapshot;
-use crate::system_telemetry_helpers::compute_activity_from_ticks;
+use crate::system_telemetry_helpers::resolve_activity_for_session;
 pub use crate::system_telemetry_helpers::sanitize_openuu_endpoint_url;
 use serde::Serialize;
 use std::env;
@@ -346,17 +347,23 @@ fn sample_power() -> DevicePowerTelemetry {
 }
 
 fn sample_activity() -> (String, Option<u64>) {
-    unsafe {
+    let session_away = matches!(
+        DesktopSession::current(),
+        DesktopSession::Locked | DesktopSession::Disconnected
+    );
+    let input_ticks = unsafe {
         let mut lii = LASTINPUTINFO {
             cbSize: size_of::<LASTINPUTINFO>() as u32,
             dwTime: 0,
         };
-        if !GetLastInputInfo(&mut lii).as_bool() {
-            return ("unknown".to_string(), None);
+        if GetLastInputInfo(&mut lii).as_bool() {
+            Some((GetTickCount64(), lii.dwTime))
+        } else {
+            None
         }
-        let (state, idle_secs) = compute_activity_from_ticks(GetTickCount64(), lii.dwTime);
-        (state.to_string(), Some(idle_secs))
-    }
+    };
+    let (state, idle_secs) = resolve_activity_for_session(input_ticks, session_away);
+    (state.to_string(), idle_secs)
 }
 
 fn sample_windows_version() -> String {

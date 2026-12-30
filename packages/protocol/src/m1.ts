@@ -1,5 +1,6 @@
 import type { GatewayModelAdapter } from './gateway-adapter.js';
 import type { HarnessDecision, SessionTreeEntry } from './harness.js';
+import type { AgentHookRunner } from './hooks.js';
 import type { ModelDescriptor, ReasoningEffort, WireProtocol } from './model.js';
 import type { OsmatDiyProfile } from './plugin.js';
 import type { CodemodeExecutionResult } from './round2.js';
@@ -64,6 +65,7 @@ export const MAX_IMAGE_FILE_BYTES = 5 * 1024 * 1024;
 export const MAX_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024;
 export const MAX_DOCUMENT_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_DOCUMENT_TOTAL_BYTES = 20 * 1024 * 1024;
+export const MAX_RUN_BODY_BYTES = 32 * 1024 * 1024;
 export const MAX_EXTRACT_DOCUMENT_BYTES = 16 * 1024 * 1024;
 export const MAX_EXTRACTED_DOCUMENT_CHARS = 48_000;
 export const MAX_REMOTE_ATTACHMENT_BYTES = 6 * 1024 * 1024;
@@ -342,9 +344,20 @@ export function resolveEffectiveGenerationParams(
     : undefined;
 }
 
+export interface WireApiKeyFailureInfo {
+  apiKey: string;
+  statusCode: number;
+  retryAfterMs?: number;
+  quotaExhausted?: boolean;
+}
+
 export interface WireTurnRequest {
   endpointBase: string;
   apiKey: string;
+  /** Optional ordered candidate keys for round-robin rotation and HTTP 401/429 failover. */
+  apiKeyPool?: readonly string[];
+  /** Optional callback invoked when a candidate key fails with HTTP 401 or 429 before first delta. */
+  onApiKeyFailure?: (info: WireApiKeyFailureInfo) => void;
   sessionId: string;
   model: ModelDescriptor;
   protocolOverride?: WireProtocol;
@@ -544,6 +557,7 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   /** Limits the run to these tools; everything else is neither offered nor executed. */
   allowedToolNames?: ReadonlySet<string>;
   sessionAllowedTools?: string[];
+  getSessionAllowedTools?: () => readonly string[] | ReadonlySet<string>;
   onAllowToolInSession?: (toolName: string) => void;
   availableModels?: ModelDescriptor[];
   keepRecentTokens?: number;
@@ -569,12 +583,61 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   strengthProfile?: ModelStrengthProfile;
   generationParams?: ModelGenerationParams;
   tieredTools?: boolean;
+  webSearchMode?: WebSearchMode;
   extraTools?: WireToolSchema[];
   extraToolExecutor?: (
     call: WireToolCall,
     options?: { signal?: AbortSignal },
   ) => Promise<{ ok: boolean; content: string; isError?: boolean } | null>;
+  /** Optional host-injected lifecycle hook runner (`PreToolUse`, `PostToolUse`, `TaskStart`, `TaskComplete`). */
+  hookRunner?: AgentHookRunner;
   prefetchDrainTimeoutMs?: number;
+}
+
+export type WebSearchMode = 'off' | 'auto' | 'on';
+
+export type WebSearchProviderId = 'auto' | 'searxng' | 'brave' | 'tavily' | 'duckduckgo';
+
+export interface WebSearchSettings {
+  defaultProvider: WebSearchProviderId;
+  searxngUrl: string;
+  braveApiKey: string;
+  tavilyApiKey: string;
+  maxResults: number;
+}
+
+export interface PublicWebSearchSettings {
+  defaultProvider: WebSearchProviderId;
+  searxngUrl: string;
+  braveApiKey: '';
+  tavilyApiKey: '';
+  hasBraveApiKey: boolean;
+  braveApiKeyMasked: string;
+  hasTavilyApiKey: boolean;
+  tavilyApiKeyMasked: string;
+  maxResults: number;
+}
+
+export const DEFAULT_WEB_SEARCH_SETTINGS: WebSearchSettings = {
+  defaultProvider: 'auto',
+  searxngUrl: '',
+  braveApiKey: '',
+  tavilyApiKey: '',
+  maxResults: 6,
+};
+
+export function isWebSearchMode(value: unknown): value is WebSearchMode {
+  return value === 'off' || value === 'auto' || value === 'on';
+}
+
+export function isWebSearchProviderId(value: unknown): value is WebSearchProviderId {
+  return value === 'auto' || value === 'searxng' || value === 'brave' || value === 'tavily' || value === 'duckduckgo';
+}
+
+export function clampWebSearchMaxResults(value: unknown, fallback = DEFAULT_WEB_SEARCH_SETTINGS.maxResults): number {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : Number.NaN;
+  if (!Number.isFinite(n)) return Math.max(1, Math.min(12, Math.floor(fallback)));
+  return Math.max(1, Math.min(12, Math.floor(n)));
 }
 
 export interface LiveAgentLoopResult {

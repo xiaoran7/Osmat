@@ -33,6 +33,24 @@ const COPY_PATH: i32 = 4;
 const COPY_TEXT: i32 = 5;
 const REVEAL: i32 = 6;
 
+fn strip_leading_slash_windows_drive(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 4
+        && matches!(bytes[0], b'/' | b'\\')
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && matches!(bytes[3], b'/' | b'\\')
+    {
+        &raw[1..]
+    } else {
+        raw
+    }
+}
+
+fn normalize_local_file_path(raw: &str) -> String {
+    strip_leading_slash_windows_drive(raw).replace('/', "\\")
+}
+
 fn local_file_path(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     bytes.len() > 3
@@ -460,6 +478,7 @@ pub async fn osmat_file_link(
     menu: bool,
     en: bool,
 ) -> Result<Option<String>, String> {
+    let path = normalize_local_file_path(&path);
     if !local_file_path(&path) {
         return Err("path".into());
     }

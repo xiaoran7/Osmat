@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import type { PersistentChatSession, SessionGroup } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import type { OsmatProductStore } from '../types/product';
-import { isImeComposingEvent, useMenuPopoverKeyboard } from '../utils/useAccessibleOverlay';
+import { isImeComposingEvent } from '../utils/useAccessibleOverlay';
 import { IconMoreHorizontal } from './Icons';
-import { BottomSheet, registerOverlayBackHandler } from './Primitives';
-import { SessionMoveToGroupMenu } from './SidebarGroupSection';
+import { BottomSheet } from './Primitives';
+import { SessionMoveToGroupMenu, useSidebarMenu } from './SidebarGroupSection';
 
 export type LocalSessionStoreActions = Pick<
   OsmatProductStore,
@@ -69,19 +69,18 @@ export function LocalSessionActions({
   onRename,
   onFork,
   groups,
+  currentGroupId,
   onMoveToGroup,
   onCreateGroup,
 }: SessionProps & {
   onRename: () => void;
   onFork?: () => void;
   groups?: readonly SessionGroup[];
+  currentGroupId?: string | null;
   onMoveToGroup?: (groupId: string | null) => void;
   onCreateGroup?: () => void;
 }) {
   const { locale, t } = useI18n();
-  const menu = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const popoverRef = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -110,36 +109,15 @@ export function LocalSessionActions({
   const triggerLabel = isEn
     ? (title ? `More actions for ${title}` : 'More session actions')
     : (title ? `${title} 的更多操作` : '更多会话操作');
-  const { closeAndRestoreFocus, menuProps } = useMenuPopoverKeyboard({
-    open,
-    menuRef: popoverRef,
-    triggerRef,
-    onClose: closeMenu,
-    ariaLabel: triggerLabel,
-  });
-  useEffect(() => {
-    if (!open) return;
-    const outside = (event: PointerEvent) => {
-      if (!menu.current?.contains(event.target as Node)) closeMenu();
-    };
-    const unregister = registerOverlayBackHandler(closeAndRestoreFocus);
-    document.addEventListener('pointerdown', outside);
-    const popup = popoverRef.current ?? menu.current?.querySelector<HTMLElement>('.session-menu-popover');
-    const tree = menu.current?.closest('nav');
-    if (popup && tree && popup.getBoundingClientRect().bottom > tree.getBoundingClientRect().bottom) {
-      popup.style.top = 'auto';
-      popup.style.bottom = '100%';
-    }
-    return () => { unregister(); document.removeEventListener('pointerdown', outside); };
-  }, [open, closeMenu, closeAndRestoreFocus]);
+  const { triggerRef, renderMenu, closeAndRestoreFocus } = useSidebarMenu(open, closeMenu, triggerLabel);
   return (
-    <div ref={menu} className="ah-tree-trailing">
+    <div className="ah-tree-trailing">
       <button ref={triggerRef} type="button" className="ah-tree-copy-btn" aria-label={triggerLabel} aria-expanded={open}
         aria-haspopup="menu" onClick={() => setOpen(previous => !previous)}>
         <IconMoreHorizontal size={15} />
       </button>
-      {open ? (
-        <div ref={popoverRef} className="session-menu-popover" {...menuProps} onClick={closeMenu}>
+      {open ? renderMenu(
+        <>
           <button type="button" role="menuitem" className="session-menu-item"
             onClick={event => { event?.stopPropagation?.(); closeMenu(); onRename(); }}>
             {t.rename}
@@ -154,6 +132,16 @@ export function LocalSessionActions({
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.togglePinSession(id); }}>
             {session.pinned ? t.unpinChat : t.pinChat}
           </button>
+          {onMoveToGroup ? (
+            <SessionMoveToGroupMenu
+              groups={groups ?? []}
+              currentGroupId={currentGroupId !== undefined ? currentGroupId : session.groupId}
+              isEn={locale === 'en'}
+              onMoveToGroup={onMoveToGroup}
+              onCreateGroup={onCreateGroup}
+              onAfterSelect={closeAndRestoreFocus}
+            />
+          ) : null}
           <button type="button" role="menuitem" className="session-menu-item"
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSessionMarkdown(id); }}>
             {t.exportMd}
@@ -166,16 +154,6 @@ export function LocalSessionActions({
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSession?.(id, 'copy-markdown'); }}>
             {t.copyAsMarkdown}
           </button>
-          {onMoveToGroup ? (
-            <SessionMoveToGroupMenu
-              groups={groups ?? []}
-              currentGroupId={session.groupId}
-              isEn={locale === 'en'}
-              onMoveToGroup={onMoveToGroup}
-              onCreateGroup={onCreateGroup}
-              onAfterSelect={closeAndRestoreFocus}
-            />
-          ) : null}
           <button type="button" role="menuitem" className="session-menu-item"
             onClick={event => { event?.stopPropagation?.(); closeAndRestoreFocus(); void store.exportSession?.(id, 'html'); }}>
             {t.exportHtml}
@@ -196,7 +174,7 @@ export function LocalSessionActions({
             onClick={event => { event?.stopPropagation?.(); closeMenu(); setConfirmDeleteOpen(true); }}>
             {t.deleteChat}
           </button>
-        </div>
+        </>
       ) : null}
       <BottomSheet
         open={confirmDeleteOpen}

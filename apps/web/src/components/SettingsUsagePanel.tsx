@@ -9,11 +9,12 @@ import { useI18n } from '../i18n/messages';
 import { useResolvedHostPluginRegistry, type HostPluginRegistry } from '../plugins';
 import { formatCompactTokens } from '../lib/agenthubRemoteClient';
 import { formatOptionalUsd } from '../lib/usageCost';
-import { getLocalUsageAggregate } from '../state/ephemeralStores';
+import { getSessionReportedRunCount, useLocalUsageAggregate, useSessionRunUsage } from '../state/ephemeralStores';
 import { knownSessionEntryCount } from '../state/productSessionTree';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
+import { useSettingsSubViewFocus } from '../utils/useSettingsSubViewFocus';
 import { IconBarChart, IconChat, IconPlugins } from './Icons';
 import { SettingsDivider, SettingsInfoRow, SettingsNavRow, SettingsSection } from './Primitives';
 import { formatHostSummary } from './SettingsConnectionPanel';
@@ -30,11 +31,43 @@ export interface SettingsUsagePanelProps {
   magpiePlugin?: MagpiePluginStore;
   magpieAvailable?: boolean;
   pluginRegistry?: HostPluginRegistry;
+  settingsOpen?: boolean;
   subView: UsageSubView;
   onNavigate: (view: UsageSubView) => void;
   onOpenPlatformLogin?: () => void;
   onOpenMagpieConfig?: () => void;
   onOpenPluginConfig?: (pluginId: string) => void;
+}
+
+interface LocalUsageMetricsSummary {
+  totalTokens: number;
+  runCount: number;
+  reportedRunCount: number;
+  hasUnreportedRuns: boolean;
+  hasUnpricedRuns: boolean;
+  totalCostUsd: number | null;
+}
+
+function formatLocalTokensMetric(metrics: LocalUsageMetricsSummary | undefined, isEn: boolean): string {
+  if (!metrics || metrics.runCount <= 0) return '--';
+  if (metrics.totalTokens > 0) {
+    return `${formatCompactTokens(metrics.totalTokens)}${metrics.hasUnreportedRuns ? (isEn ? ' (partial)' : '（部分）') : ''}`;
+  }
+  if (metrics.reportedRunCount === 0 && metrics.hasUnreportedRuns) {
+    return isEn ? 'Unavailable' : '未提供';
+  }
+  return '--';
+}
+
+function formatLocalCostMetric(metrics: LocalUsageMetricsSummary | undefined, isEn: boolean): string {
+  if (!metrics || metrics.runCount <= 0) return '--';
+  if (metrics.totalCostUsd !== null) {
+    return `${formatOptionalUsd(metrics.totalCostUsd)}${metrics.hasUnpricedRuns ? (isEn ? ' (partial)' : '（部分）') : ''}`;
+  }
+  if (metrics.reportedRunCount === 0 && metrics.hasUnreportedRuns) {
+    return isEn ? 'Unavailable' : '未提供';
+  }
+  return '--';
 }
 
 export function SettingsUsagePanel({
@@ -43,6 +76,7 @@ export function SettingsUsagePanel({
   magpiePlugin,
   magpieAvailable,
   pluginRegistry,
+  settingsOpen = true,
   subView,
   onNavigate,
   onOpenPlatformLogin,
@@ -51,6 +85,13 @@ export function SettingsUsagePanel({
 }: SettingsUsagePanelProps) {
   const { locale, m } = useI18n();
   const isEn = locale === 'en';
+  const localUsage = useLocalUsageAggregate();
+  const activeSessionRunUsage = useSessionRunUsage(store.activeSession?.sessionId);
+  const { containerRef, captureOpener } = useSettingsSubViewFocus({
+    subView,
+    rootView: 'root',
+    settingsOpen,
+  });
   const registry = useResolvedHostPluginRegistry({
     pluginRegistry,
     connectionMode: store.connectionMode,
@@ -75,7 +116,7 @@ export function SettingsUsagePanel({
 
   if (subView === 'workstations') {
     return (
-      <div className="settings-pane-stack">
+      <div ref={containerRef} tabIndex={-1} className="settings-pane-stack">
         {!agentHubConnected ? (
           <SettingsSection title={isEn ? 'Platform Account Required' : '需要先登录统一平台账号'}>
             <div className="settings-inline-pad settings-inline-form">
@@ -97,7 +138,7 @@ export function SettingsUsagePanel({
           <SettingsSection title={isEn ? 'Multi-Workstation Analytics' : '多机工作站真实用量'}>
             <div className="settings-inline-pad">
               <Suspense fallback={<div className="osmat-skeleton-card" style={{ height: 220 }} />}>
-                <AgentHubInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={runners} onToast={store.pushToast} />
+                <AgentHubInsightsPanel key={agentHub?.endpointKey ?? 'none'} endpointKey={agentHub?.endpointKey} runners={runners} verifiedLocalRunnerId={agentHub?.verifiedLocalRunnerId} onToast={store.pushToast} />
               </Suspense>
             </div>
           </SettingsSection>
@@ -113,7 +154,7 @@ export function SettingsUsagePanel({
 
   if (activeUsagePlugin?.usage) {
     return (
-      <div className="settings-pane-stack">
+      <div ref={containerRef} tabIndex={-1} className="settings-pane-stack">
         {activeUsagePlugin.usage.render({
           isEn,
           onOpenPluginConfig: (pluginId) => {
@@ -131,13 +172,24 @@ export function SettingsUsagePanel({
   if (subView === 'local') {
     const archivedCount = store.sessions.filter((s) => s.archived).length;
     const totalCheckpoints = store.checkpoints.length;
-    const localUsage = getLocalUsageAggregate();
-    const localTokensValue = localUsage.totalTokens > 0 ? formatCompactTokens(localUsage.totalTokens) : '--';
-    const localCostValue = localUsage.totalCostUsd !== null
-      ? `${formatOptionalUsd(localUsage.totalCostUsd)}${localUsage.hasUnpricedRuns ? (isEn ? ' (partial)' : '（部分）') : ''}`
-      : '--';
+    const activeSessionCumulative = activeSessionRunUsage?.sessionUsage;
+    const activeReportedRunCount = getSessionReportedRunCount(store.activeSession?.sessionId);
+    const activeSessionMetrics: LocalUsageMetricsSummary | undefined = activeSessionCumulative
+      ? {
+          totalTokens: activeSessionCumulative.inputTokens + activeSessionCumulative.outputTokens,
+          runCount: activeSessionCumulative.runCount,
+          reportedRunCount: activeReportedRunCount,
+          hasUnreportedRuns: activeReportedRunCount < activeSessionCumulative.runCount,
+          hasUnpricedRuns: activeSessionCumulative.hasUnpricedRuns,
+          totalCostUsd: activeSessionCumulative.totalCostUsd,
+        }
+      : undefined;
+    const activeTokensValue = formatLocalTokensMetric(activeSessionMetrics, isEn);
+    const activeCostValue = formatLocalCostMetric(activeSessionMetrics, isEn);
+    const workspaceTokensValue = formatLocalTokensMetric(localUsage, isEn);
+    const workspaceCostValue = formatLocalCostMetric(localUsage, isEn);
     return (
-      <div className="settings-pane-stack">
+      <div ref={containerRef} tabIndex={-1} className="settings-pane-stack">
         <SettingsSection title={isEn ? 'Local Workspace Summary' : '本机会话与上下文概览'}>
           <SettingsInfoRow title={isEn ? 'Active Local Sessions' : '活跃本机会话'} value={String(localSessions.length)} />
           <SettingsDivider />
@@ -150,13 +202,23 @@ export function SettingsUsagePanel({
           <SettingsInfoRow title={isEn ? 'Available Models' : '可用模型数'} value={String(store.models.length)} />
           <SettingsDivider />
           <SettingsInfoRow
-            title={isEn ? 'Current Session Tokens (In-Memory)' : '本次会话 Token（内存统计）'}
-            value={localTokensValue}
+            title={isEn ? 'Active Session Tokens (In-Memory)' : '当前会话 Token（内存统计）'}
+            value={activeTokensValue}
           />
           <SettingsDivider />
           <SettingsInfoRow
-            title={isEn ? 'Current Session Est. Spend (In-Memory)' : '本次会话预估费用（内存统计）'}
-            value={localCostValue}
+            title={isEn ? 'Active Session Est. Spend (In-Memory)' : '当前会话预估费用（内存统计）'}
+            value={activeCostValue}
+          />
+          <SettingsDivider />
+          <SettingsInfoRow
+            title={isEn ? 'Workspace Tokens (In-Memory)' : '工作区累计 Token（内存统计）'}
+            value={workspaceTokensValue}
+          />
+          <SettingsDivider />
+          <SettingsInfoRow
+            title={isEn ? 'Workspace Est. Spend (In-Memory)' : '工作区预估费用（内存统计）'}
+            value={workspaceCostValue}
           />
         </SettingsSection>
       </div>
@@ -164,7 +226,7 @@ export function SettingsUsagePanel({
   }
 
   return (
-    <div className="settings-pane-stack">
+    <div ref={containerRef} tabIndex={-1} className="settings-pane-stack">
       <SettingsSection title={isEn ? 'Usage Overview' : '实时概览'}>
         <div className="settings-inline-pad">
           <div className="settings-usage-metrics">
@@ -195,7 +257,10 @@ export function SettingsUsagePanel({
               : (isEn ? 'Sign In' : '待登录')
           }
           badgeTone={agentHubConnected ? 'ok' : 'muted'}
-          onClick={() => onNavigate('workstations')}
+          onClick={() => {
+            captureOpener();
+            onNavigate('workstations');
+          }}
         />
         {usagePlugins.map((plugin) => {
           const usageSlot = plugin.manifest.uiSlots?.find((s) => s.slot === 'usage');
@@ -225,6 +290,7 @@ export function SettingsUsagePanel({
                     if (onOpenPluginConfig) return onOpenPluginConfig(plugin.id);
                     if (plugin.id === 'magpie' && onOpenMagpieConfig) return onOpenMagpieConfig();
                   }
+                  captureOpener();
                   onNavigate(plugin.id);
                 }}
               />
@@ -237,7 +303,10 @@ export function SettingsUsagePanel({
           title={isEn ? 'Local Osmat Activity' : '本机 Osmat 会话统计'}
           detail={isEn ? 'Local conversations, timeline entries, checkpoints & models' : '查看本机对话数量、历史条目、检查点与已配置模型'}
           value={isEn ? `${localSessions.length} chats` : `${localSessions.length} 个会话`}
-          onClick={() => onNavigate('local')}
+          onClick={() => {
+            captureOpener();
+            onNavigate('local');
+          }}
         />
         <SettingsDivider />
         <SettingsInfoRow

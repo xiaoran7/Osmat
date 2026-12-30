@@ -19,9 +19,12 @@ import {
   IconCopy,
   IconFileText,
   IconFolder,
+  IconGlobe,
   IconKeyboard,
   IconSliders,
 } from './Icons';
+import { SettingsWebSearchPanel } from './SettingsWebSearchPanel';
+import { formatWebSearchProviderLabel, normalizePublicWebSearchSettings } from '../state/webSearchSettings';
 import {
   SegmentedControl,
   SettingsDivider,
@@ -38,7 +41,7 @@ const PromptSkillsMemoryPage = lazy(() =>
   import('./PromptSkillsMemoryPage').then((m) => ({ default: m.PromptSkillsMemoryPage })),
 );
 
-type ChatSubView = 'main' | 'skills' | 'osmat-home' | 'display';
+export type ChatSubView = 'main' | 'skills' | 'osmat-home' | 'display' | 'web-search';
 
 export function SettingsChatPanel({
   store,
@@ -48,6 +51,8 @@ export function SettingsChatPanel({
   isMobile = false,
   draftEndpoint,
   onOpenShortcuts,
+  initialSubView,
+  initialSubViewSeq = 0,
 }: {
   store: OsmatProductStore;
   prefs: OsmatUiPreferences;
@@ -56,6 +61,8 @@ export function SettingsChatPanel({
   isMobile?: boolean;
   draftEndpoint?: string;
   onOpenShortcuts?: () => void;
+  initialSubView?: ChatSubView;
+  initialSubViewSeq?: number;
 }) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
@@ -71,6 +78,12 @@ export function SettingsChatPanel({
   useEffect(() => {
     setInstructionDraft(store.settings.startInstruction || '');
   }, [store.settings.startInstruction]);
+
+  useEffect(() => {
+    if (initialSubView && initialSubViewSeq > 0) {
+      setSubView(initialSubView === 'web-search' && isPlatformGateway ? 'main' : initialSubView);
+    }
+  }, [initialSubView, initialSubViewSeq, isPlatformGateway]);
 
   useEffect(() => {
     if (!settingsOpen && subView !== 'main') setSubView('main');
@@ -108,6 +121,10 @@ export function SettingsChatPanel({
       setOpeningDir(false);
     }
   };
+
+  if (subView === 'web-search' && !isPlatformGateway) {
+    return <SettingsWebSearchPanel store={store} onBack={() => setSubView('main')} containerRef={containerRef} />;
+  }
 
   if (subView === 'skills') {
     return (
@@ -258,7 +275,7 @@ export function SettingsChatPanel({
   ].filter(Boolean).length;
 
   return (
-    <div ref={containerRef} className="settings-pane-stack">
+    <div ref={containerRef} tabIndex={-1} className="settings-pane-stack">
       <SettingsSection title={isEn ? 'Thinking & Tool Activity' : '思考过程与工具调用'}>
         <SettingsSwitchRow
           title={t.rowShowReasoning}
@@ -360,10 +377,18 @@ export function SettingsChatPanel({
         {!isPlatformGateway ? (
           <>
             <SettingsNavRow
+              icon={<IconGlobe size={15} />}
+              title={isEn ? 'Web Search' : '联网搜索'}
+              detail={isEn ? 'Default search engine, SearXNG endpoint and Brave/Tavily API keys' : '默认搜索源、SearXNG 实例地址与 Brave / Tavily API 密钥'}
+              value={formatWebSearchProviderLabel(normalizePublicWebSearchSettings(store.settings.webSearch).defaultProvider, isEn)}
+              onClick={() => { captureOpener(); setSubView('web-search'); }}
+            />
+            <SettingsDivider />
+            <SettingsNavRow
               icon={<IconFileText size={15} />}
               title={isEn ? 'Skills & Tools' : '技能与工具'}
               detail={store.connectionMode === 'server-hub' || store.connectionMode === 'android-standalone'
-                ? (isEn ? 'Manage skills, tools and workspace memory' : '管理技能、工具范围、工作区记忆和自动梦游')
+                ? (isEn ? 'Manage skills, tools and workspace memory' : '管理技能、工具范围、工作区记忆和自动整理记忆')
                 : (isEn ? 'Manage skills and inspect their registered tool descriptions' : '管理可用技能，点击可查看对应工具与描述')}
               value={isEn ? `${enabledSkills} enabled` : `${enabledSkills} 项启用`}
               onClick={() => { captureOpener(); setSubView('skills'); }}

@@ -131,6 +131,7 @@ interface MagpieDiscoveryCacheEntry {
 interface MagpieDiscoveryCacheState {
   epoch: number;
   globalEpoch: number;
+  keyEpochs: Map<string, number>;
   cache: Map<string, MagpieDiscoveryCacheEntry>;
   inFlight: Map<string, Promise<MagpieDiscoveryOutcome>>;
 }
@@ -180,11 +181,18 @@ function extractNextDiscoveryCursor(
 function getMagpieDiscoveryCacheState(store: OsmatHubStore): MagpieDiscoveryCacheState {
   let state = magpieDiscoveryCacheStates.get(store);
   if (!state) {
-    state = { epoch: 0, globalEpoch: globalMagpieDiscoveryEpoch, cache: new Map(), inFlight: new Map() };
+    state = {
+      epoch: 0,
+      globalEpoch: globalMagpieDiscoveryEpoch,
+      keyEpochs: new Map(),
+      cache: new Map(),
+      inFlight: new Map(),
+    };
     magpieDiscoveryCacheStates.set(store, state);
   } else if (state.globalEpoch !== globalMagpieDiscoveryEpoch) {
     state.globalEpoch = globalMagpieDiscoveryEpoch;
     state.epoch += 1;
+    state.keyEpochs.clear();
     state.cache.clear();
     state.inFlight.clear();
   }
@@ -223,6 +231,7 @@ export function invalidateMagpieDiscoveryCache(
     const state = magpieDiscoveryCacheStates.get(store);
     if (!state) return;
     state.epoch += 1;
+    state.keyEpochs.clear();
     state.inFlight.clear();
     if (options?.preserveStale) {
       for (const entry of state.cache.values()) {
@@ -243,6 +252,7 @@ export async function discoverMagpieModelsReadOnly(
   fetchImpl?: typeof fetch,
   cacheOptions?: {
     useCache?: boolean;
+    bypassCache?: boolean;
     allowStale?: boolean;
     timeoutMs?: number;
     extraHeaders?: Record<string, string>;
@@ -286,7 +296,8 @@ export async function discoverMagpieModelsReadOnly(
   const isAnthropicNative = isAnthropicEndpointBase(magpieBase);
   const explicitKey = (configuredApiKey ?? '').replace(/[\r\n]+/g, '').trim();
   const isDefaultFetch = fetchImpl === undefined || fetchImpl === fetch;
-  const useCache = cacheOptions?.useCache !== false && isDefaultFetch;
+  const bypassCache = Boolean(cacheOptions?.bypassCache);
+  const useCache = cacheOptions?.useCache !== false && !bypassCache && isDefaultFetch;
   const allowStale = Boolean(cacheOptions?.allowStale);
   const timeoutMs = cacheOptions?.timeoutMs ?? 3_500;
   const adapterHeaders = cacheOptions?.gatewayAdapter?.buildRequestHeaders?.({
@@ -403,6 +414,7 @@ export async function discoverMagpieModelsReadOnly(
 
         const pageModels = parseDiscoveredModelsPayload(rawList, {
           isGeminiEndpoint: isGeminiNative,
+          isAnthropicEndpoint: isAnthropicNative,
           tierOverrides: diyProfile.tierOverrides,
           builtinCatalog: defaultCatalog,
           gatewayAdapter: cacheOptions?.gatewayAdapter,
@@ -462,10 +474,16 @@ export async function discoverMagpieModelsReadOnly(
     cacheState: MagpieDiscoveryCacheState,
     result: MagpieDiscoveryOutcome,
     capturedEpoch: number,
+    capturedKeyEpoch: number,
     capturedGlobalEpoch: number,
     evictOnFailure = false,
   ): MagpieDiscoveryOutcome => {
-    if (capturedEpoch === cacheState.epoch && capturedGlobalEpoch === globalMagpieDiscoveryEpoch) {
+    const currentKeyEpoch = cacheState.keyEpochs.get(cacheKey) ?? 0;
+    if (
+      capturedEpoch === cacheState.epoch &&
+      capturedKeyEpoch === currentKeyEpoch &&
+      capturedGlobalEpoch === globalMagpieDiscoveryEpoch
+    ) {
       if (result.connected) {
         const now = Date.now();
         cacheState.cache.set(cacheKey, {
@@ -490,9 +508,10 @@ export async function discoverMagpieModelsReadOnly(
     const existing = cacheState.inFlight.get(flightKey);
     if (existing) return existing;
     const capturedEpoch = cacheState.epoch;
+    const capturedKeyEpoch = cacheState.keyEpochs.get(cacheKey) ?? 0;
     const capturedGlobalEpoch = globalMagpieDiscoveryEpoch;
     const promise = runProbe(probeTimeoutMs)
-      .then((result) => storeCacheResult(cacheState, result, capturedEpoch, capturedGlobalEpoch))
+      .then((result) => storeCacheResult(cacheState, result, capturedEpoch, capturedKeyEpoch, capturedGlobalEpoch))
       .finally(() => {
         if (cacheState.inFlight.get(flightKey) === promise) {
           cacheState.inFlight.delete(flightKey);
@@ -502,6 +521,9 @@ export async function discoverMagpieModelsReadOnly(
     return promise;
   };
 
+  if (bypassCache) {
+    return runProbe();
+  }
   if (useCache) {
     const cacheState = getMagpieDiscoveryCacheState(store);
     const now = Date.now();
@@ -515,11 +537,22 @@ export async function discoverMagpieModelsReadOnly(
   }
   if (isDefaultFetch && cacheOptions?.useCache === false) {
     const cacheState = getMagpieDiscoveryCacheState(store);
-    cacheState.epoch += 1;
-    cacheState.inFlight.clear();
+    const nextKeyEpoch = (cacheState.keyEpochs.get(cacheKey) ?? 0) + 1;
+    cacheState.keyEpochs.set(cacheKey, nextKeyEpoch);
+    if (cacheState.keyEpochs.size > 64) {
+      const oldestKey = cacheState.keyEpochs.keys().next().value;
+      if (oldestKey !== undefined && oldestKey !== cacheKey) {
+        cacheState.keyEpochs.delete(oldestKey);
+      }
+    }
+    for (const flightKey of cacheState.inFlight.keys()) {
+      if (flightKey.startsWith(`${cacheKey}|`)) {
+        cacheState.inFlight.delete(flightKey);
+      }
+    }
     const capturedEpoch = cacheState.epoch;
     const capturedGlobalEpoch = globalMagpieDiscoveryEpoch;
-    return storeCacheResult(cacheState, await runProbe(), capturedEpoch, capturedGlobalEpoch, true);
+    return storeCacheResult(cacheState, await runProbe(), capturedEpoch, nextKeyEpoch, capturedGlobalEpoch, true);
   }
   return runProbe();
 }
@@ -585,14 +618,19 @@ export async function resolveModelDescriptor(params: {
       return builtin ? backfillModelDescriptorFromBuiltin(liveHit, builtin) : liveHit;
     }
   }
+  const effectiveBase = resolveEffectiveUpstreamBase(params.upstreamBaseUrl);
   if (builtin) {
     return {
       ...builtin,
       id: params.requestedModelId,
-      preferredWireApi: resolveFallbackWireApi(builtin, resolveEffectiveUpstreamBase(params.upstreamBaseUrl), discovered),
+      preferredWireApi: resolveFallbackWireApi(builtin, effectiveBase, discovered),
     };
   }
-  const base = classifyModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);
+  const classified = classifyModel({ id: params.requestedModelId }, diy.tierOverrides[params.requestedModelId]);
+  const base: ModelDescriptor = {
+    ...classified,
+    preferredWireApi: resolveFallbackWireApi(classified, effectiveBase, discovered),
+  };
   return params.gatewayAdapter?.enrichModelDescriptor?.(base) ?? base;
 }
 

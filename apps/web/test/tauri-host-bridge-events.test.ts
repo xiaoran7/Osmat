@@ -26,6 +26,7 @@ import {
   OSMAT_WINDOW_ZOOM_EVENT,
   broadcastDesktopMaximized,
   handleDesktopDragMouseDown,
+  resolveActiveCaptionPayload,
   useDesktopWindowMaximized,
   useTauriDesktopLifecycle,
 } from '../src/utils/tauriHostBridge';
@@ -399,5 +400,185 @@ describe('tauriHostBridge host DPI, zoom, and maximize events', () => {
       topBarHeight: 52,
       rects: [{ x: 900, y: 8, width: 32, height: 32 }],
     });
+  });
+
+  it('suppresses caption payload for .ws-sheet-backdrop and .osmat-lazy-modal-backdrop and restores on removal', () => {
+    const { win } = createWindowHarness(1);
+    const { doc, topbar } = createCaptionDocumentHarness();
+    const activeSelectors = new Set<string>();
+    doc.querySelector = (selector: string) => {
+      if (selector === '.remote-main > header' || selector === '.topbar') return topbar;
+      const parts = selector.split(',').map((part) => part.trim());
+      if (parts.some((part) => activeSelectors.has(part))) {
+        return { nodeName: 'DIV' } as never;
+      }
+      return null;
+    };
+
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+
+    const normalPayload = {
+      barHeight: 52,
+      interactiveRects: [{ x: 900, y: 8, width: 32, height: 32 }],
+    };
+
+    expect(resolveActiveCaptionPayload(topbar as unknown as HTMLElement)).toEqual(normalPayload);
+
+    for (const overlaySelector of ['.ws-sheet-backdrop', '.osmat-lazy-modal-backdrop']) {
+      activeSelectors.add(overlaySelector);
+      expect(resolveActiveCaptionPayload(topbar as unknown as HTMLElement)).toEqual({
+        barHeight: 0,
+        interactiveRects: [],
+      });
+
+      activeSelectors.delete(overlaySelector);
+      expect(resolveActiveCaptionPayload(topbar as unknown as HTMLElement)).toEqual(normalPayload);
+    }
+
+    // Non-suppressing backdrops and closed overlays must keep normal caption rects
+    for (const ignored of ['.osmat-dynamic-backdrop', '.dovet-drop-overlay', 'dialog', '.remote-drawer-backdrop']) {
+      activeSelectors.add(ignored);
+    }
+    expect(resolveActiveCaptionPayload(topbar as unknown as HTMLElement)).toEqual(normalPayload);
+  });
+
+  it('re-syncs caption hit rects via bodyObserver when .ws-sheet-backdrop or .osmat-lazy-modal-backdrop mounts and unmounts (direct and wrapped)', () => {
+    const { win, invoke, flushRaf } = createWindowHarness(1);
+    const { doc, topbar } = createCaptionDocumentHarness();
+    const activeSelectors = new Set<string>();
+    doc.querySelector = (selector: string) => {
+      if (selector === '.remote-main > header' || selector === '.topbar') return topbar;
+      const parts = selector.split(',').map((part) => part.trim());
+      if (parts.some((part) => activeSelectors.has(part))) {
+        return { nodeName: 'DIV' } as never;
+      }
+      return null;
+    };
+
+    const observerCallbacks: Array<{ target: unknown; cb: MutationCallback }> = [];
+    (globalThis as { window?: unknown }).window = win;
+    (globalThis as { document?: unknown }).document = doc;
+    (globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    (globalThis as { MutationObserver?: unknown }).MutationObserver = class {
+      private readonly cb: MutationCallback;
+      constructor(cb: MutationCallback) {
+        this.cb = cb;
+      }
+      observe(target: unknown) {
+        observerCallbacks.push({ target, cb: this.cb });
+      }
+      disconnect() {}
+    };
+
+    useTauriDesktopLifecycle('default');
+    const bodyObs = observerCallbacks.find((entry) => entry.target === doc.body);
+    expect(bodyObs).toBeDefined();
+
+    const captionCalls = () =>
+      invoke.mock.calls.filter(([cmd]) => cmd === 'osmat_update_caption_hit_rects');
+    const normalRects = {
+      topBarHeight: 52,
+      rects: [{ x: 900, y: 8, width: 32, height: 32 }],
+    };
+
+    expect(captionCalls()).toHaveLength(1);
+    expect(captionCalls()[0]?.[1]).toEqual(normalRects);
+
+    const makeDirectNode = (cls: string) => ({
+      nodeType: 1,
+      nodeName: 'DIV',
+      tagName: 'DIV',
+      firstElementChild: null,
+      classList: { contains: (name: string) => name === cls },
+      querySelector: () => null,
+    });
+
+    const makeWrappedNode = (cls: string) => {
+      const child = makeDirectNode(cls);
+      return {
+        nodeType: 1,
+        nodeName: 'DIV',
+        tagName: 'DIV',
+        firstElementChild: child,
+        classList: { contains: () => false },
+        querySelector: (selector: string) =>
+          selector.split(',').map((part) => part.trim()).includes(`.${cls}`) ? child : null,
+      };
+    };
+
+    let expectedCount = 1;
+    for (const cls of ['ws-sheet-backdrop', 'osmat-lazy-modal-backdrop']) {
+      for (const node of [makeDirectNode(cls), makeWrappedNode(cls)]) {
+        activeSelectors.add(`.${cls}`);
+        bodyObs!.cb(
+          [{
+            type: 'childList',
+            target: doc.body,
+            addedNodes: [node],
+            removedNodes: [],
+          } as unknown as MutationRecord],
+          {} as MutationObserver,
+        );
+        flushRaf();
+        expectedCount += 1;
+        expect(captionCalls()).toHaveLength(expectedCount);
+        expect(captionCalls()[expectedCount - 1]?.[1]).toEqual({ topBarHeight: 0, rects: [] });
+
+        activeSelectors.delete(`.${cls}`);
+        bodyObs!.cb(
+          [{
+            type: 'childList',
+            target: doc.body,
+            addedNodes: [],
+            removedNodes: [node],
+          } as unknown as MutationRecord],
+          {} as MutationObserver,
+        );
+        flushRaf();
+        expectedCount += 1;
+        expect(captionCalls()).toHaveLength(expectedCount);
+        expect(captionCalls()[expectedCount - 1]?.[1]).toEqual(normalRects);
+      }
+    }
+
+    // Preserve overlayActive guard when unmounting nested modal inside .remote-md-content / .ah-timeline-list
+    const timelineTarget = {
+      nodeType: 1,
+      closest: (sel: string) => (sel.includes('.ah-timeline-list') ? {} : null),
+    };
+    const nestedModalWrapper = makeWrappedNode('osmat-lazy-modal-backdrop');
+    activeSelectors.add('.osmat-lazy-modal-backdrop');
+    bodyObs!.cb(
+      [{
+        type: 'childList',
+        target: doc.body,
+        addedNodes: [nestedModalWrapper],
+        removedNodes: [],
+      } as unknown as MutationRecord],
+      {} as MutationObserver,
+    );
+    flushRaf();
+    expectedCount += 1;
+    expect(captionCalls()).toHaveLength(expectedCount);
+    expect(captionCalls()[expectedCount - 1]?.[1]).toEqual({ topBarHeight: 0, rects: [] });
+
+    activeSelectors.delete('.osmat-lazy-modal-backdrop');
+    bodyObs!.cb(
+      [{
+        type: 'childList',
+        target: timelineTarget,
+        addedNodes: [],
+        removedNodes: [nestedModalWrapper],
+      } as unknown as MutationRecord],
+      {} as MutationObserver,
+    );
+    flushRaf();
+    expectedCount += 1;
+    expect(captionCalls()).toHaveLength(expectedCount);
+    expect(captionCalls()[expectedCount - 1]?.[1]).toEqual(normalRects);
   });
 });

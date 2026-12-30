@@ -93,7 +93,7 @@ export function ContextCollabPanel({
   const [creating, setCreating] = useState<boolean>(false);
   const [mergingId, setMergingId] = useState<string | null>(null);
   const [decisionDraft, setDecisionDraft] = useState<string>('');
-  const [slotDiffs, setSlotDiffs] = useState<Record<string, WorktreeSlotDiffPayload | 'loading'>>({});
+  const [slotDiffs, setSlotDiffs] = useState<Record<string, WorktreeSlotDiffPayload | 'loading' | { error: string }>>({});
   const [liveConflictIntents, setLiveConflictIntents] = useState<Record<string, WorktreeConflictIntent[]>>({});
   const [pendingDiscardSlot, setPendingDiscardSlot] = useState<WorktreeSlotRecord | null>(null);
 
@@ -275,18 +275,24 @@ export function ContextCollabPanel({
   const loadSlotDiff = async (slotId: string) => {
     if (slotDiffs[slotId] === 'loading') return;
     setSlotDiffs((prev) => ({ ...prev, [slotId]: 'loading' }));
-    const res = await collabFetchJson<{ ok: boolean; diff?: WorktreeSlotDiffPayload }>(
-      `/v1/collab/slots/${encodeURIComponent(slotId)}/diff`,
-      { method: 'GET' },
-    );
-    if (res.ok && res.data?.diff) {
-      setSlotDiffs((prev) => ({ ...prev, [slotId]: res.data!.diff! }));
-    } else {
-      setSlotDiffs((prev) => {
-        const next = { ...prev };
-        delete next[slotId];
-        return next;
-      });
+    try {
+      const res = await collabFetchJson<{ ok: boolean; diff?: WorktreeSlotDiffPayload; error?: string; message?: string }>(
+        `/v1/collab/slots/${encodeURIComponent(slotId)}/diff`,
+        { method: 'GET' },
+      );
+      if (res.ok && res.data?.diff) {
+        setSlotDiffs((prev) => ({ ...prev, [slotId]: res.data!.diff! }));
+      } else {
+        setSlotDiffs((prev) => ({
+          ...prev,
+          [slotId]: { error: res.data?.message || res.data?.error || t.collabRequestFailed },
+        }));
+      }
+    } catch (err) {
+      setSlotDiffs((prev) => ({
+        ...prev,
+        [slotId]: { error: err instanceof Error ? err.message : t.collabRequestFailed },
+      }));
     }
   };
 
@@ -563,7 +569,7 @@ export function ContextCollabPanel({
                 <details
                   className="ctx-collab-details"
                   onToggle={(e) => {
-                    if ((e.currentTarget as HTMLDetailsElement).open && !diffState) {
+                    if ((e.currentTarget as HTMLDetailsElement).open && (!diffState || (typeof diffState === 'object' && 'error' in diffState))) {
                       void loadSlotDiff(slot.slotId);
                     }
                   }}
@@ -575,6 +581,8 @@ export function ContextCollabPanel({
                   <div className="ctx-collab-details-body">
                     {diffState === 'loading' ? (
                       <span className="ctx-muted-meta">{t.collabDiffLoading}</span>
+                    ) : diffState && 'error' in diffState ? (
+                      <p className="ctx-collab-conflict-line">{diffState.error}</p>
                     ) : diffState && diffState.patch ? (
                       <ScrollableCodeRegion className="ctx-diff-pre" aria-label={t.collabDiffPreviewAria}>{diffState.patch.slice(0, 12_000)}</ScrollableCodeRegion>
                     ) : (

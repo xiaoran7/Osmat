@@ -19,12 +19,13 @@ export interface AgentHubQueuedBannerProps {
   queueIndex: number;
   sendingQueued: boolean;
   canSteer: boolean;
+  canFlushQueuedNow?: boolean;
   retryDisabled?: boolean;
   retryDisabledReason?: string;
   onQueueIndexChange?: (index: number) => void;
   onRetryQueued?: () => void;
   onFlushQueuedNow: () => void;
-  onEditQueued: () => void;
+  onEditQueued: () => boolean | Promise<boolean | void> | void;
   onCancelQueued: () => void;
 }
 
@@ -39,6 +40,7 @@ export const AgentHubQueuedBanner = memo(function AgentHubQueuedBanner({
   queueIndex,
   sendingQueued,
   canSteer,
+  canFlushQueuedNow,
   retryDisabled = false,
   retryDisabledReason,
   onQueueIndexChange,
@@ -63,7 +65,8 @@ export const AgentHubQueuedBanner = memo(function AgentHubQueuedBanner({
       : showHeadPaused
         ? (isEn ? 'Head paused' : '队首暂停')
         : undefined;
-  const canGuide = canSteer && !isFailed && !showHeadPaused && !queuedPrompt.trimStart().startsWith('/') && !sendingQueued;
+  const canGuide = canFlushQueuedNow ?? (canSteer && queueIndex === 0 && !isFailed && !showHeadPaused &&
+    queuedState !== 'sending' && !sendingQueued && !queuedPrompt.trimStart().startsWith('/'));
   const retry = isFailed && !isIndeterminate && onRetryQueued;
 
   return (

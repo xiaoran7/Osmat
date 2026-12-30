@@ -31,7 +31,8 @@
   gap: 6px;
 }
 .ah-sb-device-select,
-.ah-sb-agent-select {
+.ah-sb-agent-select,
+.ah-sb-workspace-select {
   flex: 1 1 auto;
   width: 100%;
   min-width: 0;
@@ -56,7 +57,6 @@
 @container conversation-sidebar (max-width: 232px) {
   .ah-sb-controls .cds-select-trigger.cds-select-compact { gap: 3px; padding-inline: 7px; }
   .ah-sb-controls .cds-select-icon-slot { display: none; }
-  .ah-sb-archive-bar .ah-sb-batch-toggle { padding-inline: 6px; }
 }
 
 .ah-sb-search-box {
@@ -190,12 +190,10 @@
   background: var(--remote-selected);
   border-color: color-mix(in oklab, var(--cds-clay) 26%, var(--remote-line));
 }
-.ah-tree-row.has-pending {
-  border-color: var(--danger-border);
-}
-.ah-tree-row:has(.session-menu-popover) { overflow: visible; z-index: 2; }
-.ah-tree-row:has(.session-menu-popover) .ah-tree-copy-btn { opacity: 1; }
+.ah-tree-row .ah-tree-copy-btn[aria-expanded="true"] { opacity: 1; }
 .ah-tree-row-main {
+  touch-action: pan-y;
+  -webkit-touch-callout: none;
   display: flex;
   align-items: center;
   min-height: 28px;
@@ -409,19 +407,7 @@
   gap: 3px;
   flex-shrink: 0;
 }
-.ah-tree-pending-dot {
-  min-width: 17px;
-  height: 17px;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--danger-ink);
-  color: var(--cds-on-danger);
-  font-size: 0.65625rem;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
+.ah-tree-progress { display: flex; cursor: pointer; }
 .ah-tree-copy-btn {
   display: inline-flex;
   align-items: center;
@@ -535,9 +521,8 @@
 }
 .ah-minimal-title-row h2 {
   margin: 0;
-  font-size: 1.25rem;
+  font-size: var(--ui-display-size);
   font-weight: 600;
-  letter-spacing: -0.02em;
   color: var(--remote-ink);
 }
 .ah-minimal-sub {
@@ -599,7 +584,7 @@
 .ah-diff-add { color: var(--remote-green); }
 .ah-diff-del { color: var(--danger-ink); }
 .ah-diff-viewer {
-  max-height: 260px;
+  max-height: calc(14lh + 8px);
   overflow: auto;
   overscroll-behavior: contain;
   border-radius: 9px;
@@ -714,6 +699,7 @@
 .ah-preview-footer {
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
   font-size: .8125rem; color: var(--remote-secondary); padding: 4px 8px;
+  background: var(--remote-surface); border-radius: 12px;
 }
 .ah-tree-subrow.selected { background: var(--cds-clay-soft); font-weight: 600; }
 .ah-tree-subrow:disabled { opacity: 0.55; cursor: default; }
@@ -741,7 +727,7 @@
 }
 .ah-tree-submeta { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
 @media (pointer: coarse) {
-  .ah-tree-copy-btn { width: 34px; height: 34px; opacity: 1; }
-  .ah-tree-row-main { min-height: 34px; }
+  .ah-tree-copy-btn { width: 38px; height: 38px; opacity: 1; }
+  .ah-tree-row-main { min-height: 38px; }
   .ah-tree-sub-toggle, .ah-tree-subrow { min-height: 44px; }
 }

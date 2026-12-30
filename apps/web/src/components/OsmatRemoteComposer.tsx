@@ -1,15 +1,14 @@
-import {
-  Suspense, lazy, memo, useEffect, useLayoutEffect, useMemo, useRef, useState,
-  type FormEvent, type KeyboardEvent as ReactKeyboardEvent,
-} from 'react';
+import { Suspense, lazy, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { supportedReasoningEffort } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { AUTO_APPROVE_CATEGORIES, countEnabledAutoApprove, localComposerPermission } from '../lib/composerPermissions';
 import {
-  buildStrengthItems, buildTargetScopeKey, clearSubmittedComposerText, isWithinLocalImageBudget,
-  resolveComposerGitBadgeState, resolveComposerWorkspaceInfo, resolveRemoteLaunchReservedSlashCommandIds,
-  submitMidRunPrompt, submitRemoteWorkspaceLaunch,
+  buildStrengthItems, buildTargetScopeKey, clearSubmittedComposerText, resolveComposerGitBadgeState,
+  resolveComposerWorkspaceInfo, resolveRemoteLaunchReservedSlashCommandIds, submitMidRunPrompt, submitRemoteWorkspaceLaunch,
 } from '../lib/composerSubmitPreflight';
+import { validateNativeRunPayload } from '../lib/composerAttachmentIntake';
+import { focusAfterQueueEdit } from '../lib/composerQueueEdit';
+import { guardLocalModelSubmitReadiness } from '../lib/quickProviderSetup';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
 import { buildCleanRunnerWorkspaces, formatRemoteAgentDisplayName, normalizeReadableWorkspacePath, resolveRemoteAgentModelOptions } from '../lib/agenthubWorkspaceFormat';
 import { useRemoteComposerPreferences, useRemoteLaunchTarget } from '../state/useRemoteComposerPreferences';
@@ -25,10 +24,11 @@ import { useDraftPersistence, writeSessionDraft } from '../utils/experienceConti
 import { useInterventionFocusHandoff } from '../utils/interventionFocus';
 import { useComboboxAria } from '../utils/useAccessibleOverlay';
 import { canAutoFocusInput, keepComposerButtonTarget, useImeCompositionGuard } from '../utils/useImeCompositionGuard';
+import { useFloatingOverlayMode } from '../utils/useFloatingOverlayMode';
 import { useTextareaAutoResize } from '../utils/useTextareaAutoResize';
 import {
   ComposerApprovalBanner, ComposerDelegateFolderModal, ComposerDocumentTray,
-  ComposerFoldedPill, ComposerImageTray, ComposerQueuedBar, ComposerQuotesTray,
+  ComposerImageTray, ComposerQueuedBar, ComposerQuotesTray,
   resetComposerDraftScopeForTest, syncComposerDraftScope, useOsmatComposerAttachmentIntake,
 } from './ComposerAuxiliaryBars';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
@@ -36,18 +36,18 @@ import { ComposerContextRing } from './ComposerContextRing';
 import { runningSendIntent } from '../lib/sendIntent';
 import { ComposerModelControl } from './ComposerEffortOptions';
 import { ComposerModelList } from './ComposerModelPopover';
-import { MultiModelSelectedBar, MultiModelTargetPicker, resolveEffectiveCompareTargets, submitLocalOrComparePrompt } from './MultiModelTargetPicker';
+import { MultiModelSelectedBar, MultiModelTargetPicker, resolveEffectiveCompareTargets, resolveLocalSubmissionTargets, submitLocalOrComparePrompt, updateCompareSelectionAndDraft } from './MultiModelTargetPicker';
 import { ComposerRemoteLaunchPermissionControl, RemoteModelControl } from './ComposerRemoteControls';
 import { ComposerRemoteAgentPopover, type RemoteLaunchTarget } from './ComposerRemoteTargetPicker';
-import { ComposerInput, ComposerPermissionButton, ComposerPromptSuggestion, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
+import { ComposerFloatingActions, ComposerInput, ComposerPermissionButton, ComposerPromptSuggestion, ComposerToolbar, useComposerVoice } from './ComposerToolbar';
+import { ComposerWebSearchButton } from './ComposerWebSearchButton';
+import { useComposerPersonaControl } from './ComposerPersonaPicker';
 import { useComposerPromptControl } from './ComposerPromptToolbarControl';
 import { nativePromptSuggestion, resolveVisibleComposerPromptSuggestion } from '../lib/promptSuggestion';
 import { ComposerAddMenuPopover, ComposerPermissionPopover } from './ComposerToolsPopovers';
 import { ComposerSlashAndFileMenu, LOCAL_MENTION_CAPABILITIES, REMOTE_MENTION_CAPABILITIES, useComposerAutocompleteController } from './ComposerSlashAndFileMenu';
 import { ComposerWorkspaceMenu } from './ComposerWorkspaceMenu';
-const AgentHubRemoteFolderModal = lazy(() =>
-  import('./AgentHubRemoteFolderModal').then((m) => ({ default: m.AgentHubRemoteFolderModal })),
-);
+const AgentHubRemoteFolderModal = lazy(() => import('./AgentHubRemoteFolderModal').then((m) => ({ default: m.AgentHubRemoteFolderModal })));
 import { IconBranch, IconChevronDown, IconFolder, IconMonitor, IconPlus } from './Icons';
 import { registerOverlayBackHandler } from './Primitives';
 
@@ -66,6 +66,8 @@ export interface OsmatRemoteComposerProps {
   folded?: boolean;
   runningSend?: RunningSendMode;
   suggestedReplies?: boolean;
+  pinnedModelIds?: readonly string[];
+  onTogglePinModel?: (modelId: string) => void;
   onExpandFolded?: () => void;
   onOpenForkDialog?: () => void;
   initialRemoteLaunchTarget?: RemoteLaunchTarget | null;
@@ -73,16 +75,17 @@ export interface OsmatRemoteComposerProps {
 
 export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   store, agentHub, magpiePlugin, dovetPlugin, onOpenDovetStage, onOpenGatewaySettings, onOpenRemoteSession, isMobile,
-  stageVisible = true, folded = false, runningSend, suggestedReplies = false, onExpandFolded, onOpenForkDialog, initialRemoteLaunchTarget = null,
+  stageVisible = true, folded = false, runningSend, suggestedReplies = false, pinnedModelIds, onTogglePinModel, onExpandFolded, onOpenForkDialog, initialRemoteLaunchTarget = null,
 }: OsmatRemoteComposerProps) {
   const { locale, t } = useI18n();
   const isEn = locale === 'en';
   const composerText = useComposerText();
-  const [openMenu, setOpenMenu] = useState<'add' | 'workspace' | 'git' | 'model' | 'compare' | 'remote-agent' | 'remote-model' | 'remote-permission' | 'context' | 'permission' | null>(null);
+  const [openMenu, setOpenMenu] = useState<'add' | 'workspace' | 'git' | 'model' | 'compare' | 'remote-agent' | 'remote-model' | 'remote-permission' | 'context' | 'permission' | 'web-search' | null>(null);
   const preserveWorkspaceScopeRef = useRef<string | null>(null);
   const [delegateRunner, setDelegateRunner] = useState<RemoteRunnerInfo | null>(null);
   const [launchingRemote, setLaunchingRemote] = useState<boolean>(false);
   const launchingRemoteRef = useRef<boolean>(false);
+  const docPreflightRef = useRef<boolean>(false);
   const [browseLaunchReq, setBrowseLaunchReq] = useState<{ runner: RemoteRunnerInfo; agentType: string } | null>(null);
   const isWelcomeComposer = store.activeSession === null;
   const isPlatformGateway = store.connectionMode === 'platform-gateway';
@@ -199,17 +202,15 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   const agentLabel = activeRemoteAgentLabel || (currentAgent?.id === 'osmat' ? 'Osmat' : currentAgent?.label || store.selectedAgentId);
   const { activeWorkspaceEntry, activeGitBranch, activeGitDirty, activeGitAhead, activeGitBehind } = useMemo(
     () => resolveComposerGitBadgeState({
-      workspaces: store.workspaces, selectedWorkspacePath: store.selectedWorkspacePath,
+      workspaces: store.workspaces,
       currentWsPath, hostCapabilities: store.hostCapabilities,
     }),
-    [currentWsPath, store.hostCapabilities, store.selectedWorkspacePath, store.workspaces],
+    [currentWsPath, store.hostCapabilities, store.workspaces],
   );
 
-  const triggerLabel = useMemo(() => {
-    const modelLabel = currentModel?.displayName || store.selectedModelId || t.selectModel;
-    if (store.selectedAgentId !== 'osmat' && currentAgent) return `${currentAgent.label} · ${modelLabel}`;
-    return modelLabel;
-  }, [currentAgent, currentModel?.displayName, store.selectedAgentId, store.selectedModelId, t.selectModel]);
+  const modelLabel = currentModel?.displayName || store.selectedModelId || t.selectModel;
+  const triggerLabel = store.selectedAgentId !== 'osmat' && currentAgent
+    ? `${currentAgent.label} · ${modelLabel}` : modelLabel;
 
   const isCurrentSessionCompareRunning = Boolean(store.activeSession && store.activeCompareRun?.sessionId === store.activeSession.sessionId);
   const isCurrentSessionRunning = isCurrentSessionCompareRunning || Boolean(store.activeSession && store.streamingRun?.sessionId === store.activeSession.sessionId);
@@ -240,14 +241,14 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     },
     draftScopeKey,
   );
-  const collapsed = folded && isMobile && !canSendIdle && !isCurrentSessionRunning && !voice.active &&
-    !store.queuedPrompts?.length && !store.queuedPrompt;
+  const floatingOverlay = useFloatingOverlayMode();
+  const compactFloating = Boolean(folded || floatingOverlay);
   useEffect(() => {
-    if (!stageVisible || collapsed) {
+    if (!stageVisible) {
       imeGuard.reset();
       setOpenMenu(null);
     }
-  }, [stageVisible, collapsed, imeGuard]);
+  }, [stageVisible, imeGuard]);
 
   const activeAutocompleteAgentId = activeRemoteLaunch ? activeRemoteAgentId : (store.selectedAgentId || 'osmat');
   const prevTargetScopeKeyRef = useRef<string>(targetScopeKey);
@@ -261,10 +262,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   }, [targetScopeKey]);
 
   useEffect(() => {
-    if (!openMenu) {
-      preserveWorkspaceScopeRef.current = null;
-      return;
-    }
+    if (!openMenu) { preserveWorkspaceScopeRef.current = null; return; }
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       const targetEl = target instanceof Element ? target : null;
@@ -288,7 +286,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     };
   }, [openMenu]);
 
-  useTextareaAutoResize(textareaRef, composerText, stageVisible && !collapsed);
+  useTextareaAutoResize(textareaRef, composerText, stageVisible);
 
   const nativeApprovals = getNativeApprovalsList(store);
   const reviewedApprovalKey = useReviewedNativeApprovalKey();
@@ -298,7 +296,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
   useInterventionFocusHandoff({
     activeKeys: visibleApprovalKey ? [visibleApprovalKey] : [],
     getContainer: () => (typeof document !== 'undefined' ? document.getElementById('osmat-approval-banner')?.parentElement ?? null : null),
-    getFallbackTarget: () => textareaRef.current ?? (typeof document !== 'undefined' ? document.querySelector<HTMLElement>('.remote-composer-folded') : null),
+    getFallbackTarget: () => textareaRef.current,
   });
 
   const remoteNativeCommands = activeRemoteLaunch
@@ -310,7 +308,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     acMatch, acIndex, setAcIndex, setCursorIndex, dismissAutocomplete, syncCursorFromTextarea, applyAutocompleteItem,
   } = useComposerAutocompleteController({
     composerText, composerTextRef, textareaRef, draftScopeKey, currentWsPath,
-    disabled: collapsed || voice.active, agentId: activeAutocompleteAgentId,
+    disabled: voice.active, agentId: activeAutocompleteAgentId,
     codexGoal: activeRemoteAgentId === 'codex' && activeRemoteRunner?.codexGoal,
     nativeCommands: remoteNativeCommands,
     mentionCapabilities: activeRemoteLaunch ? REMOTE_MENTION_CAPABILITIES : LOCAL_MENTION_CAPABILITIES, isCurrentSessionRunning, store, isEn,
@@ -336,7 +334,9 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     itemCount: acMatch?.items.length ?? 0,
   });
 
+  const personaPicker = useComposerPersonaControl({ store, isEn, disabled: Boolean(activeRemoteLaunch), onWillOpen: () => setOpenMenu(null) });
   const promptControl = useComposerPromptControl({
+    isMobile,
     snippets: store.settings?.promptSnippets ?? [],
     activeAgentId: activeAutocompleteAgentId,
     isEn,
@@ -350,33 +350,24 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       setCursorIndex(nextCursor);
     },
     onSendFilledText: (expandedText, alternateSend) => submitComposerText(expandedText, alternateSend, true),
-    onOpenLibrary: () => store.setActivePage('prompts'),
+    onOpenLibrary: () => store.openContextSidebar('snippets'),
     onWillOpenPicker: () => setOpenMenu(null),
     scopeKey: targetScopeKey,
-    disabled: collapsed || !stageVisible,
+    disabled: !stageVisible,
   });
 
-  if (collapsed) {
-    return (
-      <>
-        <ComposerApprovalBanner key={visibleApprovalKey || 'none'} approval={visibleApproval} queueCount={visibleApprovalQueueCount} onResolve={(ok, allow) => void store.resolvePendingApproval(ok, allow, visibleApprovalKey || undefined)} />
-        <div className="composer-folded-row">
-          <ComposerFoldedPill onExpand={() => onExpandFolded?.()} />
-        </div>
-      </>
-    );
-  }
-
   const stopRun = () => void (isCurrentSessionCompareRunning ? store.abortCompareGroup?.() : store.abortRun());
-  const checkLocalImages = () => {
-    if (isWithinLocalImageBudget(attachedImages)) return true;
-    store.pushToast(isEn ? 'Use up to 5 MiB per image and 20 MiB in total.' : '本机图片每张不超过 5 MiB，合计不超过 20 MiB');
-    return false;
+  const checkNativePayload = (rawText: string) => {
+    const check = validateNativeRunPayload({
+      prompt: rawText, quotes: store.quotes, images: attachedImages, documents: attachedDocuments, isEn,
+    });
+    if (!check.ok) store.pushToast(check.errorMessage);
+    return check.ok;
   };
 
   const dispatchMidRunPrompt = (rawText: string, alternate = false, alreadyExpanded = false) => {
     imeGuard.reset();
-    if (!canSendIdle || !checkLocalImages()) return;
+    if (!canSendIdle || !checkNativePayload(rawText)) return;
     if (isCurrentSessionCompareRunning) {
       store.pushToast(isEn ? 'Finish the comparison before sending.' : '请等模型对比结束后再发送');
       return;
@@ -384,18 +375,14 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
     if (!alreadyExpanded && promptControl.tryInterceptSlashVariables(rawText.trim(), store.commands ?? [], undefined, alternate)) return;
     submitMidRunPrompt({
       rawText, alternate, alreadyExpanded, runningSend, locale, store, attachedImages,
-      composerTextRef, draftScopeKey, draftScopeKeyRef,
+      composerTextRef, draftScopeKey, draftScopeKeyRef, activeModel: currentModel, docPreflightRef,
     });
   };
 
   const submitComposerText = (rawText: string, alternate = false, alreadyExpanded = false) => {
     imeGuard.reset();
-    if (voice.active) return;
-    if (isCurrentSessionRunning) {
-      if (canSendIdle) dispatchMidRunPrompt(rawText, alternate, alreadyExpanded);
-      return;
-    }
-    if (!canSendIdle) return;
+    if (voice.active || !canSendIdle) return;
+    if (isCurrentSessionRunning) return dispatchMidRunPrompt(rawText, alternate, alreadyExpanded);
     if (attachedDocuments.length && (activeRemoteLaunch || compareTargets.modelIds.length >= 2)) {
       store.pushToast(isEn ? 'Send documents to a single local model.' : '文档附件请使用本地单模型发送');
       return;
@@ -415,12 +402,13 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       setOpenMenu('workspace');
       return;
     }
-    if (!checkLocalImages()) return;
+    if (!checkNativePayload(rawText)) return;
+    if (!guardLocalModelSubmitReadiness(store, t.composerSetupRequiredToast)) return;
     submitLocalOrComparePrompt({
-      store, compareModelIds: compareTargets.modelIds, cleanedPrompt: alreadyExpanded ? rawText : compareTargets.cleanedPrompt,
-      expandedPrompt: alreadyExpanded ? rawText : undefined,
+      store,
+      ...resolveLocalSubmissionTargets({ alreadyExpanded, rawText, pickerModelIds: store.compareModelIds ?? [], models: store.models, compareTargets }),
       composerText, submittedDraft: composerTextRef.current, submittedScopeKey: draftScopeKey,
-      draftScopeKeyRef, composerTextRef,
+      draftScopeKeyRef, composerTextRef, activeModel: currentModel, isEn, docPreflightRef,
     });
   };
 
@@ -478,6 +466,38 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
       ) : null}
     </div>
   );
+  const addOpen = openMenu === 'add' || (compactFloating && openMenu === 'permission');
+  const addMenuControl = (
+    <div ref={addWrapRef} className="remote-attach-menu-wrap">
+      <button
+        type="button"
+        className={`composer-tool-btn is-icon-only is-add-plus${addOpen ? ' active' : ''}`}
+        aria-expanded={addOpen}
+        aria-label={t.addContext}
+        title={t.addContextHint}
+        onClick={() => setOpenMenu((prev) => (prev === 'add' || (compactFloating && prev === 'permission') ? null : 'add'))}
+      >
+        <IconPlus size={compactFloating ? 18 : 20} />
+      </button>
+      {openMenu === 'add' ? (
+        <ComposerAddMenuPopover
+          store={store} dovetPlugin={dovetPlugin} currentWsLabel={activeRemoteLaunch ? workspaceLabel : currentWsLabel}
+          hideWorkspaceFiles={Boolean(activeRemoteLaunch)}
+          onOpenDovetStage={onOpenDovetStage} onTriggerFileUpload={() => fileInputRef.current?.click()}
+          onTriggerPhotoUpload={() => photoInputRef.current?.click()}
+          onStop={isCurrentSessionRunning && canSendIdle ? stopRun : undefined}
+          onOpenWorkspacePicker={() => setOpenMenu('workspace')}
+          onOpenPermission={compactFloating && !activeRemoteLaunch ? () => setOpenMenu('permission') : undefined}
+          isMobile={isMobile} anchorRef={addWrapRef} composerCardRef={formRef}
+          onClose={() => setOpenMenu(null)}
+        />
+      ) : compactFloating && !activeRemoteLaunch && openMenu === 'permission' ? (
+        <ComposerPermissionPopover store={store} isMobile={isMobile} anchorRef={addWrapRef} composerCardRef={formRef} onClose={() => setOpenMenu(null)} />
+      ) : null}
+    </div>
+  );
+  const sendActionLabel = isCurrentSessionRunning ? (queueDefault ? t.sendQueue : t.sendSteer) : t.sendBtn;
+  const showWorkspaceBar = !compactFloating || isWelcomeComposer || openMenu === 'workspace' || openMenu === 'git';
 
   return (
     <>
@@ -486,7 +506,7 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
 
       <div className={`remote-composer-shell${dragHover ? ' is-drag-hover' : ''}`}
         onMouseDownCapture={keepComposerButtonTarget} onClickCapture={keepComposerButtonTarget}>
-        <div className="composer-workspace-bar">
+        {showWorkspaceBar ? <div className="composer-workspace-bar">
           <div ref={wsWrapRef} className="remote-attach-menu-wrap">
             <button
               type="button"
@@ -622,19 +642,19 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
               ) : null}
             </div>
           ) : null}
-        </div>
+        </div> : null}
 
         <ComposerQueuedBar
           queuedPrompt={store.queuedPrompt} queuedPrompts={store.queuedPrompts} running={isCurrentSessionRunning}
           onPromoteToSteer={store.streamingRun && (!isCurrentSessionRunning || store.connectionMode === 'browser-local')
             ? undefined : store.promoteQueuedPromptToSteer}
           onRemoveItem={store.removeQueuedPrompt}
-          onEditItem={store.editQueuedPrompt}
+          onEditItem={store.editQueuedPrompt ? (id) => focusAfterQueueEdit(store.editQueuedPrompt?.(id), textareaRef) : undefined}
           onCancel={() => store.enqueuePrompt('', store.activeSession?.sessionId)}
         />
         <form
           ref={formRef}
-          className={`remote-composer-card${dragHover ? ' is-drag-hover' : ''}`}
+          className={`remote-composer-card${compactFloating ? ' is-floating-compact' : ''}${dragHover ? ' is-drag-hover' : ''}`}
           onSubmit={handleSubmit}
           onDragOver={handleDragOver}
           onDragLeave={(e) => { if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragHover(false); }}
@@ -653,8 +673,8 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
           />
           {!activeRemoteLaunch && store.setCompareModelIds && compareTargets.modelIds.length > 0 && (
             <MultiModelSelectedBar modelIds={compareTargets.modelIds} models={store.models} isEn={isEn}
-              onRemove={(id) => store.setCompareModelIds?.((store.compareModelIds ?? []).filter((m) => m !== id))}
-              onClear={() => store.setCompareModelIds?.([])} />
+              onRemove={(id) => updateCompareSelectionAndDraft({ store, composerTextRef, draftScopeKey, removeModelId: id })}
+              onClear={() => updateCompareSelectionAndDraft({ store, composerTextRef, draftScopeKey })} />
           )}
           <ComposerInput suggestion={<ComposerPromptSuggestion
               text={resolveVisibleComposerPromptSuggestion({ suggestedReplies, stageVisible, blocked: Boolean(activeRemoteLaunch || composerText || canSendIdle || store.queuedPrompts?.length || isCurrentSessionRunning || voice.active), text: nativePromptSuggestion(store.activeSession, store.promptSuggestion) })}
@@ -665,18 +685,22 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
                 {attachedImages.length > 0 && <ComposerImageTray images={attachedImages} onRemove={id => store.removeImageAttachment?.(id)} />}
               </>
             )}
-            context={!activeRemoteLaunch && <ComposerContextRing
+            context={!activeRemoteLaunch && !compactFloating && <ComposerContextRing
               store={store} composerDraft={composerText} open={openMenu === 'context'}
               onToggle={() => setOpenMenu(prev => prev === 'context' ? null : 'context')}
               isMobile={isMobile} composerCardRef={formRef}
             />}
+            trailing={compactFloating ? <ComposerFloatingActions
+              voice={voice} plusControl={addMenuControl} canSend={canSendIdle && !launchingRemote}
+              sendLabel={sendActionLabel} onStop={isCurrentSessionRunning ? stopRun : undefined} stopLabel={t.stopBtn}
+            /> : undefined}
           >
             <textarea
               ref={textareaRef}
               id="osmat-remote-prompt"
               rows={1}
               {...acCombobox.comboboxProps}
-              placeholder={isCurrentSessionRunning ? queueDefault ? t.remoteQueuePlaceholder : t.remoteSteerPlaceholder : t.composerPlaceholder}
+              placeholder={isCurrentSessionRunning ? queueDefault ? t.remoteQueuePlaceholder : t.remoteSteerPlaceholder : compactFloating ? t.composerFolded : t.composerPlaceholder}
               value={composerText}
               onChange={(e) => { setAcIndex(0); store.setComposerText(e.target.value); syncCursorFromTextarea(e.target); }}
               onSelect={(e) => syncCursorFromTextarea(e.currentTarget)}
@@ -690,33 +714,10 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
             />
           </ComposerInput>
 
-          <ComposerToolbar voice={voice} promptPicker={promptControl.toolbarConfig} canSend={canSendIdle && !launchingRemote}
-            sendLabel={isCurrentSessionRunning ? (queueDefault ? t.sendQueue : t.sendSteer) : t.sendBtn}
+          {!compactFloating && <ComposerToolbar voice={voice} promptPicker={promptControl.toolbarConfig} personaPicker={activeRemoteLaunch ? undefined : personaPicker} canSend={canSendIdle && !launchingRemote}
+            sendLabel={sendActionLabel}
             onStop={isCurrentSessionRunning ? stopRun : undefined} stopLabel={t.stopBtn}>
-            <div ref={addWrapRef} className="remote-attach-menu-wrap">
-              <button
-                type="button"
-                className={`composer-tool-btn is-icon-only is-add-plus${openMenu === 'add' ? ' active' : ''}`}
-                aria-expanded={openMenu === 'add'}
-                aria-label={t.addContext}
-                title={t.addContextHint}
-                onClick={() => setOpenMenu((prev) => (prev === 'add' ? null : 'add'))}
-              >
-                <IconPlus size={20} />
-              </button>
-              {openMenu === 'add' ? (
-                <ComposerAddMenuPopover
-                  store={store} dovetPlugin={dovetPlugin} currentWsLabel={activeRemoteLaunch ? workspaceLabel : currentWsLabel}
-                  hideWorkspaceFiles={Boolean(activeRemoteLaunch)}
-                  onOpenDovetStage={onOpenDovetStage} onTriggerFileUpload={() => fileInputRef.current?.click()}
-                  onTriggerPhotoUpload={() => photoInputRef.current?.click()}
-                  onStop={isCurrentSessionRunning && canSendIdle ? stopRun : undefined}
-                  onOpenWorkspacePicker={() => setOpenMenu('workspace')}
-                  isMobile={isMobile} anchorRef={addWrapRef} composerCardRef={formRef}
-                  onClose={() => setOpenMenu(null)}
-                />
-              ) : null}
-            </div>
+            {addMenuControl}
 
             <div className="remote-composer-left">
               {activeRemoteLaunch ? (
@@ -739,24 +740,27 @@ export const OsmatRemoteComposer = memo(function OsmatRemoteComposer({
                   <ComposerModelControl value={localEffort} supported={currentModel?.supportedEfforts} onSelect={store.setEffortLevel}
                     modelLabel={triggerLabel} isEn={isEn} isMobile={isMobile} composerCardRef={formRef}
                     open={openMenu === 'model'} onToggle={() => setOpenMenu(prev => prev === 'model' ? null : 'model')}>
-                    {back => (
+                    {onClose => (
                       <ComposerModelList
-                        store={store} magpiePlugin={magpiePlugin} onBack={back} advOpen={advOpen} onAdvOpenChange={setAdvOpen}
-                        strengthItems={strengthItems} onSelectAgent={handleAgentSelect} onClose={() => setOpenMenu(null)}
+                        store={store} magpiePlugin={magpiePlugin} pinnedModelIds={pinnedModelIds} onTogglePinModel={onTogglePinModel}
+                        advOpen={advOpen} onAdvOpenChange={setAdvOpen}
+                        strengthItems={strengthItems} onSelectAgent={handleAgentSelect} onClose={onClose}
                       />
                     )}
                   </ComposerModelControl>
                   {store.setCompareModelIds && (store.connectionMode === 'server-hub' || store.connectionMode === 'android-standalone') && (store.selectedAgentId === 'osmat' || !store.selectedAgentId) ? (
-                    <MultiModelTargetPicker models={store.models} selectedModelIds={store.compareModelIds ?? []} onChangeSelected={store.setCompareModelIds}
+                    <MultiModelTargetPicker models={store.models} selectedModelIds={store.compareModelIds ?? []} onChangeSelected={store.setCompareModelIds} pinnedModelIds={pinnedModelIds} onTogglePinModel={onTogglePinModel}
                       open={openMenu === 'compare'} onToggle={() => setOpenMenu(prev => prev === 'compare' ? null : 'compare')} onClose={() => setOpenMenu(null)}
                       isEn={isEn} isMobile={isMobile} composerCardRef={formRef} disabled={isCurrentSessionRunning} />
                   ) : null}
 
                   {localPermissionControl}
+                  <ComposerWebSearchButton store={store} open={openMenu === 'web-search'} isEn={isEn} isMobile={isMobile} composerCardRef={formRef}
+                    onToggle={() => setOpenMenu((prev) => (prev === 'web-search' ? null : 'web-search'))} onClose={() => setOpenMenu(null)} />
                 </>
               )}
             </div>
-          </ComposerToolbar>
+          </ComposerToolbar>}
         </form>
       </div>
 

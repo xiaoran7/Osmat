@@ -581,4 +581,69 @@ describe('LocalMcpCatalogDialog & LocalMcpAddDialog initialDraft', () => {
 
     hooks.cleanupEffects();
   });
+
+  it('displays matching bilingual SHA-256 trust warnings in LocalMcpAddDialog for workspace stdio servers', async () => {
+    for (const locale of ['en', 'zh-CN'] as const) {
+      vi.resetModules();
+      const hooks = createHookHarness();
+      vi.doMock('react', hooks.mockReact);
+      vi.doMock('../src/i18n/messages', () => ({ useI18n: () => ({ locale }) }));
+
+      const { LocalMcpAddDialog } = await import('../src/components/LocalMcpDialogs');
+      const { LocalMcpCatalogDialog } = await import('../src/components/LocalMcpCatalogDialog');
+      const { SegmentedControl } = await import('../src/components/Primitives');
+
+      const renderAdd = (initialScope: LocalMcpScope) => {
+        const tree = hooks.runRender(() =>
+          LocalMcpAddDialog({
+            canUseWorkspace: true,
+            initialScope,
+            onClose: vi.fn(),
+            onAdd: vi.fn(async () => ''),
+          }),
+        );
+        return collectElements(tree);
+      };
+
+      let addEls = renderAdd('workspace');
+      const addWsWarning = textContent(addEls.find((el) => el.props['data-testid'] === 'local-mcp-add-warning'));
+
+      // Compare against LocalMcpCatalogDialog for workspace stdio
+      const catalogHooks = createHookHarness();
+      vi.doMock('react', catalogHooks.mockReact);
+      const catalogTree = catalogHooks.runRender(() =>
+        LocalMcpCatalogDialog({
+          canUseWorkspace: true,
+          initialScope: 'workspace',
+          existingNamesByScope: { global: new Set(), workspace: new Set() },
+          onClose: vi.fn(),
+          onInstall: vi.fn(async () => ''),
+          onCustomize: vi.fn(),
+        }),
+      );
+      const catalogEls = collectElements(catalogTree);
+      const catalogWsWarning = textContent(catalogEls.find((el) => el.props['data-testid'] === 'local-mcp-catalog-warning'));
+      expect(addWsWarning).toBe(catalogWsWarning);
+      expect(addWsWarning).toContain('SHA-256');
+      if (locale === 'en') {
+        expect(addWsWarning).toContain('explicit SHA-256 trust approval');
+      } else {
+        expect(addWsWarning).toContain('工作区服务需先通过 SHA-256 信任授权才会执行');
+      }
+
+      // Switching scope to global shows the global stdio warning instead of workspace trust text
+      vi.doMock('react', hooks.mockReact);
+      const scopeControl = addEls.find(
+        (el) => el.type === SegmentedControl && el.props.ariaLabel === (locale === 'en' ? 'Save to' : '保存到'),
+      );
+      expect(scopeControl).toBeTruthy();
+      (scopeControl!.props.onChange as (next: LocalMcpScope) => void)('global');
+      addEls = renderAdd('workspace');
+      const addGlobalWarning = textContent(addEls.find((el) => el.props['data-testid'] === 'local-mcp-add-warning'));
+      expect(addGlobalWarning).not.toContain('SHA-256');
+
+      hooks.cleanupEffects();
+      catalogHooks.cleanupEffects();
+    }
+  });
 });

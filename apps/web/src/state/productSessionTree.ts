@@ -13,6 +13,7 @@ import {
   type BranchSiblingInfo,
   type BranchSiblingTarget,
   type ModelGenerationParams,
+  type PermissionPolicy,
   type PersistentChatSession,
   type SessionTreeEntry,
   type TodoChecklistItem,
@@ -450,7 +451,12 @@ export type LocalSessionPatch = Partial<
     | 'activeLeafId'
     | 'allowedTools'
   >
-> & { generationParams?: ModelGenerationParams | null };
+> & {
+  generationParams?: ModelGenerationParams | null;
+  permissionPolicy?: PermissionPolicy | null;
+  assistantId?: string | null;
+  assistantInstruction?: string | null;
+};
 
 /**
  * Mirrors server-hub `assertValidPatchActiveLeafId` + `applySessionMetaPatch` + branch todo projection
@@ -461,7 +467,10 @@ export function applyLocalSessionPatch(
   patch: LocalSessionPatch,
   updatedAt = new Date().toISOString(),
 ): PersistentChatSession | null {
-  const { activeLeafId: patchActiveLeafId, generationParams: patchGenParams, ...restPatch } = patch;
+  const {
+    activeLeafId: patchActiveLeafId, generationParams: patchGenParams, permissionPolicy: patchPermPolicy,
+    assistantId: patchAssistantId, assistantInstruction: patchAssistantInstruction, ...restPatch
+  } = patch;
   let nextActiveLeafId = session.activeLeafId;
   if (patchActiveLeafId !== undefined) {
     if (patchActiveLeafId === null) {
@@ -484,6 +493,20 @@ export function applyLocalSessionPatch(
     const cleanGen = normalizeGenerationParams(patchGenParams);
     if (cleanGen) next.generationParams = cleanGen;
     else delete next.generationParams;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'permissionPolicy')) {
+    if (patchPermPolicy) next.permissionPolicy = patchPermPolicy;
+    else delete next.permissionPolicy;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'assistantId')) {
+    const cleanId = typeof patchAssistantId === 'string' ? patchAssistantId.trim() : '';
+    if (cleanId) next.assistantId = cleanId;
+    else delete next.assistantId;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'assistantInstruction')) {
+    const cleanInstr = typeof patchAssistantInstruction === 'string' ? patchAssistantInstruction.trim() : '';
+    if (cleanInstr) next.assistantInstruction = cleanInstr;
+    else delete next.assistantInstruction;
   }
   if (patchActiveLeafId !== undefined) {
     if (nextActiveLeafId !== undefined) next.activeLeafId = nextActiveLeafId;
