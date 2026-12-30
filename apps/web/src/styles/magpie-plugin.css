@@ -225,6 +225,10 @@
 .mp-tab-btn:hover {
   color: var(--remote-ink);
 }
+.mp-tab-btn:focus-visible {
+  outline: 2px solid var(--cds-clay-ink);
+  outline-offset: -2px;
+}
 .mp-tab-btn[aria-selected="true"] {
   color: var(--cds-clay-ink);
 }
@@ -237,8 +241,8 @@
 
 /* Strictly locked height in drawer to prevent layout shift; natural flow when embedded inline in Settings */
 .mp-tabpanel-locked {
-  height: 430px;
-  min-height: 430px;
+  height: min(430px, 58vh);
+  min-height: min(430px, 58vh);
   max-height: 58vh;
   overflow-y: auto;
   scrollbar-gutter: stable;
@@ -403,6 +407,10 @@
 .mp-unread-summary::-webkit-details-marker {
   display: none;
 }
+.mp-unread-summary:focus-visible {
+  outline: 2px solid var(--cds-clay-ink);
+  outline-offset: -2px;
+}
 .mp-unread-summary-left {
   display: inline-flex;
   align-items: center;
@@ -539,7 +547,21 @@
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
+}
+.mp-mcp-row > :first-child {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.mp-mcp-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  max-width: 100%;
 }
 .mp-account-chips {
   display: flex;
@@ -558,7 +580,11 @@
     min-height: 44px;
     height: auto;
   }
-  .mp-tab-btn {
+  .mp-tab-btn,
+  .mp-unread-summary,
+  .mp-telemetry-top-actions .btn,
+  .mp-tabpanel-locked .mp-row-between .btn,
+  .mp-mcp-row .btn {
     min-height: 44px;
   }
 }
@@ -567,5 +593,12 @@
   .mp-header-pill {
     max-width: 128px;
     padding: 0 9px;
+  }
+  .mp-mcp-actions {
+    width: 100%;
+  }
+  .mp-mcp-actions .btn {
+    flex: 1 1 auto;
+    justify-content: center;
   }
 }

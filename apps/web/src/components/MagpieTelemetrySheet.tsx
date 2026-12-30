@@ -108,7 +108,9 @@ export function MagpieTelemetrySheet({
     e.preventDefault();
     const nextTab = tabs[nextIdx]!;
     setActiveTab(nextTab.id);
-    document.getElementById(`${baseId}-tab-${nextTab.id}`)?.focus();
+    const el = document.getElementById(`${baseId}-tab-${nextTab.id}`);
+    el?.focus();
+    el?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   };
 
   const handleQuickMcpPing = async (serverName: string) => {
