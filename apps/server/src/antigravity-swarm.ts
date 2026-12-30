@@ -112,12 +112,22 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
+export type SwarmMemberPhaseKind = 'ended' | 'working' | 'waiting' | 'stopped';
+
+export function classifySwarmMemberPhase(killed: boolean, phase: string): SwarmMemberPhaseKind {
+  if (killed || /KILL|END/i.test(phase)) return 'ended';
+  if (/RUN|WORK|EXEC|ACTIVE/i.test(phase)) return 'working';
+  if (/WAIT|IDLE|READY/i.test(phase)) return 'waiting';
+  return 'stopped';
+}
+
 function resolveMemberPhase(info: Record<string, unknown>, killed: boolean): string {
   return String(info.phase ?? (killed ? 'KILLED' : info.desired_state ?? 'IDLE')).toUpperCase();
 }
 
 function isMemberActive(killed: boolean, phase: string): boolean {
-  return !killed && /RUN|WORK|WAIT|ACTIVE/i.test(phase);
+  const kind = classifySwarmMemberPhase(killed, phase);
+  return kind === 'working' || kind === 'waiting';
 }
 
 function getRawMembers(membersDoc: Record<string, unknown> | null): Record<string, Record<string, unknown>> {

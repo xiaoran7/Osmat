@@ -13,7 +13,7 @@ import { DEFAULT_SESSION_PAGE_LIMIT, mergeSiblingBranchDescriptors } from '../st
 import { hasNativePromptSuggestion } from '../lib/promptSuggestion';
 import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
-import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
+import { isMagpieModeBlocked, type MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
 import { countChatFindMatches } from '../utils/chatFindMatch';
 import { EMPTY_NATIVE_WINDOW_PIN, resolveStableHistoryStart, type NativeWindowPinState } from '../utils/chatViewportAnchors';
@@ -111,10 +111,14 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const activeTodos = liveRun && liveRun.todos.length > 0 ? liveRun.todos : (session?.todos ?? []);
 
   const magpieEnabled = Boolean(magpiePlugin?.config.enabled);
+  const magpieEffectiveBaseUrl = magpiePlugin?.config.effectiveBaseUrl?.trim() ?? '';
+  const magpieRouteAvailable = Boolean(
+    magpieEnabled && magpieEffectiveBaseUrl && !isMagpieModeBlocked(store.connectionMode),
+  );
   const fetchMagpieRoute = magpiePlugin?.fetchSessionRoute;
   useEffect(() => {
-    if (!magpieEnabled || !fetchMagpieRoute || !sessionId || isStreamingSession || entries.length === 0) {
-      if (!magpieEnabled) setSessionRoute(null);
+    if (!magpieRouteAvailable || !fetchMagpieRoute || !sessionId || isStreamingSession || entries.length === 0) {
+      if (!magpieRouteAvailable) setSessionRoute(null);
       return;
     }
     let cancelled = false;
@@ -122,7 +126,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
       if (!cancelled) setSessionRoute(r);
     });
     return () => { cancelled = true; };
-  }, [magpieEnabled, fetchMagpieRoute, sessionId, isStreamingSession, entries.length]);
+  }, [magpieRouteAvailable, magpieEffectiveBaseUrl, store.connectionMode, fetchMagpieRoute, sessionId, isStreamingSession, entries.length]);
 
   // Use boolean `isStreamingSession` instead of `liveRun` object so historical timeline never rebuilds per SSE token!
   const prevBlocksRef = useRef<TimelineBlock[]>([]);
@@ -242,7 +246,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     return (el.closest('.remote-scroll-area') as HTMLElement | null) ?? el.parentElement ?? el;
   }, []);
 
-  const contentVersion = `${entries.length}:${activeTodos.length}:${isStreamingSession ? 1 : 0}:${session?.activeLeafId ?? ''}:${windowPrefKey}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
+  const liveCompareSubmission = liveCompareRun
+    ? (liveCompareRun.compareGroupId || liveCompareRun.userEntryId || `compare:${liveCompareRun.startedAtMs}`)
+    : undefined;
+  const liveCompareStatusKey = liveCompareRun
+    ? `${liveCompareRun.compareGroupId}:${liveCompareRun.targets.map((t) => t.status).join(',')}`
+    : '';
+  const contentVersion = `${entries.length}:${activeTodos.length}:${isStreamingSession ? 1 : 0}:${liveCompareStatusKey}:${session?.activeLeafId ?? ''}:${windowPrefKey}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost: getScrollContainer,
@@ -250,7 +260,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     hasItems: turns.length > 0 || isStreamingSession,
     isLoading: store.sessionHistory === 'loading' && !entries.length,
     contentVersion,
-    submission: liveRun?.submittedEntryId,
+    submission: liveRun?.submittedEntryId ?? liveCompareSubmission,
     historyStart: hiddenEarlierCount,
   });
   useBranchPagerFocusRestore(timelineRef, sessionId, session?.activeLeafId);
@@ -419,6 +429,20 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     },
     [sessionId, retryCompareTarget],
   );
+  const handleStopCompareTarget = useCallback(
+    (runId: string) => {
+      void abortCompareTarget?.(runId);
+    },
+    [abortCompareTarget],
+  );
+  const stableStopCompareTarget = abortCompareTarget ? handleStopCompareTarget : undefined;
+  const handleStopCompareAll = useCallback(
+    (compareGroupId: string) => {
+      void abortCompareGroup?.(compareGroupId);
+    },
+    [abortCompareGroup],
+  );
+  const stableStopCompareAll = abortCompareGroup ? handleStopCompareAll : undefined;
 
   if (!session) return null;
 
@@ -427,7 +451,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
       {!liveRun && activeTodos.length > 0 ? (
         <LiveTurnProgress items={[]} eventPlanSteps={mapTodosToPlanSteps(activeTodos)} isTurnExecuting={false} />
       ) : null}
-      {magpiePlugin?.config.enabled && !liveRun && (sessionRoute?.provider || sessionRoute?.account || magpiePlugin.config.pinnedAccount) ? (
+      {magpiePlugin && magpieRouteAvailable && !liveRun && (sessionRoute?.provider || sessionRoute?.account || magpiePlugin.config.pinnedAccount) ? (
         <div style={{ display: 'flex', justifyContent: 'flex-start', paddingTop: 2 }}>
           <button
             type="button" className="mp-header-pill tabular" style={{ maxWidth: '100%', height: 28, fontSize: 11.5 }}
@@ -457,9 +481,11 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           showReasoning={showReasoning}
           findQuery={findQuery}
           onPromoteEntry={handlePromoteCompareEntry}
-          onStopTarget={abortCompareTarget ? (rid) => { void abortCompareTarget(rid); } : undefined}
-          onStopAll={abortCompareGroup ? (gid) => { void abortCompareGroup(gid); } : undefined}
+          onStopTarget={stableStopCompareTarget}
+          onStopAll={stableStopCompareAll}
           onRetryTarget={handleRetryCompareTarget}
+          onStreamingFrame={viewportStage.notifyStreamingFrame}
+          onKeepAnchorPosition={viewportStage.keepAnchorPosition}
         />
       ) : null}
     </>
@@ -564,6 +590,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           compareSiblingMap={compareSiblingMap}
           onPromoteCompareEntry={handlePromoteCompareEntry}
           onRetryCompareTarget={retryCompareTarget ? handleRetryCompareTarget : undefined}
+          onKeepAnchorPosition={viewportStage.keepAnchorPosition}
+          onStreamingFrame={viewportStage.notifyStreamingFrame}
           isStreamingSession={isStreamingSession}
           isAnySessionStreaming={isAnySessionStreaming}
           isMobile={isMobile}

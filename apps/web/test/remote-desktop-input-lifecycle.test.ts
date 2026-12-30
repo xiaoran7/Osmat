@@ -300,6 +300,8 @@ function makeFakeCanvas(): HTMLCanvasElement {
     height: 1080,
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 360, height: 202.5, right: 360, bottom: 202.5, x: 0, y: 0, toJSON: () => ({}) }),
     focus: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
   } as unknown as HTMLCanvasElement;
 }
 

@@ -314,12 +314,13 @@ describe('tool_output_delta ephemeral store isolation', () => {
     }
   });
 
-  it('overlays live toolSummaries onto running tools without mutating activeTools and shows outputPreview after tool_end', () => {
+  it('keeps live output separate from the running command and shows outputPreview after tool_end', () => {
     const runningTools: ActiveStreamingRun['activeTools'] = [
       { id: 'tc_1', name: 'exec_shell', status: 'running', summary: 'npm test' },
     ];
     const liveItems = buildLiveToolSnapshots(runningTools, true, { tc_1: 'PASS apps/server/test/coalescing.test.ts' });
-    expect(liveItems[0]?.command).toBe('PASS apps/server/test/coalescing.test.ts');
+    expect(liveItems[0]?.command).toBe('npm test');
+    expect(liveItems[0]?.output).toBe('PASS apps/server/test/coalescing.test.ts');
     // Original activeTools array is untouched
     expect(runningTools[0]?.summary).toBe('npm test');
 
@@ -336,7 +337,8 @@ describe('tool_output_delta ephemeral store isolation', () => {
       }),
     );
     expect(liveHtml).toContain('remote-live-progress');
-    expect(liveHtml).toContain('Running exec_shell');
+    expect(liveHtml).toContain('data-activity="test"');
+    expect(liveHtml).toContain('Running tests');
 
     const finalPreview = `Done: ${'Y'.repeat(150)}`.slice(0, 120);
     const completedTools: ActiveStreamingRun['activeTools'] = [
@@ -345,6 +347,7 @@ describe('tool_output_delta ephemeral store isolation', () => {
     // Even if a stale entry existed in toolSummaries, completed tools always use their final outputPreview
     const completedItems = buildLiveToolSnapshots(completedTools, true, { tc_1: 'stale live line' });
     expect(completedItems[0]?.command).toBe(finalPreview);
+    expect(completedItems[0]?.output).toBeUndefined();
   });
 
   it('resets ephemeral toolSummaries on run_error', async () => {

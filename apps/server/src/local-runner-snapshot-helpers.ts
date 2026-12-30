@@ -10,9 +10,12 @@ import {
   buildGatewayDegradationMeta,
   buildLocalDirectDiscovery,
   buildWorkspacePathToIdMap,
+  inferProviderFromBinding,
   localWorkspaces,
   mergeLocalRunnerHelloCapabilities,
   mergeRunnerWorkspaces,
+  normalizeProviderHint,
+  normalizeProviderSessionKey,
   projectLocalRunnerCapabilities,
   sanitizeCloudWorkspaceLabels,
   unwrapDaemonResult,
@@ -397,7 +400,7 @@ export async function reconcileLocalLiveCatalogMismatch(params: {
     detectBindingHostGenerationMismatch(retryParsed.hostGeneration, retryParsed.sessions);
   if (retryDrifted || retryMismatch) {
     const sessions = filterOnPersistentMismatch
-      ? filterBindingsMatchingHostGeneration(refreshed.hostGeneration, retryParsed.sessions)
+      ? filterBindingsMatchingHostGeneration(retryParsed.hostGeneration, retryParsed.sessions)
       : retryParsed.sessions;
     return {
       snapshot: { ...retryParsed, sessions },
@@ -583,4 +586,98 @@ export function buildEnrichedRunnerHelloResponse(params: {
       },
     },
   };
+}
+
+export function accountSwitchedEnrichmentResult(): { status: number; body: Record<string, unknown> } {
+  return {
+    status: 401,
+    body: {
+      ok: false,
+      error: 'AGENTHUB_ACCOUNT_SWITCHED',
+      message: 'Account session changed during local enrichment.',
+    },
+  };
+}
+
+export function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => null);
+    return Promise.resolve(null);
+  }
+  return new Promise<T | null>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      resolve(null);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export function resolveConversationHintFromLight(params: {
+  light: LocalRunnerLightSnapshot;
+  cleanHub: string;
+  fastPreviewOnly: boolean;
+  provider: string;
+  providerSessionId: string;
+}): {
+  activeConflict: boolean;
+  matchedBinding: Record<string, unknown> | null;
+  provider: string;
+  providerSessionId: string;
+  liveCursor: number;
+} {
+  let { provider, providerSessionId } = params;
+  const matchedBinding = params.light.sessions.find((session) => session.hub_session_id === params.cleanHub) ?? null;
+  if (matchedBinding) {
+    if (!params.fastPreviewOnly && isLocalBindingTurnActive(matchedBinding)) {
+      return { activeConflict: true, matchedBinding, provider, providerSessionId, liveCursor: params.light.cursor };
+    }
+    if (typeof matchedBinding.provider_session_id === 'string' && matchedBinding.provider_session_id.trim()) {
+      providerSessionId = matchedBinding.provider_session_id.trim();
+    }
+    const bindingProvider = normalizeProviderHint(matchedBinding.provider) || normalizeProviderHint(matchedBinding.agent);
+    if (bindingProvider) provider = bindingProvider;
+    else if (!provider) provider = inferProviderFromBinding(matchedBinding);
+  }
+  return { activeConflict: false, matchedBinding, provider, providerSessionId, liveCursor: params.light.cursor };
+}
+
+export function resolveConversationHintFromLive(params: {
+  live: LocalRunnerLiveSnapshot;
+  cleanHub: string;
+  provider: string;
+  providerSessionId: string;
+}): { provider: string; providerSessionId: string; liveCursor: number } {
+  let { provider, providerSessionId } = params;
+  const targetId = providerSessionId || params.cleanHub;
+  const targetKey = normalizeProviderSessionKey(targetId);
+  const cand = params.live.candidates?.find(
+    (candidate) => targetKey && normalizeProviderSessionKey(candidate.provider_session_id) === targetKey,
+  );
+  if (cand) {
+    if (!providerSessionId) {
+      providerSessionId = typeof cand.provider_session_id === 'string' && cand.provider_session_id.trim()
+        ? cand.provider_session_id.trim()
+        : targetId;
+    }
+    if (!provider) provider = normalizeProviderHint(cand.provider);
+  }
+  return { provider, providerSessionId, liveCursor: params.live.cursor };
 }

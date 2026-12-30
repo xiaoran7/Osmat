@@ -99,6 +99,36 @@ function toolArgsSignature(value: Record<string, unknown>, isSnapshotEntry: bool
   return null;
 }
 
+export function extractCompletedMessageText(item: Record<string, unknown>): string {
+  if (typeof item.text === 'string' && item.text.length > 0) return item.text;
+  if (typeof item.content === 'string') return item.content;
+  if (Array.isArray(item.content)) {
+    return item.content
+      .map(part => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string'
+        ? (part as { text: string }).text
+        : ''))
+      .filter(Boolean)
+      .join('\n');
+  }
+  return '';
+}
+
+export function completedMessageEntryMatches(
+  entry: Record<string, unknown>,
+  role: 'assistant' | 'user',
+  text: string,
+  idMatches: boolean,
+  turn: string | undefined,
+): boolean {
+  if (entry.kind === 'tool') return false;
+  if (idMatches) {
+    if (entry.role && entry.role !== role) return false;
+    const trimmed = text.trim();
+    return !trimmed || extractCompletedMessageText(entry).trim().includes(trimmed);
+  }
+  return Boolean(turn && entry.turn_id === turn && entry.role === role && text && entry.text === text);
+}
+
 export function toolIdentityMatches(item: Record<string, unknown>, entry: Record<string, unknown>): boolean {
   const itemArgs = toolArgsSignature(item, false);
   const entryArgs = toolArgsSignature(entry, true);

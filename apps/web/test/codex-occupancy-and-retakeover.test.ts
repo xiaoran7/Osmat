@@ -245,8 +245,26 @@ describe('Codex owner precedence, occupancy recovery, and re-takeover migration'
         desktopActive: false,
       });
 
-      // Stale or untimestamped candidate must remain fenced
-      const staleRunner = makeCodexRunner({
+      // Settled candidate must settle to idle with desktopActive: false
+      const settledRunner = makeCodexRunner({
+        candidates: [
+          {
+            provider: 'codex',
+            providerSessionId: `codex-rel-${i}`,
+            title: 'Codex thread',
+            workspacePath: '/repo/osmat',
+            executionState: 'idle',
+            desktopActive: false,
+            lastActivityAtMs: releaseAt,
+          },
+        ],
+      });
+      const settled = enrichSessionsWithRunners([released], [settledRunner])[0]!;
+      expect(settled.executionState).toBe('idle');
+      expect(settled.desktopActive).toBe(false);
+
+      // Authoritative live desktopActive: true must surface even when workstation timestamp <= client bindingStateAtMs
+      const laggingLiveRunner = makeCodexRunner({
         candidates: [
           {
             provider: 'codex',
@@ -259,9 +277,9 @@ describe('Codex owner precedence, occupancy recovery, and re-takeover migration'
           },
         ],
       });
-      const fenced = enrichSessionsWithRunners([released], [staleRunner])[0]!;
-      expect(fenced.executionState).toBe('unknown');
-      expect(fenced.desktopActive).toBe(false);
+      const laggingLive = enrichSessionsWithRunners([released], [laggingLiveRunner])[0]!;
+      expect(laggingLive.executionState).toBe('running');
+      expect(laggingLive.desktopActive).toBe(true);
 
       // Renewed desktop activity strictly newer than bindingStateAtMs must surface
       const activeRunner = makeCodexRunner({

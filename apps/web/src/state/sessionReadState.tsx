@@ -60,9 +60,12 @@ export function SessionReadProvider({ store, hub, activeKey, children }: {
       if (session.archived) continue;
       present.add(session.sessionId);
       const count = knownSessionEntryCount(session);
-      const last = session.entries.at(-1);
+      const activeLeafId = session.activeLeafId || undefined;
+      const last = activeLeafId
+        ? session.entries.find((entry) => entry.id === activeLeafId)
+        : session.entries.at(-1);
       if (last && last.kind !== 'assistant' && markers.has(session.sessionId)) continue;
-      update(session.sessionId, count, false, false, last?.id ?? session.activeLeafId ?? undefined);
+      update(session.sessionId, count, false, false, last?.id ?? activeLeafId);
     }
     for (const session of hub.sessions) {
       const id = `ah:${session.runnerId}::${session.hubSessionId}`;
@@ -90,7 +93,7 @@ export function SessionReadProvider({ store, hub, activeKey, children }: {
       document.removeEventListener('visibilitychange', markVisible);
       document.removeEventListener('scroll', markVisible, true);
     };
-  }, [key, markers, activeKey, visible, store.sessions, hub.sessions, hub.fromCache]);
+  }, [key, markers, activeKey, visible, store.rightSidebarOpen, store.sessions, hub.sessions, hub.fromCache]);
   return <Unread.Provider value={unread}>{children}</Unread.Provider>;
 }
 

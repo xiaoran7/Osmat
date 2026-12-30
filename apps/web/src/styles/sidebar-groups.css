@@ -4,34 +4,6 @@
    Author: Tanner
    ========================================================================== */
 
-.ah-sb-bar-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
-}
-
-.ah-sb-new-group-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  border-radius: 10px;
-  border: 1px solid var(--remote-line);
-  background: var(--remote-surface);
-  color: var(--remote-secondary);
-  cursor: pointer;
-  flex-shrink: 0;
-  box-sizing: border-box;
-}
-
-.ah-sb-new-group-btn:hover:not(:disabled) {
-  background: var(--remote-hover);
-  color: var(--remote-ink);
-}
-
 .ah-sb-group-header {
   position: relative;
   display: flex;
@@ -43,10 +15,6 @@
   margin-top: 4px;
   padding: 2px 4px;
   border-radius: 8px;
-}
-
-.ah-sb-group-header:has(.session-menu-popover) {
-  z-index: 3;
 }
 
 .ah-sb-group-toggle {
@@ -133,7 +101,7 @@
 
 .ah-sb-group-header:hover .ah-sb-group-more-btn,
 .ah-sb-group-more-btn:focus-visible,
-.ah-sb-group-header:has(.session-menu-popover) .ah-sb-group-more-btn {
+.ah-sb-group-more-btn[aria-expanded="true"] {
   opacity: 1;
 }
 
@@ -150,6 +118,7 @@
 
 .session-menu-group-block {
   display: flex;
+  flex: none;
   flex-direction: column;
   gap: 2px;
 }
@@ -202,12 +171,6 @@
   white-space: nowrap;
 }
 
-.ah-sb-batch-move-wrap {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-}
-
 .ah-sb-batch-move {
   display: inline-flex;
   align-items: center;
@@ -231,14 +194,6 @@
 .ah-sb-batch-move:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-
-.ah-sb-batch-move-menu {
-  left: 0;
-  right: auto;
-  min-width: 168px;
-  max-height: 220px;
-  overflow-y: auto;
 }
 
 .ah-sb-group-dialog-body {

@@ -135,6 +135,7 @@ export async function reconcilePendingLocalReceipts(params: {
   maxPages?: number;
   pageLimit?: number;
   signal?: AbortSignal;
+  expectedClearEpoch?: number;
   onObservedCursor?: (cursor: number) => void;
 }): Promise<void> {
   const {
@@ -147,7 +148,9 @@ export async function reconcilePendingLocalReceipts(params: {
     signal,
     onObservedCursor,
   } = params;
+  const clearEpoch = params.expectedClearEpoch ?? receiptBuffer.getClearEpoch();
   const key = sessionProgressKey(runnerId, hubSessionId);
+  if (receiptBuffer.getClearEpoch() !== clearEpoch) return;
   if (!receiptBuffer.hasPendingIndeterminate(runnerId, hubSessionId)) {
     clearSessionProgress(receiptBuffer, key);
     return;
@@ -179,6 +182,7 @@ export async function reconcilePendingLocalReceipts(params: {
   let hitTerminalSnapshotRequired = false;
 
   for (let page = 0; page < forwardMaxPages; page += 1) {
+    if (receiptBuffer.getClearEpoch() !== clearEpoch) return;
     if (signal?.aborted || !receiptBuffer.hasPendingIndeterminate(runnerId, hubSessionId)) {
       if (!receiptBuffer.hasPendingIndeterminate(runnerId, hubSessionId)) {
         clearSessionProgress(receiptBuffer, key);
@@ -229,9 +233,10 @@ export async function reconcilePendingLocalReceipts(params: {
       continue;
     }
 
+    if (receiptBuffer.getClearEpoch() !== clearEpoch) return;
     const rawEvents = Array.isArray(unwrapped.events) ? unwrapped.events : [];
     if (rawEvents.length > 0) {
-      receiptBuffer.ingestRawEventReceipts(runnerId, rawEvents, hubSessionId);
+      receiptBuffer.ingestRawEventReceipts(runnerId, rawEvents, hubSessionId, clearEpoch);
     }
 
     const nextCursor = resolveNextEventCursor(unwrapped, rawEvents, cursor);
@@ -255,6 +260,7 @@ export async function reconcilePendingLocalReceipts(params: {
     latestStart !== null &&
     progressedCursor < latestStart &&
     !signal?.aborted &&
+    receiptBuffer.getClearEpoch() === clearEpoch &&
     receiptBuffer.hasPendingIndeterminate(runnerId, hubSessionId)
   ) {
     const latestRes = await requestLocalApi(
@@ -278,7 +284,7 @@ export async function reconcilePendingLocalReceipts(params: {
         } else {
           const rawEvents = Array.isArray(unwrapped.events) ? unwrapped.events : [];
           if (rawEvents.length > 0) {
-            receiptBuffer.ingestRawEventReceipts(runnerId, rawEvents, hubSessionId);
+            receiptBuffer.ingestRawEventReceipts(runnerId, rawEvents, hubSessionId, clearEpoch);
           }
           const observed = resolveNextEventCursor(unwrapped, rawEvents, latestStart);
           if (observed > 0) onObservedCursor?.(observed);
@@ -287,6 +293,7 @@ export async function reconcilePendingLocalReceipts(params: {
     }
   }
 
+  if (receiptBuffer.getClearEpoch() !== clearEpoch) return;
   if (!receiptBuffer.hasPendingIndeterminate(runnerId, hubSessionId)) {
     clearSessionProgress(receiptBuffer, key);
     return;
@@ -300,6 +307,6 @@ export async function reconcilePendingLocalReceipts(params: {
     resumeCursor: progressedCursor,
     lastEarliestAnchor: remainingRange.earliest,
     lastLatestAnchor: remainingRange.latest,
-    clearEpoch: receiptBuffer.getClearEpoch(),
+    clearEpoch,
   });
 }

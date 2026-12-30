@@ -4,6 +4,7 @@ import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
+import java.security.InvalidAlgorithmParameterException
 import java.security.KeyStore
 import javax.crypto.AEADBadTagException
 import javax.crypto.KeyGenerator
@@ -93,6 +94,9 @@ internal object AndroidMasterKeySupport {
                 evictIfUnchanged(key, raw)
                 return null
             } catch (_: IllegalArgumentException) {
+                evictIfUnchanged(key, raw)
+                return null
+            } catch (_: InvalidAlgorithmParameterException) {
                 evictIfUnchanged(key, raw)
                 return null
             } catch (error: Exception) {

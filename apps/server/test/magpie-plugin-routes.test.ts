@@ -149,7 +149,10 @@ describe('@osmat/server /v1/plugins/magpie/* cloud-only read-only plugin routes'
       fetchImpl: mockFetch,
       streamTurnOverride: async (req) => {
         turn += 1;
-        seenExtraHeaders = req.extraHeaders;
+        const adapterHeaders = req.gatewayAdapter?.buildRequestHeaders?.({
+          endpointBase: req.endpointBase, purpose: 'wire', protocol: req.protocolOverride ?? req.model.preferredWireApi, sessionId: req.sessionId,
+        });
+        seenExtraHeaders = adapterHeaders || req.extraHeaders ? { ...adapterHeaders, ...req.extraHeaders } : undefined;
         seenToolNames = req.tools.map((t) => t.name);
         const usage = { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 };
         if (turn === 1) {

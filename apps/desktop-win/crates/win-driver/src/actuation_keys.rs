@@ -47,7 +47,7 @@ pub fn parse_hotkey_chord(chord: &str) -> Result<Vec<VIRTUAL_KEY>, String> {
             "END" => VK_END,
             "PGUP" | "PAGEUP" => VK_PRIOR,
             "PGDN" | "PAGEDOWN" => VK_NEXT,
-            _ if upper.starts_with('F') && upper.len() <= 3 => {
+            _ if upper.starts_with('F') && (2..=3).contains(&upper.len()) => {
                 let num: u16 = upper[1..]
                     .parse()
                     .map_err(|_| format!("Unknown hotkey token: {part}"))?;
@@ -112,17 +112,6 @@ pub fn send_window_keys(hwnd_val: usize, keys: &str, mode: &str) -> DesktopActua
             "BLOCKED_TAB_IN_TEXT_MODE: Tab ('\\t') is forbidden in text mode because it can shift focus into a password field mid-batch. Send hotkey \"Tab\" separately.",
         );
     }
-    let focus_res = focus_desktop_window(hwnd_val);
-    if !focus_res.ok {
-        return fail_act(
-            "send_keys",
-            hwnd_val,
-            focus_res.error.unwrap_or_else(|| {
-                "Target window blocked by safety gate or foreground lock.".to_string()
-            }),
-        );
-    }
-    let hwnd = HWND(hwnd_val as *mut c_void);
     let mut inputs: Vec<INPUT> = Vec::new();
     let mut hotkey_vks: Vec<VIRTUAL_KEY> = Vec::new();
     if mode == "hotkey" {
@@ -223,6 +212,17 @@ pub fn send_window_keys(hwnd_val: usize, keys: &str, mode: &str) -> DesktopActua
     if inputs.is_empty() {
         return fail_act("send_keys", hwnd_val, "No keyboard input events to send.");
     }
+    let focus_res = focus_desktop_window(hwnd_val);
+    if !focus_res.ok {
+        return fail_act(
+            "send_keys",
+            hwnd_val,
+            focus_res.error.unwrap_or_else(|| {
+                "Target window blocked by safety gate or foreground lock.".to_string()
+            }),
+        );
+    }
+    let hwnd = HWND(hwnd_val as *mut c_void);
     if let Err(reason) =
         crate::l2_safety_gate::verify_keyboard_send_safety(hwnd, is_hwnd_or_descendant_foreground)
     {
@@ -290,5 +290,65 @@ mod tests {
         assert!(parse_hotkey_chord("Alt+Esc").is_err());
         assert!(parse_hotkey_chord("Ctrl+Esc").is_err());
         assert!(parse_hotkey_chord("Ctrl+Shift+Alt+A+B").is_err());
+    }
+
+    #[test]
+    fn hotkey_chord_parser_accepts_single_letter_f_and_function_keys() {
+        assert_eq!(
+            parse_hotkey_chord("Ctrl+F").expect("valid Ctrl+F"),
+            vec![VK_CONTROL, VIRTUAL_KEY(b'F' as u16)]
+        );
+        assert_eq!(
+            parse_hotkey_chord("Ctrl+Shift+F").expect("valid Ctrl+Shift+F"),
+            vec![VK_CONTROL, VK_SHIFT, VIRTUAL_KEY(b'F' as u16)]
+        );
+        assert_eq!(
+            parse_hotkey_chord("Alt+F").expect("valid Alt+F"),
+            vec![VK_MENU, VIRTUAL_KEY(b'F' as u16)]
+        );
+        assert_eq!(
+            parse_hotkey_chord("F").expect("valid F"),
+            vec![VIRTUAL_KEY(b'F' as u16)]
+        );
+        assert_eq!(
+            parse_hotkey_chord("f").expect("valid f"),
+            vec![VIRTUAL_KEY(b'F' as u16)]
+        );
+        for n in 1u16..=12 {
+            let token = format!("F{n}");
+            assert_eq!(
+                parse_hotkey_chord(&token).expect("valid function key"),
+                vec![VIRTUAL_KEY(VK_F1.0 + (n - 1))]
+            );
+        }
+        for invalid_fn in ["F0", "F13", "F99"] {
+            assert!(
+                parse_hotkey_chord(invalid_fn).is_err(),
+                "{invalid_fn} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn send_window_keys_rejects_invalid_and_blocked_payloads_before_focus() {
+        let cases = [
+            ("Win+R", "hotkey", "Win/Meta"),
+            ("Alt+Tab", "hotkey", "Alt+Tab/Alt+Esc/Ctrl+Esc"),
+            ("Alt+Esc", "hotkey", "Alt+Tab/Alt+Esc/Ctrl+Esc"),
+            ("Ctrl+Esc", "hotkey", "Alt+Tab/Alt+Esc/Ctrl+Esc"),
+            ("Ctrl+UnknownKey", "hotkey", "Unsupported hotkey token"),
+            ("\r\r", "text", "No keyboard input events to send."),
+        ];
+        for (payload, mode, expected_error) in cases {
+            let res = send_window_keys(0, payload, mode);
+            assert!(!res.ok, "{payload} ({mode}) must fail closed");
+            assert_eq!(res.action, "send_keys");
+            assert_eq!(res.hwnd, 0);
+            let err = res.error.unwrap_or_default();
+            assert!(
+                err.contains(expected_error),
+                "expected error for {payload} ({mode}) to contain {expected_error:?}, got {err:?}"
+            );
+        }
     }
 }

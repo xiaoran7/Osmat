@@ -111,7 +111,18 @@ describe('Local MCP prompt cache invalidation', () => {
       const afterAddLive = await compile(urlA, liveSidA, projA);
       expect(afterAddPreview.fromCache).toBe(false);
       expect(afterAddLive.fromCache).toBe(false);
-      expect(afterAddPreview.prompt.registeredTools?.find((t) => t.name === 'local_mcp')?.description).toContain('betaSrv');
+      expect(afterAddPreview.prompt.registeredTools?.find((t) => t.name === 'local_mcp')?.description).not.toContain('betaSrv');
+      expect((await compile(urlB, sidB, projB)).fromCache).toBe(true);
+
+      // Explicit POST /v1/mcp/local/trust approves workspace config -> invalidates cache and exposes betaSrv
+      const trustRes = await fetch(`${urlA}/v1/mcp/local/trust`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ approved: true, workspacePath: projA }),
+      });
+      expect(trustRes.status).toBe(200);
+      const afterTrustPreview = await compile(urlA, previewSidA, projA);
+      expect(afterTrustPreview.fromCache).toBe(false);
+      expect(afterTrustPreview.prompt.registeredTools?.find((t) => t.name === 'local_mcp')?.description).toContain('betaSrv');
       expect((await compile(urlB, sidB, projB)).fromCache).toBe(true);
 
       // Re-prime preview cache, then POST /v1/mcp/local/reconnect invalidates it

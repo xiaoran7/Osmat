@@ -10,12 +10,7 @@
  */
 import { cleanAttachmentTitle, firstPromptTitle } from './codexTranscript';
 import { publicAssetUrl } from './platformGateway';
-import type {
-  RemoteDiscoveryCandidate,
-  RemoteRunnerInfo,
-  RemoteSessionInfo,
-  RemoteSubagentInfo,
-} from './agenthubRemoteFold';
+import type { RemoteDiscoveryCandidate, RemoteRunnerInfo, RemoteSessionInfo, RemoteSubagentInfo } from './agenthubRemoteFold';
 import {
   extractWorkspaceBasename,
   isOpaqueWorkspaceId,
@@ -27,7 +22,20 @@ import {
   sidebarItemMatchesQuery,
   type AgentHubSidebarSubItem,
 } from './agenthubSubagentTree';
+import {
+  isAnyLiveExecutionState,
+  isLiveRunningExecutionState,
+  isLiveWaitingExecutionState,
+  isTerminalExecutionState,
+  resolveSessionOccupancy,
+} from './agenthubSessionOccupancy';
 export type { AgentHubSidebarSubItem };
+export {
+  isAnyLiveExecutionState,
+  isLiveRunningExecutionState,
+  isLiveWaitingExecutionState,
+  isTerminalExecutionState,
+};
 
 export interface AgentBrandMeta {
   id: string;
@@ -82,26 +90,6 @@ export interface AgentHubAgentOption {
 
 const UUID_OR_HEX_RE = /^[0-9a-f]{6,}$|^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PLACEHOLDER_TITLE_RE = /^.+\s[·•-]\s[0-9a-f]{5,8}$/i;
-const LIVE_RUNNING_STATE_RE = /^(?:running|active|streaming|executing|thinking|working|busy|in_progress)$/i;
-const LIVE_WAITING_STATE_RE = /^(?:awaiting_permission|waiting_approval|awaiting_input|waiting_input)$/i;
-
-export function isLiveRunningExecutionState(raw: string | undefined): boolean {
-  return LIVE_RUNNING_STATE_RE.test((raw ?? '').trim());
-}
-
-export function isLiveWaitingExecutionState(raw: string | undefined): boolean {
-  return LIVE_WAITING_STATE_RE.test((raw ?? '').trim());
-}
-
-export function isAnyLiveExecutionState(raw: string | undefined): boolean {
-  return isLiveRunningExecutionState(raw) || isLiveWaitingExecutionState(raw);
-}
-
-const TERMINAL_EXECUTION_STATE_RE = /^(?:completed|done|failed|error|interrupted|stopped|cancelled|canceled|exited|terminated)$/iu;
-
-export function isTerminalExecutionState(state: string | undefined): boolean {
-  return TERMINAL_EXECUTION_STATE_RE.test((state ?? '').trim());
-}
 
 export function sameProviderSessionId(a: string | null | undefined, b: string | null | undefined): boolean {
   return (a?.trim().toLowerCase() ?? '') === (b?.trim().toLowerCase() ?? '');
@@ -109,6 +97,7 @@ export function sameProviderSessionId(a: string | null | undefined, b: string | 
 
 export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefined, incoming: RemoteSessionInfo) {
   if (!previous || previous.hostGeneration !== incoming.hostGeneration ||
+      normalizeAgentProviderId(previous.agent) !== normalizeAgentProviderId(incoming.agent) ||
       !sameProviderSessionId(previous.providerSessionId, incoming.providerSessionId)) return incoming;
   const failedTurnId = previous.failedTurnId;
   if (failedTurnId && (!incoming.currentTurnId || incoming.currentTurnId === failedTurnId)) {
@@ -116,6 +105,9 @@ export function preserveFinishedCodexTurn(previous: RemoteSessionInfo | undefine
     if (!incoming.desktopActive) incoming = { ...incoming, failedTurnId };
   }
   if (!previous.controlConnected || !incoming.controlConnected ||
+      normalizeAgentProviderId(incoming.agent) !== 'codex' ||
+      (typeof previous.bindingCursor === 'number' && typeof incoming.bindingCursor === 'number' &&
+        previous.bindingCursor > 0 && Number.isFinite(incoming.bindingCursor) && incoming.bindingCursor > previous.bindingCursor) ||
       (previous.currentTurnId ?? null) !== null || (incoming.currentTurnId ?? null) !== null ||
       !isTerminalExecutionState(previous.executionState) || !isLiveRunningExecutionState(incoming.executionState)) return incoming;
   return { ...incoming, executionState: previous.executionState, bindingStateAtMs: previous.bindingStateAtMs };
@@ -473,75 +465,32 @@ export function enrichSessionsWithRunners(
     const resolvedTitle = named ? existing : ((!isPlaceholderSessionTitle(candidate) && candidate) || promptTitle?.(sess) ||
       (isPlaceholderSessionTitle(existing) ? '' : firstPromptTitle(existing)) || fallbackTitle);
 
-    const staleBinding = runner?.hostGeneration && sess.hostGeneration && runner.hostGeneration !== sess.hostGeneration;
-    const controlConnected = !staleBinding && sess.controlConnected;
-    const currentTurnId = staleBinding ? null : (sess.currentTurnId ?? null);
-    const rawState = staleBinding ? 'unknown' : sess.executionState.trim().toLowerCase();
-    const candState = (cand?.executionState || '').trim().toLowerCase();
-    const candidateAt = cand?.lastActivityAtMs;
-    const codexTurnKnown = cand?.provider === 'codex' && typeof cand.desktopActive === 'boolean';
-    const sessionActivityAt = staleBinding ? undefined : sess.lastActivityAtMs;
-    const hasBindingFence = !staleBinding && sess.bindingStateAtMs !== undefined;
-    const hasControlledSibling = Boolean(pid && !controlConnected && controlledKeys.has(`${sess.runnerId}/${pid.trim().toLowerCase()}`));
-    const candCanDriveStatus = !controlConnected && !hasControlledSibling && !currentTurnId && rawState !== 'releasing_control';
-    const candIsNewer = sessionActivityAt === undefined
-      ? hasBindingFence
-        ? candidateAt !== undefined && candidateAt > (sess.bindingStateAtMs ?? 0)
-        : !isTerminalExecutionState(rawState) && !(codexTurnKnown && isAnyLiveExecutionState(rawState))
-      : candidateAt !== undefined && (candidateAt > sessionActivityAt ||
-        (codexTurnKnown && !hasBindingFence && candidateAt === sessionActivityAt && !isTerminalExecutionState(rawState)));
-    const candIsTerminal = isTerminalExecutionState(candState);
-    const candExplicitlySettled = candIsTerminal || cand?.desktopActive === false
-      || (candState === 'idle' && cand?.desktopActive !== true && cand?.provider === 'antigravity');
-    const candIsLive = !candExplicitlySettled && (isAnyLiveExecutionState(candState) || Boolean(cand?.desktopActive));
-    const livePreview = candCanDriveStatus && candIsNewer && candIsLive;
-    const runnerOffline = runner ? !runner.online || (sess.gatewayHistory && !sess.online) : !sess.online;
-
-    let resolvedState = staleBinding ? 'idle' : rawState || 'unknown';
-    const finishedControlledTurn = controlConnected && !currentTurnId && rawState === 'running' &&
-      codexTurnKnown && candState === 'idle' && cand?.desktopActive === false &&
-      (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0);
-    // Codex reports unknown after closing a thread. Its catalog timestamp may predate the release.
-    const idlePreview = rawState === 'unknown' && !controlConnected && !currentTurnId && !sess.desktopActive &&
-      cand?.provider === 'codex' && cand.desktopActive === false &&
-      (candState === '' || candState === 'idle' || candIsTerminal);
-    if (finishedControlledTurn || idlePreview) {
-      resolvedState = 'idle';
-    } else if (candCanDriveStatus && candExplicitlySettled
-        && (candIsNewer || (!codexTurnKnown && isAnyLiveExecutionState(rawState) && (candidateAt ?? 0) >= (sess.lastActivityAtMs ?? 0)))) {
-      resolvedState = candIsTerminal ? candState : 'idle';
-    } else if (livePreview) {
-      resolvedState = isAnyLiveExecutionState(candState) ? candState : 'running';
-    }
-    const resolvedDesktopActive = !runnerOffline && !controlConnected &&
-      (isAnyLiveExecutionState(resolvedState) || (!staleBinding && !candExplicitlySettled && rawState === 'unknown' && sess.desktopActive === true));
-
-    const resolvedAgent =
-      (!sess.agent || sess.agent === 'agent' || sess.agent === 'unknown') && cand?.provider
-        ? cand.provider
-        : sess.agent;
-
-    const codexPreview = resolvedDesktopActive && !currentTurnId && resolvedAgent === 'codex';
-    const resolvedLastActivityAtMs =
-      typeof sess.lastActivityAtMs === 'number' && typeof cand?.lastActivityAtMs === 'number'
-        ? Math.max(sess.lastActivityAtMs, cand.lastActivityAtMs)
-        : (sess.lastActivityAtMs ?? cand?.lastActivityAtMs);
+    const staleBinding = Boolean(runner?.hostGeneration && sess.hostGeneration && runner.hostGeneration !== sess.hostGeneration);
+    const hasControlledSibling = Boolean(
+      pid && !(!staleBinding && sess.controlConnected) && controlledKeys.has(`${sess.runnerId}/${pid.trim().toLowerCase()}`),
+    );
+    const occupancy = resolveSessionOccupancy({
+      session: sess,
+      runner,
+      candidate: cand,
+      hasControlledSibling,
+    });
 
     return {
       ...sess,
       title: resolvedTitle,
-      agent: resolvedAgent,
-      online: !runnerOffline,
-      controlConnected,
-      currentTurnId,
-      executionState: resolvedState,
+      agent: occupancy.resolvedAgent,
+      online: !occupancy.runnerOffline,
+      controlConnected: occupancy.controlConnected,
+      currentTurnId: occupancy.currentTurnId,
+      executionState: occupancy.resolvedState,
       model: sess.model ?? cand?.model,
       totalTokens: sess.totalTokens ?? cand?.totalTokens,
-      lastActivityAtMs: codexPreview && cand?.desktopActive && candidateAt ? candidateAt : resolvedLastActivityAtMs,
-      desktopActive: resolvedDesktopActive,
-      desktopSessionId: livePreview || codexPreview ? pid : undefined,
+      lastActivityAtMs: occupancy.lastActivityAtMs,
+      desktopActive: occupancy.resolvedDesktopActive,
+      desktopSessionId: occupancy.desktopSessionId,
       parentProviderSessionId: sess.parentProviderSessionId ?? cand?.parentProviderSessionId,
-      subagents: mergeSubagentLists(sess.runnerId, resolvedAgent, sess.subagents, cand?.subagents),
+      subagents: mergeSubagentLists(sess.runnerId, occupancy.resolvedAgent, sess.subagents, cand?.subagents),
       hasExplicitTitle: Boolean(named),
     };
   });

@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { registerOverlayBackHandler } from '../utils/overlayBackStack';
 import { isImeComposingEvent } from '../utils/useAccessibleOverlay';
 import { IconClose, IconQuote } from './Icons';
 
@@ -25,23 +26,30 @@ export function DiffLineCommentPopover({
 }: DiffLineCommentPopoverProps) {
   const [note, setNote] = useState('');
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     inputRef.current?.focus({ preventScroll: true });
   }, []);
 
+  useEffect(() => registerOverlayBackHandler(() => onCloseRef.current()), []);
+
   const handleSubmit = () => {
     onSubmit(note);
   };
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleDialogKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (isImeComposingEvent(event)) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
       onClose();
-      return;
     }
+  };
+
+  const handleInputKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isImeComposingEvent(event)) return;
     if (event.key === 'Enter' && (!event.shiftKey || event.ctrlKey || event.metaKey)) {
       event.preventDefault();
       event.stopPropagation();
@@ -57,6 +65,7 @@ export function DiffLineCommentPopover({
       role="dialog"
       aria-label={isEn ? `Comment on ${targetLabel}` : `评论 ${targetLabel}`}
       onClick={(e) => e.stopPropagation()}
+      onKeyDown={handleDialogKeyDown}
     >
       <div className="ah-diff-comment-head">
         <span className="ah-diff-comment-target mono tabular">{targetLabel}</span>
@@ -81,7 +90,7 @@ export function DiffLineCommentPopover({
         maxLength={1000}
         value={note}
         onChange={(e) => setNote(e.target.value)}
-        onKeyDown={handleKeyDown}
+        onKeyDown={handleInputKeyDown}
         placeholder={isEn ? 'Add a review note (Enter to quote)...' : '输入修改意见或说明（回车添加引用）…'}
         aria-label={isEn ? 'Line review note' : '行内评论内容'}
       />

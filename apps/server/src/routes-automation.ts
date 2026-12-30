@@ -26,7 +26,8 @@ export function createAutomation(store: OsmatHubStore, options: OsmatProductRout
   const schedules = options.schedules = createScheduleService(store, options, dataDir);
   const teams = options.teams = createTeamService(store, options, dataDir);
   const board = options.board = createBoardService(store, options, dataDir);
-  options.bots = createBotService(options, schedules, dataDir);
+  const bots = options.bots = createBotService(options, schedules, dataDir);
+  options.productStore.dreams.setSessionExcluded((sessionId) => Boolean(bots.forSession(sessionId)));
   const running = [schedules, teams, board];
   return {
     start: () => { for (const service of running) service.start(); },

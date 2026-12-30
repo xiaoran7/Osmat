@@ -647,17 +647,41 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
   throw streamErr ?? new Error('SSE stream ended before completion');
 }
 
+export interface ExpectedSteerRunConfig {
+  modelId?: string;
+  effort?: ProductEffortLevel;
+  harnessMode?: HarnessMode;
+  permissionPolicy?: PermissionPolicy;
+}
+
+export interface SteerActiveProductRunOptions {
+  expectedConfig?: ExpectedSteerRunConfig;
+  onRejected?: (errorCode?: string) => void;
+}
+
 export async function steerActiveProductRun(
   baseUrl: string, mode: ConnectionRuntimeMode, runId: string, text: string, images?: WireImageAttachment[], steerId?: string, documents?: WireDocumentAttachment[],
+  options?: SteerActiveProductRunOptions,
 ): Promise<boolean | undefined> {
   if (mode !== 'server-hub' && mode !== 'android-standalone') return false;
   const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/steer`;
   try {
     const res = await fetchWithLoopbackTokenRetry(url, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(18_000),
-      body: JSON.stringify({ message: text, images, ...(documents?.length ? { documents } : {}), steerId }),
+      body: JSON.stringify({
+        message: text, images, ...(documents?.length ? { documents } : {}), steerId,
+        ...(options?.expectedConfig ? { expectedConfig: options.expectedConfig } : {}),
+      }),
     });
-    return res.status >= 500 ? undefined : res.ok;
+    if (res.status >= 500) return undefined;
+    if (!res.ok) {
+      if (options?.onRejected) {
+        const data = await res.json().catch(() => null) as { error?: unknown } | null;
+        options.onRejected(typeof data?.error === 'string' ? data.error : undefined);
+      }
+      return false;
+    }
+    return true;
   } catch { return undefined; } // Delivery is unknown. Wait for the stream receipt instead of retrying.
 }
 

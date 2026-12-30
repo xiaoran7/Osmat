@@ -5,7 +5,7 @@ import type {
 } from '@osmat/protocol';
 import { sha256Hex } from './capabilities.js';
 import { scrubSkillForSharing } from './doctor-and-pii.js';
-import { induceSkillFromTrace, type RawTraceEvent } from './trace-compiler.js';
+import { induceSkillFromTrace, sanitizeDimension, type RawTraceEvent } from './trace-compiler.js';
 
 /**
  * Osmat v1.0.0 Milestone M4 — Mobile Trace Closed-Loop, Single-Shot Bounded Repair,
@@ -58,7 +58,7 @@ function clampUnit(value: number): number {
 }
 
 function scaleCoord(norm: number, dimension: number): number {
-  const safeDim = Number.isFinite(dimension) && dimension > 0 ? Math.max(1, Math.round(dimension)) : 720;
+  const safeDim = sanitizeDimension(dimension, 720);
   return Math.min(safeDim - 1, Math.max(0, Math.round(clampUnit(norm) * safeDim)));
 }
 
@@ -128,6 +128,11 @@ function resolveStepNormCoords(
   return anchor ? { xNorm: clampUnit(anchor.xNorm), yNorm: clampUnit(anchor.yNorm) } : undefined;
 }
 
+function resolveSwipeDurationMs(step: InducedMobileSkill['steps'][number]): number | undefined {
+  const raw = step.params?.durationMs;
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.max(1, Math.round(raw)) : undefined;
+}
+
 /**
  * Replays an InducedMobileSkill onto `targetWidth x targetHeight` with single-shot bounded
  * AssistStructure repair (`repairBudgetMax: 1`), package entry checks, and cashier hard handoff.
@@ -136,12 +141,12 @@ export function replaySkillWithBoundedRepair(
   params: ReplaySkillWithBoundedRepairParams,
 ): CrossResolutionReplayReport {
   const { skill, drifts, actualForegroundPackage } = params;
-  const safeTargetWidth = Math.max(1, Math.round(params.targetWidth));
-  const safeTargetHeight = Math.max(1, Math.round(params.targetHeight));
+  const safeTargetWidth = sanitizeDimension(params.targetWidth, 720);
+  const safeTargetHeight = sanitizeDimension(params.targetHeight, 1280);
   const entryRes = skill.steps[0]?.params?.sourceResolution;
   const sourceResolution =
     params.sourceWidth !== undefined && params.sourceHeight !== undefined
-      ? `${Math.max(1, Math.round(params.sourceWidth))}x${Math.max(1, Math.round(params.sourceHeight))}`
+      ? `${sanitizeDimension(params.sourceWidth, 1080)}x${sanitizeDimension(params.sourceHeight, 2400)}`
       : typeof entryRes === 'string' && entryRes.length > 0 ? entryRes : '1080x2400';
   const targetResolution = `${safeTargetWidth}x${safeTargetHeight}`;
 
@@ -176,7 +181,12 @@ export function replaySkillWithBoundedRepair(
     step: Pick<InducedMobileSkill['steps'][number], 'index' | 'op' | 'target'>,
     status: ReplayStepExecution['status'],
     detail: string,
-    extra?: Partial<Pick<ReplayStepExecution, 'scaledX' | 'scaledY' | 'repairAttempted' | 'repairedAnchor'>>,
+    extra?: Partial<
+      Pick<
+        ReplayStepExecution,
+        'scaledX' | 'scaledY' | 'scaledEndX' | 'scaledEndY' | 'durationMs' | 'repairAttempted' | 'repairedAnchor'
+      >
+    >,
   ) => {
     steps.push({ stepIndex: step.index, op: step.op, target: step.target, status, repairAttempted: false, ...(extra ?? {}), detail });
   };
@@ -217,7 +227,21 @@ export function replaySkillWithBoundedRepair(
       break;
     }
 
-    if (step.op === 'tap_norm_anchor' || step.op === 'ui_compact_query') {
+    if (step.op === 'tap_norm_anchor' || step.op === 'ui_compact_query' || step.op === 'swipe_norm_vector') {
+      const isSwipe = step.op === 'swipe_norm_vector';
+      const norm = resolveStepNormCoords(step, getAnchorMap());
+      const durationMs = isSwipe ? resolveSwipeDurationMs(step) : undefined;
+      const endXNorm = isSwipe && norm
+        ? (typeof step.params?.endXNorm === 'number' && Number.isFinite(step.params.endXNorm)
+            ? clampUnit(step.params.endXNorm)
+            : norm.xNorm)
+        : undefined;
+      const endYNorm = isSwipe && norm
+        ? (typeof step.params?.endYNorm === 'number' && Number.isFinite(step.params.endYNorm)
+            ? clampUnit(step.params.endYNorm)
+            : norm.yNorm)
+        : undefined;
+
       const drift = driftByStep?.get(step.index);
       if (drift) {
         if (drift.packageMismatch) {
@@ -237,6 +261,27 @@ export function replaySkillWithBoundedRepair(
         const yNorm = clampUnit(drift.driftedYNorm);
         const scaledX = scaleCoord(xNorm, safeTargetWidth);
         const scaledY = scaleCoord(yNorm, safeTargetHeight);
+        if (isSwipe) {
+          const dxNorm = norm && endXNorm !== undefined ? endXNorm - norm.xNorm : 0;
+          const dyNorm = norm && endYNorm !== undefined ? endYNorm - norm.yNorm : 0;
+          const scaledEndX = scaleCoord(clampUnit(xNorm + dxNorm), safeTargetWidth);
+          const scaledEndY = scaleCoord(clampUnit(yNorm + dyNorm), safeTargetHeight);
+          recordStep(
+            step,
+            'repaired_single_shot',
+            `Single-shot AssistStructure repair (${drift.dumpIdLabel}) re-anchored swipe "${step.target}" to (${scaledX}, ${scaledY}) -> (${scaledEndX}, ${scaledEndY})${durationMs !== undefined ? ` in ${durationMs}ms` : ''} on ${targetResolution}.`,
+            {
+              scaledX,
+              scaledY,
+              scaledEndX,
+              scaledEndY,
+              ...(durationMs !== undefined ? { durationMs } : {}),
+              repairAttempted: true,
+              repairedAnchor: { xNorm, yNorm, dumpIdLabel: drift.dumpIdLabel },
+            },
+          );
+          continue;
+        }
         recordStep(
           step,
           'repaired_single_shot',
@@ -246,7 +291,26 @@ export function replaySkillWithBoundedRepair(
         continue;
       }
 
-      const norm = resolveStepNormCoords(step, getAnchorMap());
+      if (isSwipe && norm && endXNorm !== undefined && endYNorm !== undefined) {
+        const scaledX = scaleCoord(norm.xNorm, safeTargetWidth);
+        const scaledY = scaleCoord(norm.yNorm, safeTargetHeight);
+        const scaledEndX = scaleCoord(endXNorm, safeTargetWidth);
+        const scaledEndY = scaleCoord(endYNorm, safeTargetHeight);
+        recordStep(
+          step,
+          'executed_fast_path',
+          `Scaled normalized swipe "${step.target}" to (${scaledX}, ${scaledY}) -> (${scaledEndX}, ${scaledEndY})${durationMs !== undefined ? ` in ${durationMs}ms` : ''} on ${targetResolution}.`,
+          {
+            scaledX,
+            scaledY,
+            scaledEndX,
+            scaledEndY,
+            ...(durationMs !== undefined ? { durationMs } : {}),
+          },
+        );
+        continue;
+      }
+
       const coords = norm ? { scaledX: scaleCoord(norm.xNorm, safeTargetWidth), scaledY: scaleCoord(norm.yNorm, safeTargetHeight) } : undefined;
       const detail = coords
         ? `Scaled normalized anchor "${step.target}" to (${coords.scaledX}, ${coords.scaledY}) on ${targetResolution}.`
@@ -302,19 +366,20 @@ export function verifySealedSkillShareEnvelope(
 /** Executes the full M4 mobile closed loop: Raw Trace -> [0,1] Compile -> Cross-Resolution Bounded Replay -> PII Scrub & Seal. */
 export function runEndToEndSkillClosedLoop(input?: ClosedLoopRequestInput): SkillPipelineClosedLoopResult {
   const scenarioId = input?.scenarioId ?? 'smart_shopping';
-  const recordedWidth = Math.max(1, Math.round(input?.recordedWidth ?? 1080));
-  const recordedHeight = Math.max(1, Math.round(input?.recordedHeight ?? 2400));
-  const targetWidth = Math.max(1, Math.round(input?.targetWidth ?? 720));
-  const targetHeight = Math.max(1, Math.round(input?.targetHeight ?? 1280));
+  const recordedWidth = sanitizeDimension(input?.recordedWidth ?? 1080, 1080);
+  const recordedHeight = sanitizeDimension(input?.recordedHeight ?? 2400, 2400);
+  const targetWidth = sanitizeDimension(input?.targetWidth ?? 720, 720);
+  const targetHeight = sanitizeDimension(input?.targetHeight ?? 1280, 1280);
   const targetPackage = input?.targetPackage ?? DEFAULT_SCENARIO_PACKAGES[scenarioId];
   const px = (xN: number, yN: number) => ({ x: Math.round(xN * recordedWidth), y: Math.round(yN * recordedHeight) });
+  const swipeEnd = px(0.5, 0.18);
 
   const rawEvents: RawTraceEvent[] = [
     { kind: 'tap', ...px(0.5, 0.08), timestampMs: 1_000, uiLabel: '搜索栏' },
     { kind: 'tap', ...px(0.3, 0.72), timestampMs: 1_320, uiLabel: 'ime_k' },
     { kind: 'tap', ...px(0.5, 0.76), timestampMs: 1_640, uiLabel: 'ime_b' },
     { kind: 'tap', ...px(0.7, 0.81), timestampMs: 1_980, uiLabel: 'ime_done' },
-    { kind: 'swipe', ...px(0.5, 0.46), timestampMs: 2_850, uiLabel: '比价列表滑动' },
+    { kind: 'swipe', ...px(0.5, 0.46), endX: swipeEnd.x, endY: swipeEnd.y, durationMs: 320, timestampMs: 2_850, uiLabel: '比价列表滑动' },
     { kind: 'tap', ...px(0.76, 0.93), timestampMs: 3_700, uiLabel: '加入购物车' },
     { kind: 'tap', ...px(0.5, 0.94), timestampMs: 4_550, uiLabel: '收银台立即支付' },
   ];

@@ -198,12 +198,14 @@ pub(crate) enum StartReapResolution {
     ShortCircuit(RunnerActionOutcome),
 }
 
-/// Guards automatic start (`clear_stop == false`) from reaping a live managed child or its job
-/// cage, reaps stale managed state when permitted, and re-checks for `external_running` after
-/// re-probing so no duplicate runner is spawned.
+/// Guards automatic start (`clear_stop == false`) and actively starting managed children within
+/// the startup grace window (`current.runner_starting && within_starting_grace`) from reaping a
+/// live managed child or its job cage, reaps stale managed state when permitted, and re-checks
+/// for `external_running` after re-probing so no duplicate runner is spawned.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_start_reap_or_reuse<C, FProbe, FArmLive, FReuseExt>(
     clear_stop: bool,
+    within_starting_grace: bool,
     child_slot: &Mutex<Option<Child>>,
     cage_slot: &Mutex<Option<C>>,
     current: OsmatRunnerStatus,
@@ -221,16 +223,19 @@ where
     if current.state == "external_running" {
         return StartReapResolution::ShortCircuit(reuse_external(current));
     }
-    if !clear_stop
-        && (current.managed_by_osmat
-            || poll_managed_child_or_reap_cage(child_slot, cage_slot).is_some())
-    {
+    let managed_alive = current.managed_by_osmat
+        || poll_managed_child_or_reap_cage(child_slot, cage_slot).is_some();
+    if managed_alive && (!clear_stop || (current.runner_starting && within_starting_grace)) {
         arm_and_wake_live(current.binary_found);
+        let message = if current.runner_starting {
+            "检测到 Osmat 托管的 osmat-runner 正在启动中，已复用当前启动过程".to_string()
+        } else {
+            "检测到 Osmat 托管的 osmat-runner 进程仍在存活，已交由看门狗继续监测".to_string()
+        };
         return StartReapResolution::ShortCircuit(RunnerActionOutcome {
             ok: true,
             status: current,
-            message: "检测到 Osmat 托管的 osmat-runner 进程仍在存活，已交由看门狗继续监测"
-                .to_string(),
+            message,
             error: None,
         });
     }

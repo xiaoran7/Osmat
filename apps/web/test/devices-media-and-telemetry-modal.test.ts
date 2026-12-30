@@ -2,7 +2,7 @@
  * Behavioral regression tests for:
  * - DevicesAndNodesPage handleMedia surfacing { ok: false, error } transport/HTTP failures
  *   in role="alert" while preserving prior mediaReceipt and distinguishing genuine no-active-session responses
- * - HostTelemetryModal "Open in Settings" button accessible name (aria-label + title) across locales
+ * - OsmatContextSidebar host slide-out drawer "Open in Settings" button accessible name (aria-label + title) across locales
  * Author: Tanner
  */
 import { createElement, isValidElement, type ReactElement, type ReactNode } from 'react';
@@ -133,6 +133,14 @@ vi.mock('react', async (importOriginal) => {
         h.pendingEffects.push({ idx, fn, deps });
       }
     },
+    useLayoutEffect(fn: () => void | (() => void), deps?: unknown[]) {
+      if (!h.active) return actual.useLayoutEffect(fn, deps);
+      const idx = h.effectCursor++;
+      const prev = h.effects[idx];
+      if (!prev || depsChanged(prev.deps, deps)) {
+        h.pendingEffects.push({ idx, fn, deps });
+      }
+    },
     useId() {
       if (!h.active) return actual.useId();
       return `:media-modal-test-${++h.idCounter}:`;
@@ -145,7 +153,7 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import { DevicesAndNodesPage } from '../src/components/DevicesAndNodesPage';
-import { HostTelemetryModal } from '../src/components/HostTelemetryModal';
+import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
 import { I18nContext, I18nProvider, getMessages } from '../src/i18n/messages';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -367,7 +375,7 @@ describe('DevicesAndNodesPage media transport error surfacing', () => {
   });
 });
 
-describe('HostTelemetryModal mobile settings button accessible name', () => {
+describe('OsmatContextSidebar host slide-out drawer settings button accessible name', () => {
   beforeEach(() => {
     resetHarness('zh');
   });
@@ -376,23 +384,33 @@ describe('HostTelemetryModal mobile settings button accessible name', () => {
     unmountHarness();
   });
 
-  it('renders aria-label and title on the settings button in both zh and en locales and invokes callbacks on click', () => {
-    const store = makeDeviceStore();
-    const onClose = vi.fn();
+  it('renders host status inside the slide-out drawer with aria-label/title on settings button across locales', () => {
+    const setRightSidebarOpen = vi.fn();
+    const store = {
+      ...makeDeviceStore(),
+      rightSidebarOpen: true,
+      rightSidebarTab: 'host' as const,
+      setRightSidebarOpen,
+      checkpoints: [],
+      sessions: [],
+      activeSession: null,
+      streamingRun: null,
+    } as unknown as OsmatProductStore;
     const onOpenSettingsHost = vi.fn();
 
     const zhHtml = renderToStaticMarkup(
       createElement(
         I18nProvider,
         { locale: 'zh', setLocale: () => {} },
-        createElement(HostTelemetryModal, {
-          open: true,
-          onClose,
+        createElement(OsmatContextSidebar, {
           store,
+          isMobile: true,
           onOpenSettingsHost,
         }),
       ),
     );
+    expect(zhHtml).toContain('osmat-context-sidebar is-chat-drawer');
+    expect(zhHtml).not.toContain('host-telemetry-dialog');
     expect(zhHtml).toContain('aria-label="在设置中管理"');
     expect(zhHtml).toContain('title="在设置中管理"');
 
@@ -400,10 +418,9 @@ describe('HostTelemetryModal mobile settings button accessible name', () => {
       createElement(
         I18nProvider,
         { locale: 'en', setLocale: () => {} },
-        createElement(HostTelemetryModal, {
-          open: true,
-          onClose,
+        createElement(OsmatContextSidebar, {
           store,
+          isMobile: true,
           onOpenSettingsHost,
         }),
       ),
@@ -411,12 +428,11 @@ describe('HostTelemetryModal mobile settings button accessible name', () => {
     expect(enHtml).toContain('aria-label="Open in Settings"');
     expect(enHtml).toContain('title="Open in Settings"');
 
-    // Interactive click still closes modal and navigates to settings
+    // Interactive click closes drawer and navigates to settings
     const view = renderWithHarness(() =>
-      HostTelemetryModal({
-        open: true,
-        onClose,
+      OsmatContextSidebar({
         store,
+        isMobile: true,
         onOpenSettingsHost,
       }),
     );
@@ -424,7 +440,7 @@ describe('HostTelemetryModal mobile settings button accessible name', () => {
     expect(settingsBtn).not.toBeNull();
     expect(settingsBtn?.props.title).toBe('在设置中管理');
     settingsBtn!.props.onClick?.();
-    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(setRightSidebarOpen).toHaveBeenCalledWith(false);
     expect(onOpenSettingsHost).toHaveBeenCalledTimes(1);
   });
 });
@@ -604,5 +620,180 @@ describe('DevicesAndNodesPage observe fence, error fallback, and independent bus
     expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devKeyBack))?.props.disabled).toBe(false);
     expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devKeyHome))?.props.disabled).toBe(false);
     expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devTapBtn))?.props.disabled).toBe(false);
+  });
+
+  it('invalidates pre-hide observe/media promises and resets busy, error, and receipt state while keeping post-reshow requests active', async () => {
+    const zh = getMessages('zh');
+    let resolveLateObserve!: (v: Record<string, unknown>) => void;
+    let resolveFreshObserve!: (v: Record<string, unknown>) => void;
+    let resolveLateMedia!: (v: Record<string, unknown>) => void;
+
+    const pushToast = vi.fn();
+    const invokeShizukuAction = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, error: 'pre_hide_screen_err' })
+      .mockImplementationOnce(() => new Promise<Record<string, unknown>>((resolve) => { resolveLateObserve = resolve; }))
+      .mockImplementationOnce(() => new Promise<Record<string, unknown>>((resolve) => { resolveFreshObserve = resolve; }));
+    const invokeMediaAction = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, trackTitle: 'PreHide Track' })
+      .mockResolvedValueOnce({ ok: false, error: 'request_failed' })
+      .mockImplementationOnce(() => new Promise<Record<string, unknown>>((resolve) => { resolveLateMedia = resolve; }));
+
+    let store = makeDeviceStore({ pushToast, invokeShizukuAction, invokeMediaAction });
+    let view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    flushEffects();
+
+    // Establish pre-hide screenError, mediaReceipt, and mediaError
+    findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devRefreshPhoneScreen))!.props.onClick?.();
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devMediaPlayPause))!.props.onClick?.();
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devMediaNext))!.props.onClick?.();
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    expect(view.html).toContain('pre_hide_screen_err');
+    expect(view.html).toContain('PreHide Track');
+    expect(view.html).toContain('媒体控制失败：下一曲');
+
+    // Start in-flight observe and media requests before hiding
+    findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devRefreshPhoneScreen))!.props.onClick?.();
+    findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devMediaPlayPause))!.props.onClick?.();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devReading))?.props.disabled).toBe(true);
+    expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devMediaPlayPause))?.props.disabled).toBe(true);
+
+    // Hide section (true -> false) then re-show (false -> true)
+    store = makeDeviceStore({ pushToast, invokeShizukuAction, invokeMediaAction, hostCapabilities: { platform: 'windows', adbDevicesCount: 0 } });
+    renderWithHarness(() => DevicesAndNodesPage({ store }));
+    flushEffects();
+
+    store = makeDeviceStore({ pushToast, invokeShizukuAction, invokeMediaAction, hostCapabilities: { platform: 'windows', adbDevicesCount: 1 } });
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    flushEffects();
+    expect(view.html).not.toContain('role="alert"');
+    expect(view.html).not.toContain('PreHide Track');
+    expect(view.html).toContain(zh.devObserveHint);
+    expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devRefreshPhoneScreen))?.props.disabled).toBe(false);
+    expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devMediaPlayPause))?.props.disabled).toBe(false);
+
+    // Start newer post-reshow observe, then settle late pre-hide promises
+    pushToast.mockClear();
+    findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devRefreshPhoneScreen))!.props.onClick?.();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devReading))?.props.disabled).toBe(true);
+
+    resolveLateObserve({
+      ok: true,
+      screen: { packageName: 'org.example.prehide', displayId: 0 },
+      elements: [{ id: 1, text: 'Stale', clickable: true }],
+      screenshotBase64: 'PREHIDE_SHOT',
+    });
+    resolveLateMedia({ ok: true, trackTitle: 'Late PreHide Track' });
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    expect(view.html).not.toContain('org.example.prehide');
+    expect(view.html).not.toContain('PREHIDE_SHOT');
+    expect(view.html).not.toContain('Late PreHide Track');
+    expect(pushToast).not.toHaveBeenCalled();
+    expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devReading))?.props.disabled).toBe(true);
+
+    // Newer post-reshow observe resolves cleanly
+    resolveFreshObserve({
+      ok: true,
+      screen: { packageName: 'org.example.fresh', displayId: 0 },
+      elements: [{ id: 2, text: 'Fresh', clickable: true }],
+      screenshotBase64: 'FRESH_SHOT',
+    });
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    expect(view.html).toContain('org.example.fresh');
+    expect(view.html).toContain('FRESH_SHOT');
+    expect(findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devRefreshPhoneScreen))?.props.disabled).toBe(false);
+  });
+
+  it('renders the fresh post-tap screen on trace and replay drift while stopping trace/replay without tapped toast', async () => {
+    const zh = getMessages('zh');
+    const driftMsg = '界面或回执不匹配，已停止，请重新读屏。';
+    const baseScreen = {
+      packageName: 'org.example.reader', width: 720, height: 1280, displayId: 0, mode: 'main_screen',
+      elements: [{ id: 3, text: '课程', packageName: 'org.example.reader', bounds: [40, 40, 100, 100], clickable: true, editable: false }],
+    };
+    const driftedScreen = {
+      packageName: 'org.example.aftertap', width: 720, height: 1280, displayId: 0, mode: 'main_screen',
+      elements: [{ id: 9, text: '播放', packageName: 'org.example.aftertap', bounds: [40, 40, 100, 100], clickable: true, editable: false }],
+    };
+    const validReceipt = { ok: true, action: 'tap #3', x: 70, y: 70 };
+
+    const pushToast = vi.fn();
+    const invokeShizukuAction = vi
+      .fn()
+      // 1. Observe initial screen for trace
+      .mockResolvedValueOnce({ ok: true, code: 'OK', armed: true, screen: baseScreen, screenshotBase64: 'PRE_TAP_SHOT' })
+      // 2. Trace tap returns new post-tap screen with mismatched package (drift)
+      .mockResolvedValueOnce({ ok: true, code: 'OK', armed: true, screen: driftedScreen, screenshotBase64: 'TRACE_DRIFT_SHOT', steps: [validReceipt] })
+      // 3. Re-observe initial screen to build a valid replay skill
+      .mockResolvedValueOnce({ ok: true, code: 'OK', armed: true, screen: baseScreen, screenshotBase64: 'PRE_REPLAY_SHOT' })
+      // 4. Valid confirmed tap to record 1 step
+      .mockResolvedValueOnce({ ok: true, code: 'OK', armed: true, screen: baseScreen, screenshotBase64: 'PRE_REPLAY_SHOT', steps: [validReceipt] })
+      // 5. Replay tap returns new post-tap screen with mismatched receipt (drift)
+      .mockResolvedValueOnce({ ok: true, code: 'OK', armed: true, screen: driftedScreen, screenshotBase64: 'REPLAY_DRIFT_SHOT', steps: [{ ...validReceipt, x: 71 }] });
+
+    const store = makeDeviceStore({ pushToast, invokeShizukuAction });
+    let view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    flushEffects();
+
+    // Part A: Trace drift
+    findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devRefreshPhoneScreen))!.props.onClick?.();
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    findButton(view.tree, (b) => extractText(b.props.children).includes('录制导航点击'))!.props.onClick?.();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    expect(view.html).toContain('生成技能');
+
+    pushToast.mockClear();
+    findButton(view.tree, (b) => extractText(b.props.children) === zh.devTapBtn)!.props.onClick?.();
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+
+    expect(view.html).toContain('org.example.aftertap');
+    expect(view.html).toContain('TRACE_DRIFT_SHOT');
+    expect(view.html).not.toContain('PRE_TAP_SHOT');
+    expect(view.html).toContain('role="alert"');
+    expect(view.html).toContain(driftMsg);
+    expect(view.html).not.toContain('生成技能');
+    expect(pushToast).toHaveBeenCalledWith(driftMsg);
+    expect(pushToast).not.toHaveBeenCalledWith(zh.devTappedNode(3));
+
+    // Part B: Replay drift
+    findButton(view.tree, (b) => extractText(b.props.children).includes(zh.devRefreshPhoneScreen))!.props.onClick?.();
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    findButton(view.tree, (b) => extractText(b.props.children).includes('录制导航点击'))!.props.onClick?.();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    findButton(view.tree, (b) => extractText(b.props.children) === zh.devTapBtn)!.props.onClick?.();
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    findButton(view.tree, (b) => extractText(b.props.children).includes('生成技能'))!.props.onClick?.();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+    const replayBtn = findButton(view.tree, (b) => extractText(b.props.children).includes('1/1 · 点击 课程'));
+    expect(replayBtn).not.toBeNull();
+
+    pushToast.mockClear();
+    replayBtn!.props.onClick?.();
+    await flushMicrotasks();
+    view = renderWithHarness(() => DevicesAndNodesPage({ store }));
+
+    expect(view.html).toContain('org.example.aftertap');
+    expect(view.html).toContain('REPLAY_DRIFT_SHOT');
+    expect(view.html).not.toContain('PRE_REPLAY_SHOT');
+    expect(view.html).toContain('role="alert"');
+    expect(view.html).toContain(driftMsg);
+    expect(view.html).not.toContain('复制技能');
+    expect(view.html).not.toContain('回放完成');
+    expect(pushToast).toHaveBeenCalledWith(driftMsg);
+    expect(pushToast).not.toHaveBeenCalledWith(zh.devTappedNode(3));
   });
 });

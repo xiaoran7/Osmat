@@ -682,4 +682,51 @@ describe('ContextCollabPanel & Right Sidebar Collaboration Integration', () => {
     expect(findButtonByText(activeCard, '切入对话')?.props).toMatchObject({ disabled: false });
     expect(findButtonByText(activeCard, '顺序合并')?.props).toMatchObject({ disabled: false });
   });
+
+  it('renders diff fetch error message instead of collabDiffEmpty when slot diff returns HTTP 500', async () => {
+    const activeSlot = makeConflictSlot({
+      slotId: 'slot_diff_err',
+      taskTitle: 'Diff Error Slot',
+      status: 'active',
+      conflictFiles: undefined,
+      conflictIntents: undefined,
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/collab/overview')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, overview: makeOverview([activeSlot]) }) };
+      }
+      if (url.includes('/v1/collab/slots/slot_diff_err/diff')) {
+        return {
+          ok: false,
+          status: 500,
+          json: async () => ({
+            ok: false,
+            error: 'git_diff_failed',
+            message: 'fatal: ambiguous argument main...HEAD',
+          }),
+        };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    }));
+
+    const harness = createLifecycleHarness();
+    const store = makeStore();
+    renderWithHarness(harness, () => ContextCollabPanel({ store }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const treeBefore = renderWithHarness(harness, () => ContextCollabPanel({ store })) as ReactElement;
+    const detailsEl = findElement(
+      treeBefore,
+      (el) => el.type === 'details' && typeof el.props.className === 'string' && el.props.className.includes('ctx-collab-details'),
+    );
+    expect(detailsEl).not.toBeNull();
+    (detailsEl!.props.onToggle as (e: { currentTarget: { open: boolean } }) => void)({ currentTarget: { open: true } });
+    await new Promise((r) => setTimeout(r, 0));
+
+    const htmlAfter = renderToStaticMarkup(renderWithHarness(harness, () => ContextCollabPanel({ store })) as ReactElement);
+    expect(htmlAfter).toContain('<p class="ctx-collab-conflict-line">fatal: ambiguous argument main...HEAD</p>');
+    expect(htmlAfter).not.toContain(MESSAGES.zh.collabDiffEmpty);
+  });
 });

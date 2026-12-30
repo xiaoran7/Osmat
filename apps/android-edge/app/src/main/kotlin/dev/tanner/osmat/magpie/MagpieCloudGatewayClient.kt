@@ -199,36 +199,41 @@ class MagpieCloudGatewayClient(
             includeMagpieHeaders = plugin.enabled && sameOriginWithPlugin,
         )
         val endpointUrl = "${validated.baseUrl}${probeSpec.path}"
-        val res = executeRaw(validated, conn, "GET", probeSpec.path, null, probeSpec.extraHeaders, 8_000, probeSpec.omitBearerAuth)
-        if (!res.ok) {
-            val errMessage = MagpieModelProbeSupport.formatModelProbeFailure(json, endpointUrl, res, effectiveKey, conn.cfClientSecret)
-            val errCode = res.errorCode ?: "UPSTREAM_HTTP_${res.status}"
-            val out = buildJsonObject {
-                put("ok", false)
-                put("connected", false)
-                put("endpoint", endpointUrl)
-                put("count", 0)
-                put("models", JsonArray(emptyList()))
-                put("data", JsonArray(emptyList()))
-                put("upstreamStatus", res.status)
-                put("error", errCode)
-                put("message", errMessage)
-            }
-            return GatewayCallResult(false, 502, out.toString(), errorCode = errCode)
+        val outcome = MagpieModelProbeSupport.collectProbeModels(json, probeSpec) { pagePath, pageTimeoutMs ->
+            executeRaw(validated, conn, "GET", pagePath, null, probeSpec.extraHeaders, pageTimeoutMs, probeSpec.omitBearerAuth)
         }
-        val parsedList = MagpieModelProbeSupport.extractChatModelsArray(json, res.bodyJson)
-        if (parsedList == null) {
-            val out = buildJsonObject {
-                put("ok", false)
-                put("connected", false)
-                put("endpoint", endpointUrl)
-                put("count", 0)
-                put("models", JsonArray(emptyList()))
-                put("data", JsonArray(emptyList()))
-                put("error", "UPSTREAM_INVALID_PAYLOAD")
-                put("message", "接口响应中未包含 data[] 或 models[] 模型列表。")
+        val parsedList = when (outcome) {
+            is MagpieModelProbeSupport.ModelProbePagesOutcome.UpstreamError -> {
+                val res = outcome.result
+                val errMessage = MagpieModelProbeSupport.formatModelProbeFailure(json, endpointUrl, res, effectiveKey, conn.cfClientSecret)
+                val errCode = res.errorCode ?: "UPSTREAM_HTTP_${res.status}"
+                val out = buildJsonObject {
+                    put("ok", false)
+                    put("connected", false)
+                    put("endpoint", endpointUrl)
+                    put("count", 0)
+                    put("models", JsonArray(emptyList()))
+                    put("data", JsonArray(emptyList()))
+                    put("upstreamStatus", res.status)
+                    put("error", errCode)
+                    put("message", errMessage)
+                }
+                return GatewayCallResult(false, 502, out.toString(), errorCode = errCode)
             }
-            return GatewayCallResult(false, if (explicitProbe) 502 else 200, out.toString(), errorCode = "UPSTREAM_INVALID_PAYLOAD")
+            MagpieModelProbeSupport.ModelProbePagesOutcome.InvalidPayload -> {
+                val out = buildJsonObject {
+                    put("ok", false)
+                    put("connected", false)
+                    put("endpoint", endpointUrl)
+                    put("count", 0)
+                    put("models", JsonArray(emptyList()))
+                    put("data", JsonArray(emptyList()))
+                    put("error", "UPSTREAM_INVALID_PAYLOAD")
+                    put("message", "接口响应中未包含 data[] 或 models[] 模型列表。")
+                }
+                return GatewayCallResult(false, if (explicitProbe) 502 else 200, out.toString(), errorCode = "UPSTREAM_INVALID_PAYLOAD")
+            }
+            is MagpieModelProbeSupport.ModelProbePagesOutcome.Success -> outcome.models
         }
         if (parsedList.isEmpty() && explicitProbe) {
             val out = buildJsonObject {

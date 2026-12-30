@@ -373,7 +373,7 @@ describe('SSE binding cursor fencing and ownership gates', () => {
     expect(enriched.desktopActive).toBe(true);
   });
 
-  it('clears stale bindingCursor on optimistic local turn start so pre-send snapshots cannot overwrite it', () => {
+  it('preserves bindingCursor floor on optimistic local turn start while fencing pre-send snapshots', () => {
     const idleWithOldCursor = makeSession({
       executionState: 'idle',
       controlConnected: false,
@@ -392,7 +392,7 @@ describe('SSE binding cursor fencing and ownership gates', () => {
     );
     expect(optimistic[0]?.executionState).toBe('running');
     expect(optimistic[0]?.currentTurnId).toBe('turn-new');
-    expect(optimistic[0]?.bindingCursor).toBeUndefined();
+    expect(optimistic[0]?.bindingCursor).toBe(100);
 
     // A pre-send snapshot (started before Date.now()) with an unrelated cursor tick from another workstation
     // must NOT overwrite the newly accepted optimistic turn.
@@ -406,7 +406,7 @@ describe('SSE binding cursor fencing and ownership gates', () => {
     expect(reconciled[0]?.currentTurnId).toBe('turn-new');
   });
 
-  it('clears stale bindingCursor on confirmed control takeover/release so older high-cursor snapshots cannot roll back control', () => {
+  it('preserves bindingCursor floor on confirmed control takeover/release while fencing older high-cursor snapshots', () => {
     const idleWithOldCursor = makeSession({
       executionState: 'idle',
       controlConnected: false,
@@ -429,7 +429,7 @@ describe('SSE binding cursor fencing and ownership gates', () => {
     );
     expect(takenOver[0]?.controlConnected).toBe(true);
     expect(takenOver[0]?.bindingStateAtMs).toBe(1_700_000_020_000);
-    expect(takenOver[0]?.bindingCursor).toBeUndefined();
+    expect(takenOver[0]?.bindingCursor).toBe(100);
 
     // An in-flight /sessions snapshot started BEFORE takeover (T=15s < T=20s) whose global cursor
     // advanced to 105 due to another workstation's event must NOT roll back controlConnected to false.
@@ -441,7 +441,7 @@ describe('SSE binding cursor fencing and ownership gates', () => {
     const afterStaleSnap = stabilizeSessions(takenOver, [inFlightPreTakeover], 1_700_000_015_000, 105);
     expect(afterStaleSnap[0]?.controlConnected).toBe(true);
 
-    // Same invariant on release: clearing bindingCursor fences out pre-release high-cursor snapshots.
+    // Same invariant on release: preserved bindingCursor floor + same-client timestamp fences out pre-release high-cursor snapshots.
     const controlledWithCursor = makeSession({
       executionState: 'releasing_control',
       controlConnected: true,
@@ -463,7 +463,7 @@ describe('SSE binding cursor fencing and ownership gates', () => {
       1_700_000_030_000,
     );
     expect(released[0]?.controlConnected).toBe(false);
-    expect(released[0]?.bindingCursor).toBeUndefined();
+    expect(released[0]?.bindingCursor).toBe(120);
 
     const inFlightPreRelease = makeSession({
       executionState: 'idle',

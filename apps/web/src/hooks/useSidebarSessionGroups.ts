@@ -22,7 +22,7 @@ import {
 import type { ProductSettingsPatch } from '../types/product';
 
 export type GroupDialogState =
-  | { mode: 'create'; pendingMoveItem?: Conversation }
+  | { mode: 'create'; pendingMoveItem?: Conversation; pendingMoveItems?: readonly Conversation[] }
   | { mode: 'rename'; group: SessionGroup }
   | { mode: 'delete'; group: SessionGroup; memberCount: number }
   | null;
@@ -74,6 +74,7 @@ export function useSidebarSessionGroups({
     if (item.kind === 'local') {
       const ok = await assignSessionGroup(item.session.sessionId, targetId);
       if (!ok) return false;
+      if (item.mirror) assignOne(item.mirror, targetId);
     } else {
       assignOne(item, targetId);
     }
@@ -98,7 +99,15 @@ export function useSidebarSessionGroups({
       const results = await Promise.all(
         localItems.map((item) => assignSessionGroup(item.session.sessionId, targetId, { silent: true })),
       );
-      localSuccessCount = results.filter(Boolean).length;
+      const syncedMirrors: NonNullable<Extract<Conversation, { kind: 'local' }>['mirror']>[] = [];
+      results.forEach((ok, idx) => {
+        if (ok) {
+          localSuccessCount += 1;
+          const mirror = localItems[idx]?.mirror;
+          if (mirror) syncedMirrors.push(mirror);
+        }
+      });
+      if (syncedMirrors.length > 0) remoteGroups.assignMany(syncedMirrors, targetId);
       failedCount = results.length - localSuccessCount;
     }
     const succeededCount = remoteItems.length + localSuccessCount;
@@ -133,11 +142,22 @@ export function useSidebarSessionGroups({
     const saved = await updateSettings({ sessionGroups: result.groups }, { silent: true });
     if (!saved) return isEn ? 'Failed to save folder.' : '保存分组失败，请重试。';
     const pendingItem = dialog?.mode === 'create' ? dialog.pendingMoveItem : undefined;
+    const pendingItems = dialog?.mode === 'create' ? dialog.pendingMoveItems : undefined;
     setDialog(null);
-    if (pendingItem) {
+    if (pendingItems && pendingItems.length > 0) {
+      const localItems = pendingItems.filter((item): item is Extract<Conversation, { kind: 'local' }> => item.kind === 'local');
+      const remoteItems = pendingItems.filter((item): item is Exclude<Conversation, { kind: 'local' }> => item.kind !== 'local');
+      if (remoteItems.length > 0) remoteGroups.assignMany(remoteItems, result.group.id);
+      const localResults = await Promise.all(localItems.map((item) => assignSessionGroup(item.session.sessionId, result.group.id, { silent: true })));
+      const mirrors = localItems.flatMap((item, idx) => (localResults[idx] && item.mirror ? [item.mirror] : []));
+      if (mirrors.length > 0) remoteGroups.assignMany(mirrors, result.group.id);
+      const okCount = remoteItems.length + localResults.filter(Boolean).length;
+      pushToast(isEn ? `Created "${result.group.name}" and moved ${okCount} session(s)` : `已创建「${result.group.name}」并移入 ${okCount} 个会话`);
+    } else if (pendingItem) {
       let moved = true;
       if (pendingItem.kind === 'local') {
         moved = await assignSessionGroup(pendingItem.session.sessionId, result.group.id, { silent: true });
+        if (moved && pendingItem.mirror) remoteGroups.assignOne(pendingItem.mirror, result.group.id);
       } else {
         remoteGroups.assignOne(pendingItem, result.group.id);
       }
@@ -212,6 +232,10 @@ export function useSidebarSessionGroups({
     setDialog({ mode: 'create', pendingMoveItem });
   }, []);
 
+  const openCreateDialogForBatch = useCallback((pendingMoveItems: readonly Conversation[]) => {
+    setDialog({ mode: 'create', pendingMoveItems });
+  }, []);
+
   const openRenameDialog = useCallback((group: SessionGroup) => {
     setDialog({ mode: 'rename', group });
   }, []);
@@ -228,6 +252,7 @@ export function useSidebarSessionGroups({
     validGroupIds,
     dialog,
     openCreateDialog,
+    openCreateDialogForBatch,
     openRenameDialog,
     openDeleteDialog,
     closeDialog,

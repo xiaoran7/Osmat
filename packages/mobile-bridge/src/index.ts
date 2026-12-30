@@ -33,6 +33,7 @@ export {
 export {
   FLOOR_JOB_ISOLATION_POLICY,
   PROTECTED_VAULT_OR_UAC_EXECUTABLES,
+  SELF_OSMAT_BINARIES,
   evaluateWindowsDesktopAction,
   type EvaluateWindowsDesktopActionParams,
 } from './windows-guard.js';

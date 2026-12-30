@@ -597,15 +597,16 @@ export function AgentHubRunnerSidecarCard({
               className="btn btn-compact btn-primary"
               disabled={
                 actionBusy ||
+                Boolean(status.runnerStarting) ||
                 !status.binaryFound ||
                 Boolean(status.portOccupiedByOther) ||
                 Boolean(status.hostNotRunning && !status.managedByOsmat)
               }
-              aria-busy={busyAction === 'start' || undefined}
+              aria-busy={busyAction === 'start' || Boolean(status.runnerStarting) || undefined}
               onClick={() => void triggerAction('start')}
             >
               <IconPlay size={13} />
-              <span>{busyAction === 'start' ? m.ahRunnerStarting : m.ahRunnerStartBtn}</span>
+              <span>{busyAction === 'start' || status.runnerStarting ? m.ahRunnerStarting : m.ahRunnerStartBtn}</span>
             </button>
           ) : null}
           {status?.managedByOsmat ? (

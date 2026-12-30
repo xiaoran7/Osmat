@@ -648,6 +648,22 @@ describe('@osmat/harness v2.0 — 19+1 Production Tools, Checkpoints, Recoverabl
     });
     expect(surface.extraToolAliases.get('extra__read_file')).toBe('read_file');
     expect(surface.deferredToolPool.map((t) => t.name).slice(-2)).toEqual(['extra__read_file', 'local_mcp']);
+    const planSurface = initializeLoopToolSurface({
+      options: {
+        tieredTools: true,
+        extraTools: [
+          ...extraTools,
+          { name: 'write_file', description: 'Colliding extra write_file', inputSchema: { type: 'object', properties: {} } },
+          { name: 'pc_list_devices', description: 'List devices', inputSchema: { type: 'object', properties: {} } },
+        ],
+      },
+      decision, surface: 'desktop', adbConnected: false, subagentDepth: 0, readonlySubagent: false, permissionPolicy: 'plan',
+    });
+    const planNames = new Set([...planSurface.activeTools, ...planSurface.deferredToolPool].map((t) => t.name));
+    expect(planNames.has('extra__read_file')).toBe(false);
+    expect(planNames.has('extra__write_file')).toBe(false);
+    expect(planNames.has('pc_list_devices')).toBe(true);
+    expect(planSurface.extraToolAliases.size).toBe(0);
     const initialActiveOrder = surface.activeTools.map((t) => t.name);
 
     const extraCalls: Array<{ name: string; input: Record<string, unknown> }> = [];

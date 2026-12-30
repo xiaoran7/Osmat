@@ -15,6 +15,16 @@ export const SKILL_ORIGIN_FILE = '.osmat-origin.json';
 
 const VALID_SKILL_CATS = new Set<SkillCategory>(['mobile', 'code', 'desktop', 'devops', 'custom']);
 const FRONTMATTER_DELIMITER_RE = /^---[ \t]*$/;
+const YAML_BLOCK_SCALAR_RE = /^[>|][-+]?$/;
+
+function formatFrontmatterScalar(raw: string): string {
+  const clean = raw.replace(/[\r\n]+/g, ' ').trim();
+  if (!clean) return '';
+  if (YAML_BLOCK_SCALAR_RE.test(clean) || /^["']|["']$/.test(clean)) {
+    return `"${clean}"`;
+  }
+  return clean;
+}
 
 export function sanitizeSkillSlug(raw: string): string {
   return raw.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'custom-skill';
@@ -28,7 +38,7 @@ function frontmatterLines(lines: string[]): string[] {
 
 function parseSkillFrontmatter(raw: string): { meta: Record<string, string>; body: string } {
   const lf = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  const meta: Record<string, string> = {};
+  const meta: Record<string, string> = Object.create(null);
   const allLines = lf.split('\n');
   if (allLines.length >= 2 && FRONTMATTER_DELIMITER_RE.test(allLines[0]!)) {
     const closeIdx = allLines.findIndex((line, i) => i > 0 && FRONTMATTER_DELIMITER_RE.test(line));
@@ -41,13 +51,16 @@ function parseSkillFrontmatter(raw: string): { meta: Record<string, string>; bod
         const colon = line.indexOf(':');
         if (colon <= 0) continue;
         const k = line.slice(0, colon).trim().toLowerCase();
-        let v = line.slice(colon + 1).trim().replace(/^["']|["']$/g, '');
-        if (/^[>|][-+]?$/.test(v)) {
+        const rawVal = line.slice(colon + 1).trim();
+        let v: string;
+        if (YAML_BLOCK_SCALAR_RE.test(rawVal)) {
           const rest = lines.slice(index + 1);
           const end = rest.findIndex((next) => /^\S/.test(next));
           v = rest.slice(0, end === -1 ? undefined : end).map((next) => next.trim()).filter(Boolean).join(' ');
+        } else {
+          v = rawVal.replace(/^["']|["']$/g, '');
         }
-        if (k && v) meta[k] = v;
+        if (k && v && !(k in meta)) meta[k] = v;
       }
       return { meta, body };
     }
@@ -221,15 +234,20 @@ export function loadDiskSkillsFromOsmatHome(
 
 export function formatSkillMarkdown(skill: SkillDocument): string {
   const slug = sanitizeSkillSlug(skill.id);
+  const categoryRaw = skill.category.replace(/[\r\n]+/g, ' ').trim().toLowerCase() as SkillCategory;
+  const category: SkillCategory = VALID_SKILL_CATS.has(categoryRaw) ? categoryRaw : 'custom';
+  const requiresTools = skill.requiresTools
+    .map((tool) => tool.replace(/[\r\n]+/g, ' ').replace(/,/g, '').trim())
+    .filter(Boolean);
   return [
     '---',
     `id: ${slug}`,
-    `name: ${skill.name.replace(/\r?\n/g, ' ')}`,
-    `category: ${skill.category}`,
-    `summary: ${skill.summary.replace(/\r?\n/g, ' ')}`,
+    `name: ${formatFrontmatterScalar(skill.name)}`,
+    `category: ${category}`,
+    `summary: ${formatFrontmatterScalar(skill.summary)}`,
     `autoLoad: ${skill.autoLoad ? 'true' : 'false'}`,
     `enabled: ${skill.enabled ? 'true' : 'false'}`,
-    ...(skill.requiresTools.length > 0 ? [`requiresTools: ${skill.requiresTools.join(',')}`] : []),
+    ...(requiresTools.length > 0 ? [`requiresTools: ${formatFrontmatterScalar(requiresTools.join(','))}`] : []),
     '---',
     '',
     skill.content.replace(/\r\n/g, '\n').trimEnd(),

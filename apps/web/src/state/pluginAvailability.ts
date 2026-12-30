@@ -40,6 +40,38 @@ export function isOptionalPluginHostSupported(connectionMode: string): boolean {
   return connectionMode !== 'platform-gateway' && connectionMode !== 'browser-local';
 }
 
+export interface OptionalPluginPendingInput extends OptionalPluginAvailabilityInput {
+  targetSubView?: string | null;
+  category?: 'plugins' | 'usage';
+}
+
+function isSinglePluginRuntimePending(
+  plugin: PluginAvailabilityState | null | undefined,
+): boolean {
+  if (!plugin) return false;
+  if (plugin.installed === false || plugin.lifecycle?.installed === false) return false;
+  return plugin.configLoaded === false;
+}
+
+export function isOptionalPluginRuntimePending({
+  connectionMode,
+  magpiePlugin,
+  dovetPlugin,
+  targetSubView,
+  category = 'plugins',
+}: OptionalPluginPendingInput): boolean {
+  if (!isOptionalPluginHostSupported(connectionMode)) return false;
+  const trimmed = targetSubView?.trim();
+  if (!trimmed) return false;
+  if (trimmed === 'magpie' || (category === 'plugins' && trimmed === 'magpie-telemetry')) {
+    return isSinglePluginRuntimePending(magpiePlugin);
+  }
+  if (category === 'plugins' && trimmed === 'dovet') {
+    return isSinglePluginRuntimePending(dovetPlugin);
+  }
+  return false;
+}
+
 export function isSettingsPluginTrigger(settingsOpen: boolean, settingsCategory?: string | null): boolean {
   return settingsOpen && (settingsCategory === 'plugins' || settingsCategory === 'usage');
 }

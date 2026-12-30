@@ -27,7 +27,6 @@ import {
   configureLocalMcpPool,
   deleteHttpSessionEntry,
   disposeLocalMcpPool,
-  evictMcpServerFromPool,
   extractMcpTextContent,
   getHttpSessionPool,
   getHttpSignatureVersion,
@@ -37,6 +36,7 @@ import {
   parseSseJsonRpcMessages,
   registerMcpPoolOwnerSignatures,
   releaseMcpPoolOwner,
+  releaseMcpPoolOwnerSignature,
   setHttpSessionEntry,
   terminateMcpChildTree,
   validateMcpInitializeResponse,
@@ -534,7 +534,11 @@ export function buildLocalMcpToolsRuntime(options?: {
       return { ok: false, isError: true, content: JSON.stringify({ ok: false, error: `Unknown MCP server "${serverName}". Available: ${names.join(', ')}` }) };
     }
     if (initialCfg.source === 'project' && !isProjectMcpApproved(options?.workspaceRoot, options?.osmatHomeDir)) {
-      evictMcpServerFromPool(initialCfg);
+      if (!hasExplicitServers) {
+        loadLocalMcpServers(loadOptions);
+      } else if (ownerId) {
+        releaseMcpPoolOwnerSignature(ownerId, buildMcpServerSignature(initialCfg));
+      }
       return {
         ok: false,
         isError: true,
@@ -551,7 +555,6 @@ export function buildLocalMcpToolsRuntime(options?: {
     if (!hasExplicitServers) {
       const liveCfg = loadLocalMcpServers(loadOptions).find((s) => s.name === initialCfg.name);
       if (!liveCfg) {
-        evictMcpServerFromPool(initialCfg);
         return {
           ok: false,
           isError: true,

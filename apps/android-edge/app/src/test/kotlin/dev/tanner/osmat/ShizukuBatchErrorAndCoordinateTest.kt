@@ -51,6 +51,7 @@ class ShizukuBatchErrorAndCoordinateTest {
         controller: ShizukuController,
         keyguardLocked: () -> Boolean = { false },
         displaySizeProvider: () -> Pair<Int, Int> = { 1080 to 2400 },
+        activeDisplayId: Int? = null,
         xmlProvider: () -> ShizukuBinderManager.ShizukuXmlDumpResult,
         onExec: (List<String>) -> ShizukuBinderManager.ShizukuExecResult,
     ): ShizukuStepExecutor.StepBackend = object : ShizukuStepExecutor.StepBackend {
@@ -65,7 +66,7 @@ class ShizukuBatchErrorAndCoordinateTest {
             armed = controller.isArmed,
             armMode = controller.armMode,
             keyguardLocked = keyguardLocked(),
-            virtualDisplayId = null,
+            virtualDisplayId = activeDisplayId,
             lastError = null,
         )
 
@@ -75,6 +76,7 @@ class ShizukuBatchErrorAndCoordinateTest {
         override suspend fun setClipboardText(text: String) = true
         override fun resolveLaunchComponent(query: String) = "com.taobao.taobao" to "com.taobao.taobao/.TBMainActivity"
         override fun displaySize(displayId: Int) = displaySizeProvider()
+        override fun activeDisplayId() = activeDisplayId
     }
 
     private val taobaoDumpsys = """
@@ -550,5 +552,114 @@ class ShizukuBatchErrorAndCoordinateTest {
         assertEquals(true, invalidAfterRotate["recoverable"]?.jsonPrimitive?.booleanOrNull)
         assertEquals(listOf(listOf("input", "tap", "200", "240")), inputCalls)
         assertRecordedStep1Tap(invalidAfterRotate["steps"]?.jsonArray)
+    }
+
+    @Test
+    fun executeActions_scalesNormalizedSwipeCoordinatesAndPreservesIntegerPixels() = runTest {
+        val controller = generateArmedController()
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = taobaoXml) },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = taobaoDumpsys)
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        val res = executor.executeActions(
+            listOf(
+                "swipe 0.5 0.8 0.5 0.2",
+                "swipe 0.0 1.0 1.0 0.0 450",
+                "swipe 0 1 1 0 200",
+                "swipe 120 800 960 800 280",
+            ),
+        )
+        assertEquals(true, res["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(
+            listOf(
+                listOf("input", "swipe", "540", "1920", "540", "480", "320"),
+                listOf("input", "swipe", "0", "2399", "1079", "0", "450"),
+                listOf("input", "swipe", "0", "1", "1", "0", "200"),
+                listOf("input", "swipe", "120", "800", "960", "800", "280"),
+            ),
+            inputCalls,
+        )
+        assertEquals(4, res["steps"]?.jsonArray?.size)
+    }
+
+    @Test
+    fun executeActions_scalesNormalizedSwipeOnVirtualDisplayWithDisplayFlag() = runTest {
+        val controller = generateArmedController()
+        val inputCalls = ArrayList<List<String>>()
+        val vdDumpsys = """
+            Display #7 (type VIRTUAL):
+              topResumedActivity=ActivityRecord{77b u0 com.taobao.taobao/.TBMainActivity t21}
+        """.trimIndent()
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = { 720 to 1280 },
+            activeDisplayId = 7,
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = "") },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = vdDumpsys)
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        val res = executor.executeActions(listOf("swipe 0.5 0.8 0.5 0.2 350", "swipe 0.0 0.0 1.0 1.0"))
+        assertEquals(true, res["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(
+            listOf(
+                listOf("input", "-d", "7", "swipe", "360", "1024", "360", "256", "350"),
+                listOf("input", "-d", "7", "swipe", "0", "0", "719", "1279", "320"),
+            ),
+            inputCalls,
+        )
+        assertEquals(2, res["steps"]?.jsonArray?.size)
+    }
+
+    @Test
+    fun executeActions_rejectsNonFiniteSwipeCoordinatesWithoutDispatchingInput() = runTest {
+        val controller = generateArmedController()
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = taobaoXml) },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = taobaoDumpsys)
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        val invalidActions = listOf(
+            "swipe NaN 0.8 0.5 0.2",
+            "swipe 0.5 Infinity 0.5 0.2",
+            "swipe 0.5 0.8 -Infinity 0.2",
+            "swipe 0.5 0.8 0.5 NaN",
+        )
+        for (action in invalidActions) {
+            val res = executor.executeActions(listOf(action))
+            assertEquals("Expected ok=false for '$action'", false, res["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("Expected INVALID_ACTION for '$action'", "INVALID_ACTION", res["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Expected recoverable=true for '$action'", true, res["recoverable"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("Expected empty steps for first-step failure '$action'", 0, res["steps"]?.jsonArray?.size)
+        }
+        assertTrue("No input command should be dispatched for non-finite swipe coordinates", inputCalls.isEmpty())
     }
 }

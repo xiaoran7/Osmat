@@ -1,6 +1,5 @@
 package dev.tanner.osmat.agenthub
 
-import dev.tanner.osmat.keepalive.LoopbackHttpSupport
 import dev.tanner.osmat.security.SecureConfigStore
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -559,10 +558,7 @@ class NativeAgentHubKeepAliveStream(
                     backoffMs = backoffPolicy.initialBackoffMs
                     continue
                 }
-                val code = LoopbackHttpSupport.readResponseCodeSafely(conn)
-                if (code < 100) {
-                    throw java.io.IOException("Upstream closed before HTTP status (code=$code)")
-                }
+                val code = AgentHubHttpCancelSupport.readResponseCodeWithWatchdog(conn, agentHubClient.ssePreHeaderTimeoutMs)
                 if (code !in 200..299) {
                     val retryAfterHeader = runCatching { conn.getHeaderField("Retry-After") }.getOrNull()
                     resetFailedConnectState(conn, loopGeneration)
@@ -620,7 +616,6 @@ class NativeAgentHubKeepAliveStream(
                     backoffMs = recordAndWaitBackoff(backoffMs, null)
                     continue
                 }
-                conn.readTimeout = AgentHubGatewayClient.SSE_READ_TIMEOUT_MS
 
                 val epoch = conn.getHeaderField("x-agenthub-replay-epoch")?.trim()?.takeIf { it.isNotEmpty() }
                 var epochChanged = false

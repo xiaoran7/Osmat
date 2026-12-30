@@ -2,7 +2,16 @@ package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
+import dev.tanner.osmat.security.PcSessionContextSupport.isStrictJsonTrue
 import dev.tanner.osmat.security.SecureConfigStore
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.util.Locale
 
 /**
  * Pure staging and commit helpers for on-device context compaction.
@@ -19,8 +28,140 @@ internal object OnDeviceCompactionSupport {
     private const val FAILED_TOOL_FOLD_TAIL_CHARS = 120
     private const val FOLD_FOCUS_MAX_CHARS = 140
     private const val FOLDED_TOOL_RESULT_PREFIX = "[Folded "
+    private const val MAX_SAFE_CURSOR = 9_007_199_254_740_991L
     private const val CHECKPOINT_HEADER = "[Context Checkpoint Summary]\n"
     const val PC_SESSION_CHECKPOINT_LINE_PREFIX = "pc_control read_session: "
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    private fun JsonElement?.trimmedStrOrNull(): String? {
+        val prim = this as? JsonPrimitive ?: return null
+        return if (prim.isString) prim.content.trim().takeIf { it.isNotEmpty() } else null
+    }
+
+    private fun JsonElement?.strictBooleanOrNull(): Boolean? {
+        val prim = this as? JsonPrimitive ?: return null
+        if (prim.isString) return null
+        return when (prim.content) {
+            "true" -> true
+            "false" -> false
+            else -> null
+        }
+    }
+
+    private fun JsonElement?.strictCursorOrNull(): Long? {
+        val prim = this as? JsonPrimitive ?: return null
+        if (prim.isString) return null
+        return prim.content.toLongOrNull()?.takeIf { it in 0L..MAX_SAFE_CURSOR }
+    }
+
+    private fun isAlreadyFoldedContent(raw: String): Boolean {
+        if (raw.startsWith(FOLDED_TOOL_RESULT_PREFIX)) return true
+        val trimmed = raw.trimStart()
+        if (!trimmed.startsWith("{") || !trimmed.contains("\"folded\"")) return false
+        val obj = runCatching { json.parseToJsonElement(trimmed) as? JsonObject }.getOrNull() ?: return false
+        return obj["folded"].isStrictJsonTrue()
+    }
+
+    private fun isStructuredFoldTool(toolName: String): Boolean =
+        PcSessionContextSupport.isRemotePcToolName(toolName) ||
+            PcSessionContextSupport.isContextCheckpointToolName(toolName)
+
+    private fun extractAccountTags(obj: JsonObject, data: JsonObject): Pair<String?, String?> {
+        val origin = obj[PcSessionContextSupport.PC_SESSION_ORIGIN_KEY].trimmedStrOrNull()
+            ?: data[PcSessionContextSupport.PC_SESSION_ORIGIN_KEY].trimmedStrOrNull()
+        val authFp = obj[PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY].trimmedStrOrNull()
+            ?: data[PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY].trimmedStrOrNull()
+        return origin to authFp
+    }
+
+    private fun formatStructuredFoldedJson(
+        toolName: String,
+        raw: String,
+        isError: Boolean,
+        foldOnly: Boolean,
+        foldFocusNote: String,
+        hasImages: Boolean,
+    ): String? {
+        val normalizedTool = toolName.trim().lowercase(Locale.US)
+        val parsed = runCatching { json.parseToJsonElement(raw) }.getOrNull()
+        var origin: String? = null
+        var authFp: String? = null
+        var pcRoot: JsonObject? = null
+        var pcData: JsonObject? = null
+
+        when (parsed) {
+            is JsonObject -> {
+                val data = parsed["data"] as? JsonObject ?: parsed
+                val tags = extractAccountTags(parsed, data)
+                origin = tags.first
+                authFp = tags.second
+                if (normalizedTool == "pc_control") {
+                    pcRoot = parsed
+                    pcData = data
+                }
+            }
+            is JsonArray -> {
+                val scopes = LinkedHashSet<Pair<String, String>>()
+                for (elem in parsed) {
+                    val item = elem as? JsonObject ?: continue
+                    val hasOriginKey = PcSessionContextSupport.PC_SESSION_ORIGIN_KEY in item
+                    val hasFpKey = PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY in item
+                    if (!hasOriginKey && !hasFpKey) continue
+                    val itemOrigin = item[PcSessionContextSupport.PC_SESSION_ORIGIN_KEY].trimmedStrOrNull()
+                    val itemFp = item[PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY].trimmedStrOrNull()
+                    if (itemOrigin == null || itemFp == null) return null
+                    scopes.add(itemOrigin to itemFp)
+                }
+                if (scopes.size > 1) return null
+                scopes.singleOrNull()?.let { (o, fp) ->
+                    origin = o
+                    authFp = fp
+                }
+            }
+            else -> Unit
+        }
+
+        val folded = buildJsonObject {
+            put("folded", true)
+            put("tool", normalizedTool)
+            put("originalChars", raw.length)
+            if (isError) put("failed", true)
+            if (!isError && foldOnly && foldFocusNote.isNotEmpty()) put("note", foldFocusNote)
+            if (pcRoot != null && pcData != null) {
+                val runnerId = pcData["runnerId"].trimmedStrOrNull()
+                val hubSessionId = pcData["hubSessionId"].trimmedStrOrNull()
+                val cursor = pcData["cursor"].strictCursorOrNull()
+                val commandId = pcData["commandId"].trimmedStrOrNull()
+                val status = pcData["status"].trimmedStrOrNull()
+                val state = pcData["state"].trimmedStrOrNull()
+                val code = pcData["code"].trimmedStrOrNull() ?: pcRoot["code"].trimmedStrOrNull()
+                if (runnerId != null && hubSessionId != null && cursor != null) {
+                    put("runnerId", runnerId)
+                    put("hubSessionId", hubSessionId)
+                    put("cursor", cursor)
+                    commandId?.let { put("commandId", it) }
+                    status?.let { put("status", it) }
+                    state?.let { put("state", it) }
+                    code?.let { put("code", it) }
+                    pcData["has_more"].strictBooleanOrNull()?.let { put("has_more", it) }
+                    if (pcData["reset"].isStrictJsonTrue()) put("reset", true)
+                    if (pcData["local"].isStrictJsonTrue()) put("local", true)
+                } else {
+                    runnerId?.let { put("runnerId", it) }
+                    hubSessionId?.let { put("hubSessionId", it) }
+                    commandId?.let { put("commandId", it) }
+                    status?.let { put("status", it) }
+                    state?.let { put("state", it) }
+                    code?.let { put("code", it) }
+                }
+            }
+            origin?.let { put(PcSessionContextSupport.PC_SESSION_ORIGIN_KEY, it) }
+            authFp?.let { put(PcSessionContextSupport.PC_SESSION_AUTH_FP_KEY, it) }
+        }.toString()
+
+        return if (hasImages || folded.length < raw.length) folded else null
+    }
 
     private fun formatFoldedToolResult(
         msg: PhoneDirectWireClient.AgentMessage.ToolResult,
@@ -30,16 +171,38 @@ internal object OnDeviceCompactionSupport {
     ): String? {
         val hasImages = msg.images.isNotEmpty()
         val raw = msg.content
-        if (!hasImages && raw.startsWith(FOLDED_TOOL_RESULT_PREFIX)) return null
+        if (!hasImages && isAlreadyFoldedContent(raw)) return null
+        val structured = isStructuredFoldTool(msg.toolName)
         if (!msg.isError) {
             if (!hasImages && raw.length <= FOLD_TOOL_RESULT_CHAR_THRESHOLD) return null
-            return if (foldOnly && foldFocusNote.isNotEmpty()) {
+            if (structured) {
+                return formatStructuredFoldedJson(
+                    toolName = msg.toolName,
+                    raw = raw,
+                    isError = false,
+                    foldOnly = foldOnly,
+                    foldFocusNote = foldFocusNote,
+                    hasImages = hasImages,
+                )
+            }
+            val folded = if (foldOnly && foldFocusNote.isNotEmpty()) {
                 "[Folded ${msg.toolName}, ${raw.length} chars: $foldFocusNote]"
             } else {
                 "[Folded ${msg.toolName}, ${raw.length} chars]"
             }
+            return if (hasImages || folded.length < raw.length) folded else null
         }
         if (!allowFailed) return null
+        if (structured) {
+            return formatStructuredFoldedJson(
+                toolName = msg.toolName,
+                raw = raw,
+                isError = true,
+                foldOnly = foldOnly,
+                foldFocusNote = foldFocusNote,
+                hasImages = hasImages,
+            )
+        }
         if (raw.length > FAILED_TOOL_FOLD_HEAD_CHARS + FAILED_TOOL_FOLD_TAIL_CHARS) {
             val omitted = raw.length - FAILED_TOOL_FOLD_HEAD_CHARS - FAILED_TOOL_FOLD_TAIL_CHARS
             val head = raw.take(FAILED_TOOL_FOLD_HEAD_CHARS).trimEnd()

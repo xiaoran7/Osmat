@@ -12,6 +12,7 @@ import {
   useResolvedHostPluginRegistry,
   type HostPluginRegistry,
 } from '../plugins';
+import { isOptionalPluginRuntimePending } from '../state/pluginAvailability';
 import { DEFAULT_UI_PREFS, type OsmatUiPreferences } from '../state/uiPreferences';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
@@ -61,6 +62,7 @@ import { SettingsLocalMcpPanel } from './SettingsLocalMcpPanel';
 import { SettingsBackupCard } from './SettingsBackupCard';
 import { SettingsDiagnosticsCard } from './SettingsDiagnosticsCard';
 import { ClientUpdateRow } from './ClientUpdateRow';
+import { DesktopHotkeySettingRow } from './DesktopHotkeySettingRow';
 
 export type PluginSubView =
   | 'root'
@@ -147,6 +149,13 @@ export function SettingsPluginsPanel({
   const [runnerParent, setRunnerParent] = useState<PluginSubView>('root');
   const { containerRef, captureOpener } = useSettingsSubViewFocus({ subView, rootView: 'root', settingsOpen });
 
+  const pluginRuntimePending = isOptionalPluginRuntimePending({
+    connectionMode: store.connectionMode,
+    magpiePlugin,
+    dovetPlugin,
+    targetSubView: subView,
+    category: 'plugins',
+  });
   const fallbackSubView = resolveSettingsPluginSubViewFallback(registry, subView);
 
   useEffect(() => {
@@ -156,17 +165,18 @@ export function SettingsPluginsPanel({
   }, [settingsOpen, subView]);
 
   useEffect(() => {
-    if (fallbackSubView !== null && fallbackSubView !== subView) {
-      setSubView(fallbackSubView);
-    }
-  }, [fallbackSubView, subView]);
-
-  useEffect(() => {
     if (initialSubView && initialSubViewSeq > 0) {
       setRunnerParent('root');
       setSubView(isAndroidHost && initialSubView === 'runner' ? 'root' : initialSubView);
     }
   }, [initialSubView, initialSubViewSeq, isAndroidHost]);
+
+  useEffect(() => {
+    if (pluginRuntimePending) return;
+    if (fallbackSubView !== null && fallbackSubView !== subView) {
+      setSubView(fallbackSubView);
+    }
+  }, [pluginRuntimePending, fallbackSubView, subView]);
 
   useEffect(() => {
     if (isAndroidHost && subView === 'runner') {
@@ -573,6 +583,8 @@ export function SettingsSystemPanel({
                 disabled={launchAtLoginPending}
                 onChange={(on) => { void handleToggleLaunchAtLogin(on); }}
               />
+              <SettingsDivider />
+              <DesktopHotkeySettingRow isEn={isEn} onToast={store.pushToast} />
               <SettingsDivider />
             </>
           ) : null}

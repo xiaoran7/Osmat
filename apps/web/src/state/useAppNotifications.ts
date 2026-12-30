@@ -10,7 +10,7 @@ import { getAgentBrandMeta, isLiveWaitingExecutionState, isRemoteSessionRunning,
 import { collectCurrentTurnTools, extractLivePlanSteps, overlayToolLabel, resolveAnchoredRemoteTurnStart } from '../lib/liveTurnProgress';
 import { ensureDesktopAudioGestureUnlock } from './desktopAlertSound';
 import { androidWorkBridge, hasAndroidNotificationBridge } from './notificationsBridge';
-import { questionKey } from './agentHubInterventions';
+import { questionAttemptKey } from './agentHubInterventions';
 import { peekRemoteSession } from './agentHubPreload';
 import {
   buildServerHubFcmSyncKey,
@@ -395,7 +395,7 @@ export function useAppNotifications(params: {
   // Global AgentHub Remote Question OS Notifications
   const seenRemoteQuestionsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    const activeIds = new Set(agentHub.allPendingQuestions.map((q) => questionKey(q.runnerId, q)));
+    const activeIds = new Set(agentHub.allPendingQuestions.map((q) => questionAttemptKey(q.runnerId, q)));
     for (const id of Array.from(seenRemoteQuestionsRef.current)) {
       if (!activeIds.has(id)) seenRemoteQuestionsRef.current.delete(id);
     }
@@ -408,8 +408,8 @@ export function useAppNotifications(params: {
       scopeCounts.set(scope, (scopeCounts.get(scope) ?? 0) + 1);
     }
     for (const q of agentHub.allPendingQuestions) {
-      const key = questionKey(q.runnerId, q);
-      if (seenRemoteQuestionsRef.current.has(key)) continue;
+      const key = questionAttemptKey(q.runnerId, q);
+      if (seenRemoteQuestionsRef.current.has(key) || q.answerState?.status === 'pending') continue;
       seenRemoteQuestionsRef.current.add(key);
       triggerTactileFeedback('warning');
       const multiQuestionTurn = (scopeCounts.get(questionScope(q)) ?? 0) > 1;

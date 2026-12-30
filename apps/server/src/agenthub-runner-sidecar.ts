@@ -588,7 +588,7 @@ export class AgentHubRunnerSidecarManager {
           return buildHostSupervisedNotRunningResult(current);
         }
       } else {
-        if (!current.binaryFound) {
+        if (!current.binaryFound && !current.runnerStarting) {
           return {
             ok: false,
             status: current,

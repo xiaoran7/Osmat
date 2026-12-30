@@ -505,4 +505,86 @@ class ShizukuPrivilegeLossTest {
         assertEquals("USER_UNLOCK_REQUIRED", res.code)
         assertFalse(controller.isArmed)
     }
+
+    @Test
+    fun permissionRevokedDuringOnServiceConnectedReturnsNullWithoutRpcOrTimeoutOverwrite() = runTest {
+        val kp = generateEcKeyPair()
+        val probe = FakeShizukuRuntimeProbe()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+
+        // 1. Direct bindServiceSuspend returns null and preserves revocation reason with single unbind
+        armWithKey(controller, kp)
+        val binderForBind = FakeShellServiceBinder()
+        probe.bindBehavior = { conn ->
+            probe.permissionGranted = false
+            conn.onServiceConnected(null, binderForBind)
+            true
+        }
+        assertNull(manager.bindServiceSuspend())
+        assertFalse(controller.isArmed)
+        assertEquals(1, probe.unbindCount)
+        assertEquals("Shizuku permission revoked.", manager.refreshState().lastError)
+
+        // 2. execAllowlisted executes zero RPCs on the revoked binder and preserves revocation reason
+        probe.permissionGranted = true
+        probe.unbindCount = 0
+        assertTrue(manager.refreshState().permissionGranted)
+        armWithKey(controller, kp)
+        val revokedBinder = FakeShellServiceBinder()
+        probe.bindBehavior = { conn ->
+            probe.permissionGranted = false
+            conn.onServiceConnected(null, revokedBinder)
+            true
+        }
+        val execRes = manager.execAllowlisted(listOf("uname", "-a"))
+        assertFalse(execRes.ok)
+        assertEquals("SHIZUKU_PERMISSION_NEEDED", execRes.binderError)
+        assertEquals("Shizuku permission revoked.", execRes.stderr)
+        assertEquals(0, revokedBinder.execCalls)
+        assertFalse(controller.isArmed)
+        assertEquals(1, probe.unbindCount)
+        assertEquals("Shizuku permission revoked.", manager.refreshState().lastError)
+    }
+
+    @Test
+    fun binderLostDuringOnServiceConnectedReturnsNullWithoutRpcOrTimeoutOverwrite() = runTest {
+        val kp = generateEcKeyPair()
+        val probe = FakeShizukuRuntimeProbe()
+        val controller = ShizukuController(hardwarePublicKeyProvider = { kp.public })
+        val manager = ShizukuBinderManager(context = null, controller = controller, probe = probe)
+
+        // 1. Direct bindServiceSuspend returns null and preserves disconnect reason with single unbind
+        armWithKey(controller, kp)
+        val binderForBind = FakeShellServiceBinder()
+        probe.bindBehavior = { conn ->
+            probe.binderAlive = false
+            conn.onServiceConnected(null, binderForBind)
+            true
+        }
+        assertNull(manager.bindServiceSuspend())
+        assertFalse(controller.isArmed)
+        assertEquals(1, probe.unbindCount)
+        assertEquals("Shizuku binder disconnected.", manager.refreshState().lastError)
+
+        // 2. execAllowlisted executes zero RPCs on the dead binder and preserves disconnect reason
+        probe.binderAlive = true
+        probe.unbindCount = 0
+        assertTrue(manager.refreshState().binderAlive)
+        armWithKey(controller, kp)
+        val deadBinder = FakeShellServiceBinder()
+        probe.bindBehavior = { conn ->
+            probe.binderAlive = false
+            conn.onServiceConnected(null, deadBinder)
+            true
+        }
+        val execRes = manager.execAllowlisted(listOf("uname", "-a"))
+        assertFalse(execRes.ok)
+        assertEquals("SHIZUKU_NOT_RUNNING", execRes.binderError)
+        assertEquals("Shizuku binder disconnected.", execRes.stderr)
+        assertEquals(0, deadBinder.execCalls)
+        assertFalse(controller.isArmed)
+        assertEquals(1, probe.unbindCount)
+        assertEquals("Shizuku binder disconnected.", manager.refreshState().lastError)
+    }
 }

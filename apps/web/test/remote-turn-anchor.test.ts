@@ -3,6 +3,7 @@ import {
   REMOTE_TURN_EMPTY_KEY_FLICKER_GRACE_MS,
   resetRemoteTurnStartAnchorsForTest,
   resolveAnchoredRemoteTurnStart,
+  setRemoteTurnAnchorObserved,
 } from '../src/lib/liveTurnProgress';
 
 describe('resolveAnchoredRemoteTurnStart waiting pauses, revisits, and empty-key flickers', () => {
@@ -31,7 +32,14 @@ describe('resolveAnchoredRemoteTurnStart waiting pauses, revisits, and empty-key
 
     expect(resolveAnchoredRemoteTurnStart(scope, 'turn-1', true, 10_000, 10_000)).toBe(10_000);
     expect(resolveAnchoredRemoteTurnStart(scope, 'turn-1', false, 15_000, 15_000, { isWaiting: true })).toBeNull();
-    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-2', true, 20_000, 45_000, { isWaiting: false })).toBe(45_000);
+    // Strictly newer activityMs on turn-2 honors turn-2's recent activity rather than turn-1's 10_000 or resetting to 0s
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-2', true, 20_000, 45_000, { isWaiting: false })).toBe(20_000);
+
+    // Stale/equal activityMs on waiting -> new turn still falls back cleanly to nowMs
+    const scopeStale = 'ws-a::hub-wait-new-turn-stale';
+    expect(resolveAnchoredRemoteTurnStart(scopeStale, 'turn-1', true, 10_000, 10_000)).toBe(10_000);
+    expect(resolveAnchoredRemoteTurnStart(scopeStale, 'turn-1', false, 15_000, 15_000, { isWaiting: true })).toBeNull();
+    expect(resolveAnchoredRemoteTurnStart(scopeStale, 'turn-2', true, 15_000, 45_000, { isWaiting: false })).toBe(45_000);
   });
 
   it('preserves startedAtMs when an empty-turnKey turn pauses for approval and resumes with a populated turnKey', () => {
@@ -49,7 +57,7 @@ describe('resolveAnchoredRemoteTurnStart waiting pauses, revisits, and empty-key
       }),
     ).toBe(initialAnchor);
 
-    // Once turnKey is locked to 'turn-after-approval', a subsequent different non-empty turnKey after waiting resets
+    // Once turnKey is locked to 'turn-after-approval', a subsequent different non-empty turnKey after waiting anchors to its newer activityMs
     expect(
       resolveAnchoredRemoteTurnStart(scope, 'turn-after-approval', false, initialAnchor + 55_000, initialAnchor + 55_000, {
         isWaiting: true,
@@ -59,7 +67,7 @@ describe('resolveAnchoredRemoteTurnStart waiting pauses, revisits, and empty-key
       resolveAnchoredRemoteTurnStart(scope, 'turn-next', true, initialAnchor + 60_000, initialAnchor + 65_000, {
         isWaiting: false,
       }),
-    ).toBe(initialAnchor + 65_000);
+    ).toBe(initialAnchor + 60_000);
   });
 
   it('honors newer same-host lastActivityAtMs on background revisit after idle, but falls back safely on stale, null, or future timestamps', () => {
@@ -145,13 +153,21 @@ describe('resolveAnchoredRemoteTurnStart waiting pauses, revisits, and empty-key
     expect(resolveAnchoredRemoteTurnStart(scopeFuture, 'turn-1', false, 2_050_000, 2_020_000, { isWaiting: true })).toBeNull();
     expect(resolveAnchoredRemoteTurnStart(scopeFuture, 'turn-1', true, 2_030_000, 2_045_000, { isWaiting: false })).toBe(2_045_000);
 
-    // Different non-empty turnKey after first-observed waiting resets to nowMs
+    // Different non-empty turnKey after first-observed waiting honors strictly newer activityMs (and falls back on equal/older)
     const scopeDifferentKey = 'ws-a::hub-wait-first-new-key';
     expect(
       resolveAnchoredRemoteTurnStart(scopeDifferentKey, 'turn-1', false, 2_000_000, 2_020_000, { isWaiting: true }),
     ).toBeNull();
     expect(
       resolveAnchoredRemoteTurnStart(scopeDifferentKey, 'turn-2', true, 2_030_000, 2_045_000, { isWaiting: false }),
+    ).toBe(2_030_000);
+
+    const scopeDifferentKeyStale = 'ws-a::hub-wait-first-new-key-stale';
+    expect(
+      resolveAnchoredRemoteTurnStart(scopeDifferentKeyStale, 'turn-1', false, 2_000_000, 2_020_000, { isWaiting: true }),
+    ).toBeNull();
+    expect(
+      resolveAnchoredRemoteTurnStart(scopeDifferentKeyStale, 'turn-2', true, 2_000_000, 2_045_000, { isWaiting: false }),
     ).toBe(2_045_000);
   });
 
@@ -230,5 +246,70 @@ describe('resolveAnchoredRemoteTurnStart waiting pauses, revisits, and empty-key
     expect(resolveAnchoredRemoteTurnStart(scopeDisappear, 'turn-1', true, 10_000, 10_000)).toBe(10_000);
     expect(resolveAnchoredRemoteTurnStart(scopeDisappear, 'turn-1', false, null, 20_000)).toBeNull();
     expect(resolveAnchoredRemoteTurnStart(scopeDisappear, 'turn-2', true, 30_000, 50_000)).toBe(50_000);
+  });
+
+  it('preserves startedAtMs during continuous empty-key running updates and delayed turnKey hydration', () => {
+    const scope = 'ws-a::hub-continuous-empty-key';
+    // Continuously visible running session with empty turnKey whose lastActivityAtMs updates every 3s
+    expect(resolveAnchoredRemoteTurnStart(scope, '', true, 10_000, 10_000)).toBe(10_000);
+    expect(resolveAnchoredRemoteTurnStart(scope, '', true, 13_000, 13_000)).toBe(10_000);
+    expect(resolveAnchoredRemoteTurnStart(scope, '', true, 16_000, 16_000)).toBe(10_000);
+    expect(resolveAnchoredRemoteTurnStart(scope, '', true, 19_000, 19_000)).toBe(10_000);
+    // Delayed turnKey hydration at 22s preserves the original 10s anchor and locks the turnKey
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-1', true, 22_000, 22_000)).toBe(10_000);
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-1', true, 25_000, 25_000)).toBe(10_000);
+    // A subsequent concrete turn switch still anchors to the new turn's strictly newer activityMs
+    expect(resolveAnchoredRemoteTurnStart(scope, 'turn-2', true, 30_000, 35_000)).toBe(30_000);
+
+    // StrictMode mount/unmount/remount effect cycle keeps the anchor observed and does not falsely reset on next tick
+    const scopeStrict = 'ws-a::hub-strictmode-observed';
+    expect(resolveAnchoredRemoteTurnStart(scopeStrict, '', true, 10_000, 10_000)).toBe(10_000);
+    setRemoteTurnAnchorObserved(scopeStrict, true);
+    setRemoteTurnAnchorObserved(scopeStrict, false);
+    setRemoteTurnAnchorObserved(scopeStrict, true);
+    expect(resolveAnchoredRemoteTurnStart(scopeStrict, '', true, 14_000, 14_000)).toBe(10_000);
+  });
+
+  it('rejects stale empty-key anchor reuse after an interrupted 20-minute switch while preserving close-gap hydration', () => {
+    const t0 = 1_700_000_000_000;
+    const scopeStale = 'ws-a::hub-empty-key-20m-switch';
+    // Turn 1 starts without a turnKey, then user switches workstations (stage unmounts -> observation interrupted)
+    expect(resolveAnchoredRemoteTurnStart(scopeStale, '', true, t0, t0)).toBe(t0);
+    setRemoteTurnAnchorObserved(scopeStale, false);
+    // 20 minutes later, turn-2 is running with a concrete turnKey and newer lastActivityAtMs
+    const turn2ActivityMs = t0 + 20 * 60_000;
+    const turn2NowMs = turn2ActivityMs + 15_000;
+    expect(resolveAnchoredRemoteTurnStart(scopeStale, 'turn-2', true, turn2ActivityMs, turn2NowMs)).toBe(turn2ActivityMs);
+    // Subsequent ticks for turn-2 stay anchored to turn2ActivityMs
+    expect(resolveAnchoredRemoteTurnStart(scopeStale, 'turn-2', true, turn2NowMs + 5_000, turn2NowMs + 5_000)).toBe(
+      turn2ActivityMs,
+    );
+
+    // Concrete-to-empty after an interrupted stale activity jump also rejects stale reuse
+    const scopeConcreteToEmpty = 'ws-a::hub-concrete-to-empty-stale';
+    expect(resolveAnchoredRemoteTurnStart(scopeConcreteToEmpty, 'turn-1', true, t0, t0)).toBe(t0);
+    setRemoteTurnAnchorObserved(scopeConcreteToEmpty, false);
+    expect(resolveAnchoredRemoteTurnStart(scopeConcreteToEmpty, '', true, turn2ActivityMs, turn2NowMs)).toBe(
+      turn2ActivityMs,
+    );
+
+    // Returning after interruption while activityMs is unchanged or within grace still preserves t0
+    const scopeHydrateSame = 'ws-a::hub-hydrate-same-activity';
+    expect(resolveAnchoredRemoteTurnStart(scopeHydrateSame, '', true, t0, t0)).toBe(t0);
+    setRemoteTurnAnchorObserved(scopeHydrateSame, false);
+    expect(resolveAnchoredRemoteTurnStart(scopeHydrateSame, 'turn-1', true, t0, t0 + 8_000)).toBe(t0);
+
+    const scopeHydrateClose = 'ws-a::hub-hydrate-close-activity';
+    expect(resolveAnchoredRemoteTurnStart(scopeHydrateClose, '', true, t0, t0)).toBe(t0);
+    setRemoteTurnAnchorObserved(scopeHydrateClose, false);
+    expect(
+      resolveAnchoredRemoteTurnStart(
+        scopeHydrateClose,
+        'turn-1',
+        true,
+        t0 + REMOTE_TURN_EMPTY_KEY_FLICKER_GRACE_MS,
+        t0 + 4_000,
+      ),
+    ).toBe(t0);
   });
 });

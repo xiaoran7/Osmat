@@ -99,6 +99,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
   }, []);
   const initialLocalSessionId = options?.initialLocalSessionId?.trim() || null;
   const [activeSessionId, setActiveSessionIdState] = useState<string>('');
+  const [localNavigationSeq, setLocalNavigationSeq] = useState<number>(0);
   const [pendingRestoreSessionId, setPendingRestoreSessionIdState] = useState<string | null>(initialLocalSessionId);
   const [sessionFilter, setSessionFilter] = useState<SessionFilterKind>('all');
   const [sessionSearchQuery, setSessionSearchQuery] = useState<string>('');
@@ -176,10 +177,11 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     pendingRestoreSessionIdRef.current = next;
     setPendingRestoreSessionIdState(next);
   }, []);
-  const setActiveSessionId = useCallback((id: string) => {
+  const setActiveSessionId = useCallback((id: string, opts?: { automatic?: boolean }) => {
     const changed = activeSessionIdRef.current !== id;
     activeSessionIdRef.current = id;
     setActiveSessionIdState(id);
+    if (!opts?.automatic) setLocalNavigationSeq((n) => n + 1);
     if (changed) resetCompiledPromptRef.current();
     if (pendingRestoreSessionIdRef.current !== null) setPendingRestoreSessionId(null);
   }, [setPendingRestoreSessionId]);
@@ -371,7 +373,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
           sessionsUnavailable: boot.sessionsUnavailable,
         });
         if (resolved.session) {
-          setActiveSessionId(resolved.session.sessionId);
+          setActiveSessionId(resolved.session.sessionId, { automatic: true });
           applyRestoredSessionConfig(resolved.session);
           if (resolved.session.entries.length === 0) void loadHistory(resolved.session.sessionId);
         } else {
@@ -395,7 +397,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
               } else {
                 applyRestoredSessionConfig(liveSession);
               }
-              setActiveSessionId(live.sessionId);
+              setActiveSessionId(live.sessionId, { automatic: true });
               if (!liveSession?.entries.length) void loadHistory(live.sessionId);
             });
           }
@@ -746,7 +748,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     findInChatQuery, setFindInChatQuery, serverVersion, connectionMode, connectionLabel, gatewayBaseUrl, saveGatewayBaseUrl,
     hostCapabilities, osmatHome, models, magpieConnected, bootstrapped, refreshBootstrap, agents, selectedAgentId, setSelectedAgentId,
     workspaces, selectedWorkspacePath, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile, refreshAgentHub,
-    sessions, sessionsUnavailable, activeSessionId, persistedLocalSessionId, activeSession, sessionFilter, setSessionFilter, sessionSearchQuery,
+    sessions, sessionsUnavailable, activeSessionId, localNavigationSeq, persistedLocalSessionId, activeSession, sessionFilter, setSessionFilter, sessionSearchQuery,
     sessionHistory, activeSessionPagination,
     loadOlderHistory,
     setSessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, applySessionPatch, togglePinSession,
@@ -775,7 +777,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     connectionLabel, gatewayBaseUrl, saveGatewayBaseUrl, hostCapabilities, osmatHome, models, magpieConnected, bootstrapped, refreshBootstrap,
     agents, selectedAgentId, setSelectedAgentId, workspaces, selectedWorkspacePath, selectWorkspacePath, refreshWorkspaceGit,
     browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile, refreshAgentHub,
-    sessions, sessionsUnavailable, activeSessionId, persistedLocalSessionId, activeSession, sessionFilter, history, paginationBySession, loadOlderHistory,
+    sessions, sessionsUnavailable, activeSessionId, localNavigationSeq, persistedLocalSessionId, activeSession, sessionFilter, history, paginationBySession, loadOlderHistory,
     sessionSearchQuery, selectSession, openWelcome, createNewSession, renameSession, applySessionPatch, togglePinSession, archiveSession, assignSessionGroup,
     deleteSession, branchFromEntry, forkSession, switchSessionBranchLeaf,
     searchJumpTarget, clearSearchJumpTarget, jumpToSessionEntry, exportSessionMarkdown, exportSession, selectedModelId, setSelectedModelId, strengthProfile,

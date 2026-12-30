@@ -409,7 +409,7 @@ describe('Area 3: Wake burst coalescing (1.00x), pageshow restore, and post-wake
     }
   });
 
-  it('gates immediate post-wake non-replayable (after=0) reconnect callbacks inside wake window without blocking post-window resyncs', async () => {
+  it('gates immediate post-wake replayable (after>0) reconnect callbacks inside wake window without blocking post-window resyncs', async () => {
     vi.useFakeTimers();
     vi.spyOn(Math, 'random').mockReturnValue(0);
     const { mockDoc } = setupDom('https://wake-gate.example.test');
@@ -434,8 +434,8 @@ describe('Area 3: Wake burst coalescing (1.00x), pageshow restore, and post-wake
 
     const stop = startAgentHubStreamSync({
       endpointKey: 'ep-wake',
-      globalCursorRef: { current: 0 },
-      snapshotCursorRef: { current: 0 },
+      globalCursorRef: { current: 100 },
+      snapshotCursorRef: { current: 100 },
       cursorRegressionRef: { current: { armed: false, regressedWatermark: null } },
       activeTargetRef: { current: { runnerId: 'r1', hubSessionId: 'hub-1' } },
       activeEventsRef: { current: [] },
@@ -463,7 +463,7 @@ describe('Area 3: Wake burst coalescing (1.00x), pageshow restore, and post-wake
       refreshSnapshot.mockClear();
       refreshActiveHistory.mockClear();
 
-      // Wake triggers revive with after=0 -> non-replayable reconnect arrives inside wakeResyncWindowUntilMs -> 1.0x (no double resync)
+      // Wake triggers revive with after=100 -> replayableReconnect arrives inside wakeResyncWindowUntilMs -> 1.0x (no double resync)
       mockDoc.setHidden(true);
       await vi.advanceTimersByTimeAsync(4_000);
       mockDoc.setHidden(false);
@@ -473,7 +473,7 @@ describe('Area 3: Wake burst coalescing (1.00x), pageshow restore, and post-wake
       expect(refreshSnapshot).toHaveBeenCalledTimes(1);
       expect(refreshActiveHistory).toHaveBeenCalledTimes(1);
 
-      // Post-window non-replayable reconnect still triggers full resync
+      // Post-window reconnect still triggers full resync
       await vi.advanceTimersByTimeAsync(WAKE_RESYNC_GATE_WINDOW_MS + 500);
       controllers[controllers.length - 1]?.close();
       await vi.advanceTimersByTimeAsync(1_200);

@@ -132,6 +132,10 @@ describe('isInlineFilePath and inline path badges', () => {
       '文档/需求说明/设计稿.md:12',
       'C:\\Users\\Tanner\\My Docs\\report.md:18:4',
       'C:/Users/Tanner/My Docs/100% done.md',
+      '/D:/repo/src/app.ts',
+      '\\D:\\repo\\a.ts',
+      '/D:/repo/src/app.ts:42:10',
+      '\\D:\\repo\\a.ts#L8',
       '/Users/Tanner/My Project/index.ts#L5',
       'node_modules/@osmat/protocol/src/index.ts',
       '@osmat/web/src/App.tsx:10',
@@ -158,6 +162,12 @@ describe('isInlineFilePath and inline path badges', () => {
       'file:///C:/Users/Tanner/a.ts',
       'mailto:user@example.com/a.ts',
       '//cdn.example.com/a/b.ts',
+      '//server/share/a.ts',
+      '\\\\server\\share\\a.ts',
+      '//D:/repo/a.ts',
+      '\\\\D:\\repo\\a.ts',
+      '/D:/repo/a.ts:stream',
+      'D:\\repo\\a.ts:stream',
       'a/b\x00c/d.ts',
       'a/b\nc/d.ts',
       'a/b\x7fc/d.ts',
@@ -202,10 +212,19 @@ describe('windowsFilePath safe percent decoding and validation', () => {
     expect(windowsFilePath('/C:/Users/Tanner/My Docs/file.md#L10-L20')).toBe(
       'C:\\Users\\Tanner\\My Docs\\file.md',
     );
+    expect(windowsFilePath('/D:/repo/src/app.ts')).toBe('D:\\repo\\src\\app.ts');
+    expect(windowsFilePath('\\D:\\repo\\a.ts')).toBe('D:\\repo\\a.ts');
+    expect(windowsFilePath('\\D:\\repo\\a.ts:12:3')).toBe('D:\\repo\\a.ts');
   });
 
   it('rejects control chars, invalid Windows chars, empty segments, and trailing dots or spaces', () => {
     const invalidHrefs = [
+      '//server/share/a.ts',
+      '\\\\server\\share\\a.ts',
+      '//D:/repo/a.ts',
+      '\\\\D:\\repo\\a.ts',
+      '/D:/repo/a.ts:stream',
+      'D:\\repo\\a.ts:stream',
       'C:/Users/Tanner/a\x00b.md',
       'C:/Users/Tanner/a%00b.md',
       'C:/Users/Tanner/a%1Fb.md',
@@ -236,7 +255,8 @@ describe('MarkdownView unbracketed Windows space links and safe href filtering',
   it('parses unbracketed Windows file links with spaces and literal percent signs', () => {
     const md = [
       '查看 [季度报告](C:\\Users\\Tanner\\My Docs\\report.md) 与 [进度](C:/Users/Tanner/My%20Docs/100% done.md:12)。',
-      '带前导斜杠 [说明](/C:/Users/Tanner/My Docs/readme.md#L4)。',
+      '带前导斜杠 [说明](/C:/Users/Tanner/My Docs/readme.md#L4) 与 [反斜杠](\\D:\\repo\\a.ts) 与 [含空格](\\D:\\My Docs\\a.ts)。',
+      '非法冒号 [ADS](/D:/repo/a.ts:stream) 与 [UNC](//server/share/a.ts)。',
       '常规链接 [文档](https://example.com/a_(b)) 与自动链接 <https://example.com/guide>。',
     ].join('\n\n');
 
@@ -244,6 +264,10 @@ describe('MarkdownView unbracketed Windows space links and safe href filtering',
     expect(html).toContain('title="C:\\Users\\Tanner\\My Docs\\report.md"');
     expect(html).toContain('title="C:\\Users\\Tanner\\My Docs\\100% done.md"');
     expect(html).toContain('title="C:\\Users\\Tanner\\My Docs\\readme.md"');
+    expect(html).toContain('title="D:\\repo\\a.ts"');
+    expect(html).toContain('title="D:\\My Docs\\a.ts"');
+    expect(html).not.toContain('href="/D:/repo/a.ts:stream"');
+    expect(html).not.toContain('href="//server/share/a.ts"');
     expect(html).not.toContain('[季度报告](C:');
     expect(html).not.toContain('[进度](C:');
     expect(html).toContain('href="https://example.com/a_(b)"');

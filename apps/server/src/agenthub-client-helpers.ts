@@ -312,6 +312,38 @@ export async function readResponseTextWithSignal(response: Response, signal: Abo
   }
 }
 
+export function resolveKeepStatusMeta(response: Response): {
+  contentType: string | null;
+  retryAfter: string | null;
+  keepStatus: boolean;
+} {
+  const contentType = response.headers.get('content-type');
+  const isAuthError = response.status === 401 || response.status === 403;
+  return {
+    contentType,
+    retryAfter: isAuthError ? null : response.headers.get('retry-after'),
+    keepStatus: isAuthError || response.status === 429,
+  };
+}
+
+export async function readBufferedResponseWithKeepStatus(
+  response: Response,
+  readSignal: AbortSignal,
+  callerSignal?: AbortSignal,
+): Promise<BufferedRemoteResponse> {
+  const { contentType, retryAfter, keepStatus } = resolveKeepStatusMeta(response);
+  try {
+    const text = await readResponseTextWithSignal(response, readSignal);
+    return { ok: response.ok, status: response.status, contentType, retryAfter, text };
+  } catch (err) {
+    void response.body?.cancel().catch(() => undefined);
+    if (keepStatus && !callerSignal?.aborted) {
+      return { ok: false, status: response.status, contentType, retryAfter, text: '' };
+    }
+    throw err;
+  }
+}
+
 export async function readFirstStreamChunkWithSignal(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal,

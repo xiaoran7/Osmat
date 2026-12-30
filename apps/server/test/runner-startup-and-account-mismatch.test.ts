@@ -387,3 +387,93 @@ describe('GET /v1/desktop/osmat-runner/status account binding mismatch exposure'
     }
   });
 });
+
+describe('autoBindToGateway with daemon_starting external runner outside PATH', () => {
+  it('waits for readiness via start() and binds instead of failing with RUNNER_BINARY_MISSING', async () => {
+    const root = makeTmp('osmat-autobind-ext-starting-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
+    vi.stubEnv('OSMAT_RUNNER_BIN', '');
+    vi.stubEnv('OSMAT_AGENTHUB_RUNNER_BIN', '');
+    vi.stubEnv('PATH', root);
+
+    let statusCalls = 0;
+    let bindCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/status')) {
+        statusCalls += 1;
+        if (statusCalls <= 3) {
+          return Response.json({ type: 'error', result: { code: 'daemon_starting' } });
+        }
+        return Response.json({ type: 'status', result: { host_generation: 'gen-ext-ready', remote_connected: true } });
+      }
+      if (url.endsWith('/')) {
+        return new Response('<html></html>', { status: 200, headers: { 'x-agenthub-csrf': 'csrf_token_1234567890' } });
+      }
+      if (url.endsWith('/api/device/bind')) {
+        bindCalls += 1;
+        const devId = writeValidIdentity(osmatRunnerDir);
+        writeFileSync(
+          join(osmatRunnerDir, 'binding.json'),
+          JSON.stringify({ device_id: devId, gateway: 'https://hub.example.test', registered: true }),
+          'utf8',
+        );
+        return Response.json({ ok: true, binding: { device_id: devId } });
+      }
+      return new Response('not found', { status: 404 });
+    });
+
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      port: 14229,
+      osmatRunnerDir,
+      agentHubHomeDir: join(root, '.agenthub'),
+      startupTimeoutMs: 2_000,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+
+    // External runner outside PATH is still starting -> stop() must preserve 409 EXTERNAL_RUNNER_PROTECTED.
+    const protectedStop = await sidecar.stop();
+    expect(protectedStop.ok).toBe(false);
+    expect(protectedStop.statusCode).toBe(409);
+    expect(protectedStop.error).toBe('EXTERNAL_RUNNER_PROTECTED');
+    expect(protectedStop.status.binaryFound).toBe(false);
+    expect(protectedStop.status.runnerStarting).toBe(true);
+
+    // autoBindToGateway() sees runnerStarting=true, proceeds into start(), waits for ready, and binds.
+    const bound = await sidecar.autoBindToGateway('https://hub.example.test', 'BIND-EXT-STARTING', {
+      authFingerprint: 'fp-ext-1',
+    });
+    expect(bound.ok).toBe(true);
+    expect(bound.error).toBeUndefined();
+    expect(bindCalls).toBe(1);
+    expect(bound.status.running).toBe(true);
+    expect(bound.status.state).toBe('external_running');
+  });
+
+  it('still returns RUNNER_BINARY_MISSING when binary is absent and no runner is starting', async () => {
+    const root = makeTmp('osmat-autobind-missing-');
+    const osmatRunnerDir = join(root, '.Osmat', 'runner');
+    mkdirSync(osmatRunnerDir, { recursive: true });
+    vi.stubEnv('OSMAT_RUNNER_SUPERVISED_BY_HOST', '0');
+    vi.stubEnv('OSMAT_RUNNER_BIN', '');
+    vi.stubEnv('OSMAT_AGENTHUB_RUNNER_BIN', '');
+    vi.stubEnv('PATH', root);
+
+    const sidecar = new AgentHubRunnerSidecarManager({
+      defaultWorkspaceRoot: root,
+      port: 14230,
+      osmatRunnerDir,
+      agentHubHomeDir: join(root, '.agenthub'),
+      fetchImpl: (async () => {
+        throw new Error('ECONNREFUSED');
+      }) as typeof fetch,
+    });
+
+    const res = await sidecar.autoBindToGateway('https://hub.example.test', 'BIND-MISSING');
+    expect(res.ok).toBe(false);
+    expect(res.error).toBe('RUNNER_BINARY_MISSING');
+  });
+});

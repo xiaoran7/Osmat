@@ -62,6 +62,7 @@ export function isRemoteComposerStorageKey(key: string): boolean {
 export function isTenantScopedDynamicKey(key: string): boolean {
   return (
     isRemoteComposerStorageKey(key) ||
+    key.startsWith('osmat:session-pins:') ||
     key.startsWith(REMOTE_LAUNCH_AGENT_KEY_PREFIX) ||
     key.startsWith(DRAFT_SYNC_KEY_PREFIX) ||
     key.startsWith(ARCHIVED_REMOTE_KEY_PREFIX) ||

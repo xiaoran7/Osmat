@@ -39,6 +39,7 @@ export interface GitExecResult {
   code: number;
   stdout: string;
   stderr: string;
+  maxBufferExceeded?: boolean;
 }
 
 export function execGit(cwd: string, args: string[], timeoutMs = 20_000, env?: Record<string, string>): Promise<GitExecResult> {
@@ -54,8 +55,9 @@ export function execGit(cwd: string, args: string[], timeoutMs = 20_000, env?: R
           done({ ok: true, code: 0, stdout: outStr, stderr: errStr });
           return;
         }
-        const code = typeof (err as { code?: unknown }).code === 'number' ? Number((err as { code: number }).code) : 1;
-        done({ ok: false, code, stdout: outStr, stderr: errStr || err.message });
+        const rawCode = (err as { code?: unknown }).code;
+        const code = typeof rawCode === 'number' ? Number(rawCode) : 1;
+        done({ ok: false, code, stdout: outStr, stderr: errStr || err.message, ...(rawCode === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' ? { maxBufferExceeded: true } : {}) });
       },
     );
   });

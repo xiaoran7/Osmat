@@ -20,11 +20,12 @@ import { firstPromptTitle } from '../lib/codexTranscript';
 import { promptTitleFromEvents } from './remoteSessionTitles';
 import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
 import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
+import { estimateEventsBytes } from './agentHubEventBytes';
 import { isRemoteFrameForSession } from './agentHubFsm';
 import { normalizePositiveCursor } from './sessionStateFence';
 import { clearPromptImages, restorePromptImages } from './remotePromptImages';
 import { clearRemoteFoldLineageCache } from '../lib/remoteFoldLineage';
-import { canReadPureLocalHistory, hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory,
+import { canReadPureLocalHistory, filterOutPreviewEvents, hasLoadedHistory, mergeHistoryWithLiveEvents, mergeStreamFrames, readRemoteHistory,
   settleHistoryFailure, waitForHistoryPreload, type HistoryPageHandler, type HistorySource, type InFlightPreload } from './agentHubHistory';
 import type { BoundRateLimitCooldown } from '../lib/rateLimitCooldown';
 import type { RemoteReadGuardCallbacks } from '../lib/remoteReadGuard';
@@ -42,6 +43,8 @@ export interface CachedRemoteSessionEntry {
   commands: RemoteCommandRecord[];
   cursor: number;
   cursorMeta: SessionCursorMeta;
+  hasUnverifiedTail?: boolean;
+  previewEvents?: readonly RemoteEventEnvelope[];
   fetchedAt: number;
   preloadedFor?: RemoteSessionInfo;
   bindingSnapshot?: CachedRemoteBindingSnapshot;
@@ -76,44 +79,6 @@ export function getPromptTitleVersion(): number {
 export function subscribePromptTitleVersion(listener: () => void): () => void {
   promptTitleListeners.add(listener);
   return () => { promptTitleListeners.delete(listener); };
-}
-
-function estimateItemBytes(item: unknown): number {
-  if (!item || typeof item !== 'object') return 0;
-  const rec = item as Record<string, unknown>;
-  let bytes = 256;
-  for (const field of ['text', 'output', 'content', 'diff', 'patch', 'command', 'arguments', 'input', 'data']) {
-    const v = rec[field];
-    if (typeof v === 'string') bytes += v.length * 2;
-  }
-  if (Array.isArray(rec.content)) {
-    for (const part of rec.content as Array<{ text?: unknown }>) {
-      if (typeof part?.text === 'string') bytes += part.text.length * 2;
-    }
-  }
-  if (Array.isArray(rec.images)) {
-    for (const img of rec.images as Array<{ data?: unknown; url?: unknown }>) {
-      if (typeof img?.data === 'string') bytes += img.data.length * 2;
-      else if (typeof img?.url === 'string') bytes += img.url.length * 2;
-    }
-  }
-  return bytes;
-}
-
-function estimateEventsBytes(events: readonly RemoteEventEnvelope[]): number {
-  let bytes = 0;
-  for (const ev of events) {
-    bytes += 512;
-    const body = ev.payload?.event as { items?: unknown[]; raw?: { params?: { items?: unknown[]; item?: unknown; text?: string; delta?: string } } } | undefined;
-    if (Array.isArray(body?.items)) for (const item of body.items) bytes += estimateItemBytes(item);
-    const raw = body?.raw?.params;
-    if (!raw) continue;
-    if (typeof raw.delta === 'string') bytes += raw.delta.length * 2;
-    if (typeof raw.text === 'string') bytes += raw.text.length * 2;
-    if (raw.item) bytes += estimateItemBytes(raw.item);
-    if (Array.isArray(raw.items)) for (const item of raw.items) bytes += estimateItemBytes(item);
-  }
-  return bytes;
 }
 
 export function cachePreparedTranscript(
@@ -165,21 +130,17 @@ export function setCachedRemoteSessionEvents(
     cursorMeta?: Partial<SessionCursorMeta>;
     /** Preserve HTTP-verified `cursorMeta.cursor` when updating cache from live SSE frames. */
     preserveHttpCursor?: boolean;
+    hasUnverifiedTail?: boolean;
+    previewEvents?: readonly RemoteEventEnvelope[];
     bindingSnapshot?: CachedRemoteBindingSnapshot;
   },
 ): void {
   const key = remoteSessionCacheKey(runnerId, hubSessionId);
   const prev = sessionEventCache.get(key);
   const nextMeta: SessionCursorMeta = {
-    cursor: options?.preserveHttpCursor
-      ? (prev?.cursorMeta.cursor ?? 0)
-      : (options?.cursorMeta?.cursor ?? cursor),
-    lastPolledGlobalCursor:
-      options?.cursorMeta?.lastPolledGlobalCursor ?? prev?.cursorMeta.lastPolledGlobalCursor ?? -1,
-    replayEpoch:
-      options?.cursorMeta && 'replayEpoch' in options.cursorMeta
-        ? options.cursorMeta.replayEpoch
-        : prev?.cursorMeta.replayEpoch,
+    cursor: options?.preserveHttpCursor ? (prev?.cursorMeta.cursor ?? 0) : (options?.cursorMeta?.cursor ?? cursor),
+    lastPolledGlobalCursor: options?.cursorMeta?.lastPolledGlobalCursor ?? prev?.cursorMeta.lastPolledGlobalCursor ?? -1,
+    replayEpoch: options?.cursorMeta && 'replayEpoch' in options.cursorMeta ? options.cursorMeta.replayEpoch : prev?.cursorMeta.replayEpoch,
   };
   const nextCommands = options?.commands ?? prev?.commands ?? [];
   const prevPromptTitle = prev?.promptTitle;
@@ -190,7 +151,10 @@ export function setCachedRemoteSessionEvents(
     promptTitle = promptTitleFromEvents(events) ||
       (launch?.action === 'connect' ? firstPromptTitle(launch.initial_prompt?.text ?? '') : undefined);
   }
-  const incremental = Boolean(prev?.events.length && events[prev.events.length - 1] === prev.events.at(-1));
+  const incremental = Boolean(
+    prev?.events.length && events.length >= prev.events.length
+      && (prev.events === events || prev.events.every((event, index) => event === events[index])),
+  );
   const reuseRetries = incremental
     ? Boolean(prev?.direct || options?.direct || prev?.cursorMeta.replayEpoch === nextMeta.replayEpoch)
     : Boolean(!prev?.direct && !options?.direct && prev?.cursorMeta.replayEpoch === nextMeta.replayEpoch && !events.some(ev => ev.cursor <= 0));
@@ -199,7 +163,9 @@ export function setCachedRemoteSessionEvents(
     hubSessionId,
     reuseRetries ? prev?.retries : undefined,
   );
-  const estBytes = prev?.events === events ? (prev.estBytes ?? estimateEventsBytes(events)) : estimateEventsBytes(events);
+  const estBytes = prev?.events === events ? (prev.estBytes ?? estimateEventsBytes(events))
+    : incremental && prev?.estBytes !== undefined ? prev.estBytes + estimateEventsBytes(events, prev.events.length)
+      : estimateEventsBytes(events);
   const preservedPrepared = prev && prev.events === events && prev.commands === nextCommands ? prev.prepared : undefined;
   const bindingSnapshot = options && 'bindingSnapshot' in options
     ? options.bindingSnapshot
@@ -215,6 +181,8 @@ export function setCachedRemoteSessionEvents(
     commands: nextCommands,
     cursor,
     cursorMeta: nextMeta,
+    hasUnverifiedTail: Boolean(options?.preserveHttpCursor && (options.hasUnverifiedTail || prev?.hasUnverifiedTail || (events.at(-1)?.cursor ?? 0) > nextMeta.cursor)),
+    previewEvents: options?.preserveHttpCursor ? (options.previewEvents ?? prev?.previewEvents) : undefined,
     fetchedAt: options?.preserveHttpCursor ? (prev?.fetchedAt ?? 0) : Date.now(),
     preloadedFor: options?.preserveHttpCursor ? prev?.preloadedFor : undefined,
     bindingSnapshot,
@@ -565,7 +533,8 @@ export function createRemotePreloader(
       onHeaderlessRateLimited: () => { if (guardAlive()) rateLimit?.onHeaderlessRateLimited?.(); },
     });
     if (!result || signal.aborted || epoch !== cacheEpoch) return false;
-    const live = peekRemoteSession(target)?.events ?? [];
+    const latest = peekRemoteSession(target);
+    const live = latest?.previewEvents?.length ? filterOutPreviewEvents(latest.events, latest.previewEvents) : (latest?.events ?? []);
     const events = mergeHistoryWithLiveEvents(result, cached, live);
     if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct))) return false;
     settleHistoryFailure(source, target, events);

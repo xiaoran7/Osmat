@@ -286,9 +286,8 @@ export async function platformFetch(url: string, init: RequestInit = {}): Promis
       cache: init.cache ?? 'no-store',
       ...(signal ? { signal } : {}),
     });
-  } catch (err) {
+  } finally {
     cleanup();
-    throw err;
   }
   if (res.status === 401 && !AUTH_EXPIRED_SKIP_PATHS.has(normalizePlatformPath(url))) {
     dispatchPlatformAuthExpired();

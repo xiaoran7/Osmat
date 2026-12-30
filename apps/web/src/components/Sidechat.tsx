@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { canAutoFocusInput, useImeCompositionGuard } from '../utils/useImeCompositionGuard';
 import { splitThinkingContent } from '../lib/agenthubRemoteFold';
 import { makeClientCmdId } from '../lib/agenthubRemoteClient';
 import { fetchProductJson, resolveHubApiUrl } from '../state/productApiClient';
@@ -11,6 +12,10 @@ import { MarkdownView } from './MarkdownView';
 import '../styles/sidechat.css';
 
 type Message = { role: 'user' | 'assistant'; content: string };
+
+export function supportsSidechat(mode: OsmatProductStore['connectionMode']) {
+  return mode === 'server-hub' || mode === 'android-standalone';
+}
 
 function recentText(store: OsmatProductStore, remote?: AgentHubGlobalStore) {
   const entries = remote?.activeSession
@@ -32,6 +37,7 @@ export function Sidechat({ host, store, remote, isEn }: {
   const [quote, setQuote] = useState('');
   const [pending, setPending] = useState('');
   const [error, setError] = useState('');
+  const imeGuard = useImeCompositionGuard({ scopeKey: Boolean(host) });
   useEffect(() => () => request.current?.abort(), []);
   useEffect(() => {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
@@ -101,10 +107,15 @@ export function Sidechat({ host, store, remote, isEn }: {
         <form onSubmit={event => { event.preventDefault(); void send(); }}>
           <textarea rows={2} maxLength={4000} value={draft} readOnly={Boolean(pending)}
             aria-label={isEn ? 'Side question' : '侧聊问题'} placeholder={isEn ? 'Ask here…' : '输入问题…'}
+            {...imeGuard.inputProps}
             onChange={event => setDraft(event.target.value)}
             onKeyDown={event => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+              if (imeGuard.isComposingKeyEvent(event)) return;
+              const modKey = event.ctrlKey || event.metaKey;
+              if (!canAutoFocusInput() && !modKey) return;
+              if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {
                 event.preventDefault();
+                if (event.repeat) return;
                 void send();
               }
             }} />

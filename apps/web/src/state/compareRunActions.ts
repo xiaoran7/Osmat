@@ -223,6 +223,92 @@ export function applyCompareSseEvent(
   return prev;
 }
 
+export interface ComparePendingDelta {
+  text: string;
+  thinking: string;
+}
+
+export function applyCompareBatchedDeltas(
+  prev: ActiveCompareRun | null,
+  batch: ReadonlyMap<string, ComparePendingDelta>,
+): ActiveCompareRun | null {
+  if (!prev || batch.size === 0) return prev;
+  let changed = false;
+  const targets = prev.targets.map((t) => {
+    const delta = batch.get(t.runId);
+    if (!delta || (!delta.text && !delta.thinking)) return t;
+    changed = true;
+    return {
+      ...t,
+      ...(delta.text ? { assistantText: t.assistantText + delta.text } : {}),
+      ...(delta.thinking ? { thinkingText: t.thinkingText + delta.thinking } : {}),
+    };
+  });
+  return changed ? { ...prev, targets } : prev;
+}
+
+export interface CompareDeltaBatcherOptions {
+  scheduleFrame?: (cb: () => void) => number;
+  cancelFrame?: (id: number) => void;
+}
+
+export function createCompareDeltaBatcher(
+  onFlush: (batch: ReadonlyMap<string, ComparePendingDelta>) => void,
+  options?: CompareDeltaBatcherOptions,
+) {
+  const pending = new Map<string, ComparePendingDelta>();
+  let rafId: number | null = null;
+  const schedule = options?.scheduleFrame
+    ?? (typeof globalThis.requestAnimationFrame === 'function'
+      ? (cb: () => void) => globalThis.requestAnimationFrame(cb)
+      : null);
+  const cancelScheduled = options?.cancelFrame
+    ?? (typeof globalThis.cancelAnimationFrame === 'function'
+      ? (id: number) => globalThis.cancelAnimationFrame(id)
+      : null);
+
+  const flush = () => {
+    if (rafId !== null) {
+      cancelScheduled?.(rafId);
+      rafId = null;
+    }
+    if (pending.size === 0) return;
+    const snapshot = new Map(pending);
+    pending.clear();
+    onFlush(snapshot);
+  };
+
+  return {
+    enqueueDelta(runId: string, kind: 'text' | 'thinking', delta: string) {
+      if (!runId || !delta) return;
+      const existing = pending.get(runId);
+      if (existing) {
+        if (kind === 'text') existing.text += delta;
+        else existing.thinking += delta;
+      } else {
+        pending.set(runId, kind === 'text' ? { text: delta, thinking: '' } : { text: '', thinking: delta });
+      }
+      if (!schedule) {
+        flush();
+        return;
+      }
+      if (rafId !== null) return;
+      rafId = schedule(() => {
+        rafId = null;
+        flush();
+      });
+    },
+    flush,
+    cancel() {
+      if (rafId !== null) {
+        cancelScheduled?.(rafId);
+        rafId = null;
+      }
+      pending.clear();
+    },
+  };
+}
+
 export function useCompareRunActions(deps: CompareRunActionsDeps) {
   const {
     connectionMode,
@@ -448,7 +534,13 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
       }
     }
 
-    // Consume multiplexed SSE stream
+    // Consume multiplexed SSE stream with per-frame delta batching
+    const deltaBatcher = createCompareDeltaBatcher((batch) => {
+      if (runEpochRef.current !== entryEpoch || streamAbortCtrl.signal.aborted) return;
+      updateActiveCompareRun((prev) => applyCompareBatchedDeltas(prev, batch));
+    });
+    const onStreamAbort = () => deltaBatcher.cancel();
+    streamAbortCtrl.signal.addEventListener('abort', onStreamAbort, { once: true });
     try {
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -469,8 +561,13 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
           if (parsed?.data) {
             try {
               const ev = JSON.parse(parsed.data) as CompareSsePayload;
-              if (ev.type === 'compare_done') {
+              if (ev.type === 'text_delta' && ev.runId && typeof ev.delta === 'string') {
+                if (runEpochRef.current === entryEpoch) deltaBatcher.enqueueDelta(ev.runId, 'text', ev.delta);
+              } else if (ev.type === 'thinking_delta' && ev.runId && typeof ev.delta === 'string') {
+                if (runEpochRef.current === entryEpoch) deltaBatcher.enqueueDelta(ev.runId, 'thinking', ev.delta);
+              } else if (ev.type === 'compare_done') {
                 if (runEpochRef.current !== entryEpoch) break;
+                deltaBatcher.flush();
                 // Reconcile persisted session entries from server
                 const refreshed = await fetchProductSession(sid);
                 if (runEpochRef.current !== entryEpoch) break;
@@ -480,6 +577,7 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
                   );
                 }
               } else if (runEpochRef.current === entryEpoch) {
+                deltaBatcher.flush();
                 updateActiveCompareRun((prev) => applyCompareSseEvent(prev, ev));
               }
             } catch { /* ignore malformed frame */ }
@@ -490,6 +588,12 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     } catch {
       // Stream aborted or network ended; reconcile below
     } finally {
+      streamAbortCtrl.signal.removeEventListener('abort', onStreamAbort);
+      if (runEpochRef.current !== entryEpoch || streamAbortCtrl.signal.aborted) {
+        deltaBatcher.cancel();
+      } else {
+        deltaBatcher.flush();
+      }
       compareStreamAbortsRef.current.delete(streamAbortCtrl);
       if (runEpochRef.current === entryEpoch) {
         const refreshed = await fetchProductSession(sid).catch(() => null);

@@ -8,7 +8,8 @@
  *    connected remote session (AgentHubComposer), and local same-name command (OsmatRemoteComposer).
  * Author: Tanner
  */
-import { isValidElement, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode } from 'react';
+import { createElement, isValidElement, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode } from 'react';
+import { renderToReadableStream } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_PROMPT_SNIPPETS, type PersistentChatSession, type PromptSnippet, type SlashCommandDocument } from '@osmat/protocol';
 
@@ -148,6 +149,7 @@ import { PromptSnippetsPanel } from '../src/components/PromptSnippetsPanel';
 import { ComposerPromptToolbarControl, type ComposerPromptToolbarConfig } from '../src/components/ComposerPromptToolbarControl';
 import { ComposerVariableFillPopover } from '../src/components/ComposerVariableFillPopover';
 import { ComposerToolbar } from '../src/components/ComposerToolbar';
+import { OsmatContextSidebar } from '../src/components/OsmatContextSidebar';
 import { OsmatRemoteComposer, resetComposerDraftScopeForTest } from '../src/components/OsmatRemoteComposer';
 import { AgentHubComposer } from '../src/components/AgentHubComposer';
 import { setComposerTextValue } from '../src/state/ephemeralStores';
@@ -346,6 +348,39 @@ describe('PR #1164 follow-up behavioral regressions', () => {
     await Promise.resolve();
     await Promise.resolve();
   };
+
+  it.each([
+    { connectionMode: 'server-hub', isMobile: false },
+    { connectionMode: 'android-standalone', isMobile: true },
+    { connectionMode: 'browser-local', isMobile: false },
+    { connectionMode: 'platform-gateway', isMobile: true },
+  ] as const)('opens saved prompts directly from Manage in $connectionMode', async ({ connectionMode, isMobile }) => {
+    const openContextSidebar = vi.fn();
+    const store = makeStore({
+      connectionMode, openContextSidebar,
+      settings: { ...DEFAULT_PRODUCT_SETTINGS, promptSnippets: makeSnippets(1) },
+    });
+    const h = createHarness();
+    const tree = runHarness(h, () =>
+      (OsmatRemoteComposer as unknown as { type: (p: Parameters<typeof OsmatRemoteComposer>[0]) => ReactElement }).type({
+        store, isMobile, stageVisible: true,
+      }),
+    );
+    const toolbar = findElement(tree, (el) => el.type === ComposerToolbar);
+    (toolbar!.props.promptPicker as ComposerPromptToolbarConfig).onOpenLibrary!();
+    unmountHarness(h);
+
+    expect(openContextSidebar).toHaveBeenCalledWith('snippets');
+    const stream = await renderToReadableStream(createElement(OsmatContextSidebar, {
+      store: { ...store, rightSidebarOpen: true, rightSidebarTab: openContextSidebar.mock.calls[0]![0] },
+      isMobile,
+    }));
+    await stream.allReady;
+    const html = await new Response(stream).text();
+    expect(html).toContain('Prompt 1');
+    expect(html).toMatch(/New Prompt|新建提示词/);
+    expect(html).not.toMatch(/Slash Commands|斜杠命令/);
+  });
 
   it('blocks creating a 201st snippet at MAX_PROMPT_SNIPPETS, preserves unsaved input, and allows re-adding after delete', async () => {
     let currentSnippets = makeSnippets(MAX_PROMPT_SNIPPETS - 1);

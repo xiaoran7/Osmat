@@ -760,4 +760,33 @@ describe('@osmat/plugins Gemini thoughtSignature, multimodal batching & Anthropi
       reported: true,
     });
   });
+
+  it('flags Gemini metadata-only EOF with stopReason="error" and preserves positive usage against trailing zero chunks', async () => {
+    const metaEof = await parseGeminiGenerateContentSse(
+      sseStreamFromChunks([`data: ${JSON.stringify({ modelVersion: 'gemini-2.5-pro', usageMetadata: { promptTokenCount: 10 } })}\n\n`]),
+      { markFirstDelta: () => {} },
+    );
+    expect(metaEof.streamError).toContain('Unexpected EOF');
+    expect(metaEof.stopReason).toBe('error');
+
+    const usageEvents: number[] = [];
+    const preserved = await parseGeminiGenerateContentSse(
+      sseStreamFromChunks([
+        `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'hi' }] } }], usageMetadata: { promptTokenCount: 1200, cachedContentTokenCount: 400, candidatesTokenCount: 10, thoughtsTokenCount: 5 } })}\n\n`,
+        `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: '!' }] }, finishReason: 'STOP' }], usageMetadata: { promptTokenCount: 0, cachedContentTokenCount: 0, candidatesTokenCount: 25, thoughtsTokenCount: 0 } })}\n\n`,
+        `data: ${JSON.stringify({ usageMetadata: { promptTokenCount: 0, cachedContentTokenCount: 0, candidatesTokenCount: 0, thoughtsTokenCount: 0 } })}\n\n`,
+      ]),
+      { markFirstDelta: () => {}, onEvent: (ev) => { if (ev.type === 'usage') usageEvents.push(ev.usage.outputTokens); } },
+    );
+    expect(preserved.usage).toEqual({
+      inputTokens: 1200,
+      outputTokens: 30,
+      totalInputTokens: 1200,
+      cacheInputTokens: 1200,
+      cacheReadTokens: 400,
+      cacheWriteTokens: 0,
+      reported: true,
+    });
+    expect(usageEvents).toEqual([15, 30]);
+  });
 });

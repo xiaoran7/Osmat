@@ -118,18 +118,9 @@ export function attachGatewayAdapterToStreamTurn(
     if (endpointBase && targetEndpoint && !hasSameUrlOrigin(targetEndpoint, endpointBase)) {
       return baseStreamTurn(wireReq);
     }
-    const extraHeaders = gatewayAdapter.buildRequestHeaders?.({
-      endpointBase: targetEndpoint,
-      purpose: 'wire',
-      protocol: wireReq.protocolOverride ?? wireReq.model.preferredWireApi,
-      sessionId: wireReq.sessionId,
-    });
     return baseStreamTurn({
       ...wireReq,
       gatewayAdapter: wireReq.gatewayAdapter ?? gatewayAdapter,
-      ...(extraHeaders
-        ? { extraHeaders: { ...extraHeaders, ...wireReq.extraHeaders } }
-        : {}),
     });
   };
 }

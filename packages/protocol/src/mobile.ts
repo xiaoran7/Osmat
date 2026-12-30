@@ -50,6 +50,7 @@ export interface FastPathBatchStep {
     | 'assert_app_state'
     | 'ui_compact_query'
     | 'tap_norm_anchor'
+    | 'swipe_norm_vector'
     | 'type_parameter'
     | 'audio_silence_watch'
     | 'termux_exec'

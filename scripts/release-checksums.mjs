@@ -215,3 +215,41 @@ export function verifyReleaseChecksums(options = {}) {
 
   return { deliverablesDir, latestPath, checksumPath, version, entries: parsedEntries };
 }
+
+function readPinnedRunnerVersion(rootDir) {
+  const compatPath = join(rootDir, 'agenthub-compat.json');
+  if (!existsSync(compatPath)) {
+    throw new Error(`Missing agenthub-compat.json: ${compatPath}`);
+  }
+  let config;
+  try {
+    config = JSON.parse(readFileSync(compatPath, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (err) {
+    throw new Error(`Invalid agenthub-compat.json (${compatPath}): ${err.message}`);
+  }
+  const runnerVersion = config?.runner?.version;
+  if (typeof runnerVersion !== 'string' || !SEMVER_CORE_RE.test(runnerVersion)) {
+    throw new Error(`Invalid agenthub-compat.json runner.version "${runnerVersion}". Expected X.Y.Z.`);
+  }
+  return runnerVersion;
+}
+
+export function assertStagedRunnerFreshness(rootDir, runnerExePath, assertExecutableVersion) {
+  const expectedRunnerVersion = readPinnedRunnerVersion(rootDir);
+  assertExecutableVersion(runnerExePath, expectedRunnerVersion, {
+    requirePeVersionInfo: false,
+    versionSource: 'agenthub-compat.json runner.version',
+  });
+  const stagedSourcePath = join(rootDir, 'vendor/agenthub/target/release/agenthub-runner.exe');
+  if (!existsSync(stagedSourcePath)) {
+    return { expectedRunnerVersion, stagedVerified: false };
+  }
+  const staged = computeFileIntegrity(stagedSourcePath);
+  const packaged = computeFileIntegrity(runnerExePath);
+  if (packaged.sha256 !== staged.sha256) {
+    throw new Error(
+      `Stale embedded runner (${runnerExePath}): SHA-256 ${packaged.sha256} does not match staged ${stagedSourcePath} (${staged.sha256}). Re-run stage-agenthub-runner.mjs first.`,
+    );
+  }
+  return { expectedRunnerVersion, stagedVerified: true };
+}

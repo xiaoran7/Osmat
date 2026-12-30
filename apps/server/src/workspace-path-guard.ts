@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, parse, relative, resolve } from 'node:path';
+import { stripLeadingSlashWindowsDrivePath } from '@osmat/harness';
 
 export const FORBIDDEN_PATH_SEGMENTS = new Set([
   '.git',
@@ -56,9 +57,10 @@ export function canonicalizeSegment(seg: string): string {
 
 export function hasForbiddenPathSegment(rawPath: string): boolean {
   // The drive prefix is the only permitted colon (NTFS alternate data streams).
-  if (rawPath.trim().replace(/^[a-z]:(?=[/\\]|$)/i, '').includes(':')) return true;
-  if (/(?:^|[/\\])\.config[/\\]gcloud(?:[/\\]|$)/i.test(rawPath)) return true;
-  return rawPath.split(/[/\\]+/).some(part => FORBIDDEN_PATH_SEGMENTS.has(canonicalizeSegment(part)));
+  const normalized = stripLeadingSlashWindowsDrivePath(rawPath.trim(), process.platform);
+  if (normalized.replace(/^[a-z]:(?=[/\\]|$)/i, '').includes(':')) return true;
+  if (/(?:^|[/\\])\.config[/\\]gcloud(?:[/\\]|$)/i.test(normalized)) return true;
+  return normalized.split(/[/\\]+/).some(part => FORBIDDEN_PATH_SEGMENTS.has(canonicalizeSegment(part)));
 }
 
 export function isSensitivePreviewFile(filePath: string): boolean {
@@ -91,14 +93,15 @@ export function expandHomeDir(rawPath: string): string {
   if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
     return join(homedir(), trimmed.slice(2));
   }
-  return trimmed;
+  return stripLeadingSlashWindowsDrivePath(trimmed, process.platform);
 }
 
 export function isAbsoluteWorkspacePath(expanded: string): boolean {
+  const normalized = stripLeadingSlashWindowsDrivePath(expanded, process.platform);
   if (process.platform === 'win32') {
-    return /^[a-zA-Z]:[/\\]/.test(expanded);
+    return /^[a-zA-Z]:[/\\]/.test(normalized);
   }
-  return isAbsolute(expanded);
+  return isAbsolute(normalized);
 }
 
 export function hasInvalidPathChars(rawPath: string): boolean {

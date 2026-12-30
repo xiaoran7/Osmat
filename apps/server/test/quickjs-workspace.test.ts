@@ -9,6 +9,7 @@ import {
   verifyClaimReceipt,
 } from '@osmat/harness';
 import { createOsmatServer } from '../src/index.js';
+import { describeInterruptError } from '../src/quickjs-interrupt.js';
 import { executeQuickJsWasiCodemode } from '../src/quickjs-runner.js';
 import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 
@@ -480,5 +481,138 @@ describe('QuickJS workspace calls', () => {
       await hub.shutdown();
       await rm(dataDir, { recursive: true, force: true, maxRetries: 3 });
     }
+  });
+
+  it('aborts POST /v1/codemode/run-custom on HTTP client disconnect before subsequent workspace_write_file executes', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-cm-abort-data-'));
+    const targetFile = join(workspace.rootDir, 'target.txt');
+    await writeFile(targetFile, 'original\n');
+
+    let markReadStarted!: () => void;
+    const readStarted = new Promise<void>(resolve => { markReadStarted = resolve; });
+    let releaseRead!: () => void;
+    const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+
+    const originalReadFile = NodeWorkspaceOperations.prototype.readFile;
+    const readSpy = vi.spyOn(NodeWorkspaceOperations.prototype, 'readFile').mockImplementation(async function (this: NodeWorkspaceOperations, params) {
+      const res = await originalReadFile.call(this, params);
+      if (params.path === 'target.txt' && !params.forCheckpoint) {
+        markReadStarted();
+        await readGate;
+      }
+      return res;
+    });
+    const writeSpy = vi.spyOn(NodeWorkspaceOperations.prototype, 'writeFile');
+
+    const hub = createOsmatServer({
+      port: 0,
+      workspaceDir: workspace.rootDir,
+      dataDir,
+      autoStartRunner: false,
+      skipAdbProbe: true,
+    });
+    try {
+      const started = await hub.start(0, '127.0.0.1');
+      const clientAbort = new AbortController();
+      const pendingFetch = fetch(`${started.url}/v1/codemode/run-custom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: clientAbort.signal,
+        body: JSON.stringify({
+          timeoutMs: 5_000,
+          code: [
+            "await tools.workspace_read_file({ path: 'target.txt' });",
+            "await tools.workspace_write_file({ path: 'target.txt', content: 'overwritten\\n' });",
+            'return "written";',
+          ].join('\n'),
+        }),
+      });
+
+      await readStarted;
+      clientAbort.abort();
+      await expect(pendingFetch).rejects.toThrow();
+      await new Promise(resolve => setTimeout(resolve, 40));
+      releaseRead();
+      await new Promise(resolve => setTimeout(resolve, 60));
+
+      expect(writeSpy).not.toHaveBeenCalled();
+      expect(await readFile(targetFile, 'utf8')).toBe('original\n');
+    } finally {
+      releaseRead();
+      readSpy.mockRestore();
+      writeSpy.mockRestore();
+      await hub.shutdown();
+      await rm(dataDir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it('classifies synchronous infinite loop timeouts as TimeoutError instead of InternalError: interrupted', async () => {
+    const res = await executeQuickJsWasiCodemode('while (true) {}', { timeoutMs: 60 });
+    expect(res.ok).toBe(false);
+    expect(res.interrupted).toBe(true);
+    expect(res.errorHint).toContain('TimeoutError');
+    expect(res.errorHint).not.toContain('InternalError: interrupted');
+  });
+
+  it('preserves caller AbortSignal reasons instead of reporting TimeoutError', async () => {
+    const customAbort = new AbortController();
+    const webFetch = vi.fn(async () => {
+      customAbort.abort(new Error('caller cancelled run'));
+      return { ok: true, url: 'https://example.org', content: 'x', contentType: 'text/plain', truncated: false };
+    });
+    const customRes = await executeQuickJsWasiCodemode(
+      "await tools.web_fetch({ url: 'https://example.org' }); return 'done';",
+      { workspace, productionOnly: true, signal: customAbort.signal, timeoutMs: 3_000, hostHandlers: { webFetch } },
+    );
+    expect(customRes.ok).toBe(false);
+    expect(customRes.interrupted).toBe(true);
+    expect(customRes.errorHint).toBe('Error: caller cancelled run');
+    expect(customRes.errorHint).not.toContain('TimeoutError');
+
+    const bareAbort = new AbortController();
+    bareAbort.abort();
+    const bareRes = await executeQuickJsWasiCodemode('return 1;', { signal: bareAbort.signal, timeoutMs: 3_000 });
+    expect(bareRes.ok).toBe(false);
+    expect(bareRes.interrupted).toBe(true);
+    expect(bareRes.errorHint).toMatch(/^AbortError:/);
+    expect(bareRes.errorHint).not.toContain('TimeoutError');
+
+    const stringAbort = new AbortController();
+    stringAbort.abort('client_disconnected');
+    const stringRes = await executeQuickJsWasiCodemode('return 1;', { signal: stringAbort.signal, timeoutMs: 3_000 });
+    expect(stringRes.ok).toBe(false);
+    expect(stringRes.interrupted).toBe(true);
+    expect(stringRes.errorHint).toBe('AbortError: client_disconnected');
+
+    expect(describeInterruptError(stringAbort.signal, 120, 'QuickJS microtask loop interrupted after 50 jobs')).toBe('AbortError: client_disconnected');
+    expect(describeInterruptError(undefined, 120, 'QuickJS microtask loop interrupted after 50 jobs')).toBe('TimeoutError: QuickJS microtask loop interrupted after 50 jobs (120ms budget)');
+  });
+
+  it('skips the second simulateCrashReplay pass when the dry pass fails or is aborted', async () => {
+    const failingFetch = vi.fn(async () => ({
+      ok: true, url: 'https://example.org', content: 'ok', contentType: 'text/plain', truncated: false,
+    }));
+    const failedDry = await executeQuickJsWasiCodemode(
+      "await tools.web_fetch({ url: 'https://example.org' }); throw new Error('dry pass boom');",
+      { workspace, productionOnly: true, simulateCrashReplay: true, hostHandlers: { webFetch: failingFetch } },
+    );
+    expect(failedDry.ok).toBe(false);
+    expect(failedDry.interrupted).toBe(false);
+    expect(failedDry.errorHint).toContain('dry pass boom');
+    expect(failingFetch).toHaveBeenCalledTimes(1);
+
+    const abortController = new AbortController();
+    const abortingFetch = vi.fn(async () => {
+      abortController.abort(new Error('dry pass aborted'));
+      return { ok: true, url: 'https://example.org', content: 'ok', contentType: 'text/plain', truncated: false };
+    });
+    const abortedDry = await executeQuickJsWasiCodemode(
+      "await tools.web_fetch({ url: 'https://example.org' }); return 'unreachable';",
+      { workspace, productionOnly: true, simulateCrashReplay: true, signal: abortController.signal, hostHandlers: { webFetch: abortingFetch } },
+    );
+    expect(abortedDry.ok).toBe(false);
+    expect(abortedDry.interrupted).toBe(true);
+    expect(abortedDry.errorHint).toBe('Error: dry pass aborted');
+    expect(abortingFetch).toHaveBeenCalledTimes(1);
   });
 });

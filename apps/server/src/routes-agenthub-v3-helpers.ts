@@ -4,7 +4,7 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { AgentHubProxyResponse } from './agenthub-client.js';
+import type { AgentHubGatewayClient, AgentHubProxyResponse } from './agenthub-client.js';
 import { DEFAULT_CROSS_DEVICE_CONFIG } from './cross-device-bridge.js';
 import { crossDeviceToolErrorStatus } from './cross-device-session-helpers.js';
 import { isSyntheticLocalRunnerId, syntheticRunnerUnavailableResult } from './local-runner-protocol.js';
@@ -66,6 +66,86 @@ export function buildAgentHubOverviewPayload(params: {
     runner,
     workspaces,
   };
+}
+
+export function sendAccountChangedUnauthenticated(
+  res: ServerResponse,
+  agentHubClient: AgentHubGatewayClient,
+): true {
+  if (res.writableEnded || res.destroyed) return true;
+  const latest = agentHubClient.getStatusSummary();
+  const code = latest.hasAuth ? 'AGENTHUB_ACCOUNT_SWITCHED' : 'AGENTHUB_UNAUTHENTICATED';
+  sendJson(res, 401, {
+    ok: false,
+    error: code,
+    message: latest.hasAuth ? 'Account session changed.' : 'Account session ended.',
+  });
+  return true;
+}
+
+export function sendFencedAgentHubStatusResponse(
+  res: ServerResponse,
+  agentHubClient: AgentHubGatewayClient,
+): true {
+  if (res.writableEnded || res.destroyed) return true;
+  const latest = agentHubClient.getStatusSummary();
+  if (!latest.configured) {
+    sendJson(res, 200, {
+      ok: true,
+      configured: false,
+      connected: false,
+      baseUrl: '',
+      hasAuth: false,
+      code: 'AGENTHUB_NOT_CONFIGURED',
+    });
+    return true;
+  }
+  const code = latest.hasAuth ? 'AGENTHUB_ACCOUNT_SWITCHED' : 'AGENTHUB_UNAUTHENTICATED';
+  sendJson(res, 401, {
+    ok: false,
+    configured: true,
+    connected: false,
+    baseUrl: latest.baseUrl,
+    hasAuth: latest.hasAuth,
+    statusCode: 401,
+    code,
+    error: code,
+    message: latest.hasAuth ? 'Account session changed.' : 'Account session ended.',
+    runnersCount: 0,
+    sessionsCount: 0,
+  });
+  return true;
+}
+
+export function sendFencedAgentHubOverviewResponse(
+  res: ServerResponse,
+  agentHubClient: AgentHubGatewayClient,
+  runner: unknown,
+  workspaces: unknown,
+): true {
+  if (res.writableEnded || res.destroyed) return true;
+  const latest = agentHubClient.getStatusSummary();
+  if (!latest.configured) {
+    sendJson(res, 200, buildAgentHubOverviewPayload({ status: latest, remoteSnap: null, runner, workspaces }));
+    return true;
+  }
+  const code = latest.hasAuth ? 'AGENTHUB_ACCOUNT_SWITCHED' : 'AGENTHUB_UNAUTHENTICATED';
+  const syntheticSnap: AgentHubProxyResponse = {
+    ok: false,
+    status: 401,
+    code,
+    body: {
+      ok: false,
+      error: code,
+      message: latest.hasAuth ? 'Account session changed.' : 'Account session ended.',
+    },
+  };
+  sendJson(res, 401, {
+    ...buildAgentHubOverviewPayload({ status: latest, remoteSnap: syntheticSnap, runner, workspaces }),
+    ok: false,
+    error: code,
+  });
+  return true;
 }
 
 export function createClientAbort(res: ServerResponse): { signal: AbortSignal; cleanup: () => void } {

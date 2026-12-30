@@ -8,7 +8,6 @@
 import {
   indexSiblingBranches,
   projectActiveBranchEntries,
-  resolveBranchTodos,
   type BranchSiblingInfo,
   type BranchSiblingTarget,
   type PersistentChatSession,
@@ -65,18 +64,12 @@ export function readColdBranchPage(
   const branch = projectActiveBranchEntries(nodes, meta.activeLeafId);
   const { slice, ...page } = computeSessionPageSlice(branch, opts);
   const ids = new Set(slice.map((node) => node.id));
-  const todoNodes = nodes.filter((node) => node.kind === 'tool_result' && node.toolName === 'todo_write');
-  for (const node of todoNodes) ids.add(node.id);
   const payloads = db.prepare(`SELECT payload_json FROM session_entries
     WHERE session_id = ? AND entry_id IN (SELECT value FROM json_each(?))`).all(meta.sessionId, JSON.stringify([...ids]));
   const byId = new Map(parseSessionEntryRows(meta.sessionId, payloads).map((entry) => [entry.id, entry]));
   for (const id of ids) if (!byId.has(id)) return undefined;
   const entries = slice.map((node) => byId.get(node.id)!);
   const session = summaryRowToSession(meta, entries);
-  if (todoNodes.length) {
-    for (const node of todoNodes) Object.assign(node, byId.get(node.id));
-    session.todos = resolveBranchTodos(nodes, meta.activeLeafId, meta.todos);
-  }
   return {
     ...page,
     session: { ...session, entryCount: meta.entryCount },
@@ -299,7 +292,7 @@ export function buildSessionPageFromFull(
       ...full,
       entryCount: full.entries.length,
       entries: page.slice.map(cloneEntry),
-      todos: resolveBranchTodos(full.entries, full.activeLeafId, full.todos),
+      todos: full.todos.map((t) => ({ ...t })),
     },
     totalEntries: page.totalEntries,
     offset: page.offset,

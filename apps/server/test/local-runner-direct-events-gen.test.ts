@@ -696,6 +696,8 @@ describe('LocalOsmatRunnerDirectClient event recovery and verified host_generati
     expect(capped.body.events).toEqual([]);
     expect(capped.body.cursor).toBe(2048);
     expect(capped.body.server_cursor).toBe(2048);
+    expect(capped.body.truncated).toBe(true);
+    expect(capped.body.snapshot_required).toBe(true);
     expect(capped.body.has_more).toBe(false);
 
     seenAfter.length = 0;

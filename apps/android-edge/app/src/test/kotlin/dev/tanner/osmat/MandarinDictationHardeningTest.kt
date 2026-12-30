@@ -1,5 +1,6 @@
 package dev.tanner.osmat
 
+import android.media.AudioManager
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -64,12 +65,17 @@ class MandarinDictationHardeningTest {
         }
     }
 
-    private class FakeAudioFocus : DictationAudioFocus {
+    private class FakeAudioFocus(var grantFocus: Boolean = true) : DictationAudioFocus {
         var abandonCount = 0
         var active = false
         private var onLoss: (() -> Unit)? = null
 
         override fun request(onLoss: () -> Unit): Boolean {
+            if (!grantFocus) {
+                active = false
+                this.onLoss = null
+                return false
+            }
             active = true
             this.onLoss = onLoss
             return true
@@ -85,6 +91,12 @@ class MandarinDictationHardeningTest {
 
         fun triggerLoss() {
             onLoss?.invoke()
+        }
+
+        fun dispatchFocusChange(change: Int) {
+            if (shouldFlushOnAudioFocusChange(change)) {
+                onLoss?.invoke()
+            }
         }
     }
 
@@ -326,5 +338,143 @@ class MandarinDictationHardeningTest {
         assertFalse(asked)
         assertEquals(2, runtimeLaunchCount)
         assertEquals(1, settingsOpenCount)
+    }
+
+    @Test
+    fun shouldFlushOnAudioFocusChangeMatchesOnlyFullAndTransientLoss() {
+        assertTrue(shouldFlushOnAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS))
+        assertTrue(shouldFlushOnAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT))
+        assertFalse(shouldFlushOnAudioFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK))
+        assertFalse(shouldFlushOnAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN))
+        assertFalse(shouldFlushOnAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT))
+        assertFalse(shouldFlushOnAudioFocusChange(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK))
+        assertFalse(shouldFlushOnAudioFocusChange(AudioManager.AUDIOFOCUS_NONE))
+        assertFalse(shouldFlushOnAudioFocusChange(999))
+        assertFalse(shouldFlushOnAudioFocusChange(-999))
+    }
+
+    @Test
+    fun duckingFocusChangeDoesNotAbortWhileFullAndTransientLossFlushToAbortedOnEmpty() {
+        for (lossCode in listOf(AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT)) {
+            val audioFocus = FakeAudioFocus()
+            val scheduler = FakeScheduler()
+            val emitted = mutableListOf<Triple<String, String, String>>()
+            var sessionEmit: ((String, String) -> Unit)? = null
+            var stopCalls = 0
+
+            val coordinator = MandarinDictationCoordinator(
+                audioFocus = audioFocus,
+                hasAudioPermission = { true },
+                requestAudioPermission = {},
+                startMandarin = { emit ->
+                    sessionEmit = emit
+                    object : MandarinSessionHandle {
+                        override fun stop() {
+                            stopCalls++
+                        }
+                    }
+                },
+                releaseCachedModel = {},
+                schedule = scheduler::schedule,
+                emitEvent = { id, phase, text -> emitted += Triple(id, phase, text) },
+            )
+
+            coordinator.start("req-focus-$lossCode")
+            sessionEmit?.invoke("listening", "")
+
+            // Notification chime / navigation ducking must not stop or abort dictation
+            audioFocus.dispatchFocusChange(AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK)
+            assertEquals(0, stopCalls, "ducking must not call stop()")
+            assertEquals(0, scheduler.activeEntries().size, "ducking must not arm flush timer")
+            assertEquals("req-focus-$lossCode", coordinator.requestId)
+            assertTrue(coordinator.isMandarinActive)
+            assertTrue(audioFocus.active)
+            assertEquals(listOf(Triple("req-focus-$lossCode", "listening", "")), emitted)
+
+            // Full or transient focus loss must flush and emit aborted when no speech was decoded
+            audioFocus.dispatchFocusChange(lossCode)
+            assertEquals(1, stopCalls, "focus loss $lossCode must trigger flush stop()")
+            assertEquals(listOf(MandarinDictationCoordinator.FLUSH_TIMEOUT_MS), scheduler.activeEntries().map { it.delayMs })
+
+            sessionEmit?.invoke("final", "")
+
+            assertNull(coordinator.requestId)
+            assertFalse(coordinator.isMandarinActive)
+            assertFalse(audioFocus.active)
+            assertEquals(1, audioFocus.abandonCount)
+            assertEquals(0, scheduler.activeEntries().size)
+            assertEquals(
+                listOf(
+                    Triple("req-focus-$lossCode", "listening", ""),
+                    Triple("req-focus-$lossCode", "error", "aborted"),
+                ),
+                emitted,
+            )
+        }
+    }
+
+    @Test
+    fun deniedAudioFocusFailsFastWithBusyAndRecoversOnRetry() {
+        val audioFocus = FakeAudioFocus(grantFocus = false)
+        val scheduler = FakeScheduler()
+        val emitted = mutableListOf<Triple<String, String, String>>()
+        var startMandarinCalls = 0
+        var sessionEmit: ((String, String) -> Unit)? = null
+
+        val coordinator = MandarinDictationCoordinator(
+            audioFocus = audioFocus,
+            hasAudioPermission = { true },
+            requestAudioPermission = {},
+            startMandarin = { emit ->
+                startMandarinCalls++
+                sessionEmit = emit
+                object : MandarinSessionHandle { override fun stop() {} }
+            },
+            releaseCachedModel = {},
+            schedule = scheduler::schedule,
+            emitEvent = { id, phase, text -> emitted += Triple(id, phase, text) },
+        )
+
+        // Focus denied (e.g., active phone/VoIP call) -> immediate busy error, no Vosk startup, no timers
+        coordinator.start("req-busy")
+
+        assertNull(coordinator.requestId)
+        assertFalse(coordinator.isMandarinActive)
+        assertEquals(0, startMandarinCalls, "startMandarin must not be called when audio focus is denied")
+        assertEquals(0, scheduler.entries.size, "no init timer should be scheduled when audio focus is denied")
+        assertEquals(0, scheduler.activeEntries().size)
+        assertFalse(audioFocus.active)
+        assertEquals(0, audioFocus.abandonCount)
+        assertEquals(listOf(Triple("req-busy", "error", "busy")), emitted)
+
+        // Once the call ends and audio focus is granted, the next start succeeds cleanly
+        audioFocus.grantFocus = true
+        coordinator.start("req-retry")
+
+        assertEquals("req-retry", coordinator.requestId)
+        assertTrue(coordinator.isMandarinActive)
+        assertEquals(1, startMandarinCalls)
+        assertTrue(audioFocus.active)
+        assertEquals(listOf(MandarinDictationCoordinator.INIT_TIMEOUT_MS), scheduler.activeEntries().map { it.delayMs })
+
+        sessionEmit?.invoke("listening", "")
+        assertEquals(0, scheduler.activeEntries().size)
+
+        coordinator.finish("req-retry", discard = false)
+        sessionEmit?.invoke("final", "通话结束后恢复听写")
+
+        assertNull(coordinator.requestId)
+        assertFalse(coordinator.isMandarinActive)
+        assertFalse(audioFocus.active)
+        assertEquals(1, audioFocus.abandonCount)
+        assertEquals(0, scheduler.activeEntries().size)
+        assertEquals(
+            listOf(
+                Triple("req-busy", "error", "busy"),
+                Triple("req-retry", "listening", ""),
+                Triple("req-retry", "final", "通话结束后恢复听写"),
+            ),
+            emitted,
+        )
     }
 }

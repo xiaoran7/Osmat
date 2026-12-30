@@ -31,7 +31,7 @@ import {
 import {
   abortActiveProductRun, attachActiveProductRunStream, fetchActiveProductRuns,
   steerActiveProductRun, streamProductRun, syncAndroidSessionOverlay, truncateProductSessionEntries,
-  type ActiveRunDescriptor,
+  type ActiveRunDescriptor, type ExpectedSteerRunConfig,
 } from './productSseClient';
 import {
   buildCompiledPromptScopeKey, createRunStreamEventProcessor, mapHarnessToPermissionPolicy,
@@ -647,8 +647,31 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     setQueuedBySession(queuedBySessionRef.current);
     const epoch = runEpochRef.current;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
+    const targetSession = sessionsRef.current.find((s) => s.sessionId === sid);
+    const { modelId: runModelId, effort: runEffort } = resolveRunModelAndEffort({
+      models, sessionModelId: targetSession?.modelId, sessionEffort: targetSession?.effort,
+      selectedModelId, effortLevel, fallbackModelId: settings.defaultModelId,
+    });
+    const runProfile = targetSession?.strengthProfile ?? strengthProfile;
+    const runHarness = targetSession?.harnessMode ?? harnessMode;
+    const effectiveHarnessMode = runProfile === 'strong-pi'
+      ? 'pi-sovereign'
+      : runProfile === 'weak-omo'
+        ? (runHarness === 'omo-dag' ? 'omo-dag' : 'omo-guarded')
+        : runHarness;
+    const runPermissionPolicy = permissionPolicy === 'plan' ? 'plan' : mapHarnessToPermissionPolicy(runHarness);
+    const expectedConfig: ExpectedSteerRunConfig = {
+      ...(runModelId ? { modelId: runModelId } : {}),
+      effort: runEffort,
+      harnessMode: effectiveHarnessMode,
+      permissionPolicy: runPermissionPolicy,
+    };
+    let rejectedError: string | undefined;
     const work = (async (): Promise<boolean> => {
-      const ok = await steerActiveProductRun(base, connectionMode, cur.runId, clean, images, item.id, docs);
+      const ok = await steerActiveProductRun(base, connectionMode, cur.runId, clean, images, item.id, docs, {
+        expectedConfig,
+        onRejected: (errorCode) => { rejectedError = errorCode; },
+      });
       if (epoch !== runEpochRef.current || deletedSessionIdsRef.current.has(sid)) return false;
       const matchesPending = (entry: QueuedFollowUpItem) => entry.id === pending.id && entry.steerRunId === cur.runId;
       if (ok !== false || !queuedBySessionRef.current[sid]?.some(matchesPending)) {
@@ -660,7 +683,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       queuedBySessionRef.current = { ...queuedBySessionRef.current, [sid]: restored };
       setQueuedBySession(queuedBySessionRef.current);
       if (!queuedId) opts?.onAccepted?.();
-      pushToast(getActiveStoreMessages().toastSteerKeptInQueue);
+      const messages = getActiveStoreMessages();
+      pushToast(rejectedError === 'steer_config_mismatch' ? messages.toastSteerConfigChangedQueued : messages.toastSteerKeptInQueue);
       return !queuedId;
     })();
     promoting.current = work;
@@ -669,7 +693,11 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     } finally {
       if (promoting.current === work) promoting.current = null;
     }
-  }, [activeSessionIdRef, connectionMode, deletedSessionIdsRef, pushToast, queuedBySessionRef, runEpochRef, sendPromptRef, setQueuedBySession, streamingRunRef]);
+  }, [
+    activeSessionIdRef, connectionMode, deletedSessionIdsRef, effortLevel, harnessMode, models,
+    permissionPolicy, pushToast, queuedBySessionRef, runEpochRef, selectedModelId, sendPromptRef,
+    sessionsRef, setQueuedBySession, settings.defaultModelId, streamingRunRef, strengthProfile,
+  ]);
 
   const abortRun = useCallback(async () => {
     const cur = streamingRunRef.current;

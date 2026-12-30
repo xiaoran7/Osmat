@@ -369,7 +369,7 @@ describe('Local MCP HTTP Management API (/v1/mcp/local/*)', () => {
       expect(badSchemaRes.status).toBe(400);
       expect(readFileSync(globalPath, 'utf8')).toBe(initialContent);
 
-      // 4. Save valid workspace config — creates .Osmat/mcp.json atomically and reloads live status immediately
+      // 4. Save valid workspace config — creates .Osmat/mcp.json atomically and stays unapproved until explicit trust
       const validWorkspaceJson = JSON.stringify({
         mcpServers: {
           'http-live': { url: httpServerUrl },
@@ -381,20 +381,22 @@ describe('Local MCP HTTP Management API (/v1/mcp/local/*)', () => {
         body: JSON.stringify({ scope: 'workspace', content: validWorkspaceJson }),
       });
       expect(saveRes.status).toBe(200);
-      const saveBody = await saveRes.json() as {
-        ok: boolean;
-        saved: boolean;
-        scope: string;
-        servers: Array<{ name: string; scope: string; status: string; toolCount: number }>;
-      };
-      expect(saveBody.ok).toBe(true);
-      expect(saveBody.saved).toBe(true);
-      expect(saveBody.scope).toBe('workspace');
-      expect(saveBody.servers).toHaveLength(1);
-      expect(saveBody.servers[0]?.name).toBe('http-live');
-      expect(saveBody.servers[0]?.scope).toBe('workspace');
-      expect(saveBody.servers[0]?.status).toBe('connected');
-      expect(saveBody.servers[0]?.toolCount).toBe(1);
+      const saveBody = await saveRes.json() as { ok: boolean; saved: boolean; scope: string; servers: Array<{ name: string; scope: string; status: string; toolCount: number }> };
+      expect(saveBody).toMatchObject({ ok: true, saved: true, scope: 'workspace' });
+      expect(saveBody.servers).toEqual([
+        expect.objectContaining({ name: 'http-live', scope: 'workspace', status: 'unapproved', toolCount: 0 }),
+      ]);
+      const trustRes = await fetch(`${url}/v1/mcp/local/trust`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ approved: true }),
+      });
+      expect(trustRes.status).toBe(200);
+      const trustBody = await trustRes.json() as { ok: boolean; approved: boolean; servers: typeof saveBody.servers };
+      expect(trustBody).toMatchObject({ ok: true, approved: true });
+      expect(trustBody.servers).toEqual([
+        expect.objectContaining({ name: 'http-live', scope: 'workspace', status: 'connected', toolCount: 1 }),
+      ]);
 
       const wsDisk = readFileSync(join(wsDir, '.Osmat', 'mcp.json'), 'utf8');
       expect(wsDisk).toContain(httpServerUrl);

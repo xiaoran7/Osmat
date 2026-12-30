@@ -187,6 +187,11 @@ export function useDisabledPluginStageReset(params: {
       }
       nextPrev[pluginId] = st.enabled;
     }
+    for (const [pluginId, wasEnabled] of Object.entries(prev)) {
+      if (wasEnabled && !(pluginId in latest)) {
+        disabledIds.add(pluginId);
+      }
+    }
     prevRef.current = nextPrev;
     if (disabledIds.size === 0) return;
     stageTrail.current = pruneDisabledPluginStageTrail(stageTrail.current, disabledIds);

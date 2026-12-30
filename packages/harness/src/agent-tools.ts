@@ -439,7 +439,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       }
 
       const res = await workspace.writeFile({ path: rawPath, content: afterContent, readToken: readTokensByPath.get(normPath) });
-      if (!res.ok) return { toolStatus: 'failed', isError: true, content: res.error ?? `Failed to write "${rawPath}".` };
+      if (!res.ok) {
+        lastKnownContentByPath?.delete(normPath);
+        return { toolStatus: 'failed', isError: true, content: res.error ?? `Failed to write "${rawPath}".` };
+      }
       if (res.nextReadToken) readTokensByPath.set(normPath, res.nextReadToken);
       if (afterContent.length <= MAX_CHECKPOINT_CACHE_CHARS) {
         lastKnownContentByPath?.set(normPath, afterContent);
@@ -523,6 +526,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       });
       if (res.nextReadToken) readTokensByPath.set(normPath, res.nextReadToken);
       if (!res.ok) {
+        lastKnownContentByPath?.delete(normPath);
         if (res.freshHashWindow) {
           return {
             toolStatus: 'failed',
@@ -599,7 +603,10 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
         };
       }
       const res = await workspace.deleteFile({ path: rawPath, readToken: readTokensByPath.get(normPath) });
-      if (!res.ok) return { toolStatus: 'failed', isError: true, content: res.error ?? `Failed to delete "${rawPath}".` };
+      if (!res.ok) {
+        lastKnownContentByPath?.delete(normPath);
+        return { toolStatus: 'failed', isError: true, content: res.error ?? `Failed to delete "${rawPath}".` };
+      }
       readTokensByPath.delete(normPath);
       lastKnownContentByPath?.delete(normPath);
       if (res.existedBefore && !res.checkpointSkipped && res.beforeContent.length <= MAX_CHECKPOINT_CACHE_CHARS) {

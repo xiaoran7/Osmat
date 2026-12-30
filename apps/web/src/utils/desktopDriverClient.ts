@@ -12,6 +12,7 @@ import type {
 } from '@osmat/protocol';
 import { fetchWithAndroidLoopbackAuth, LOCAL_HUB_ORIGIN, resolveHubApiUrl } from '../state/productApiClient';
 import type { OsmatLocale } from '../i18n/messages';
+import { createBoundedAbort, raceWithAbortSignal } from './boundedAbort';
 import { invokeTauriCommand, isTauriDesktopHost } from './tauriHostBridge';
 
 export type DesktopTelemetrySource = 'tauri-ipc' | 'http-hub' | 'disconnected';
@@ -100,35 +101,6 @@ interface TauriCandidateOptions {
 const DEFAULT_TAURI_IPC_TIMEOUT_MS = 2_400;
 const TAURI_IPC_TIMEOUT_ERROR = '请求超时，请确认本机桌面服务正在运行。';
 
-function createTauriIpcAbort(options?: TauriCandidateOptions) {
-  const callerSignal = options?.signal;
-  const timeoutMs = options?.timeoutMs ?? DEFAULT_TAURI_IPC_TIMEOUT_MS;
-  const ctrl = new AbortController();
-  let timedOut = false;
-  let callerAborted = Boolean(callerSignal?.aborted);
-  const onCallerAbort = () => {
-    callerAborted = true;
-    ctrl.abort();
-  };
-  if (callerSignal) {
-    if (callerSignal.aborted) ctrl.abort();
-    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-  }
-  const timer = globalThis.setTimeout(() => {
-    timedOut = true;
-    ctrl.abort();
-  }, timeoutMs);
-  return {
-    signal: ctrl.signal,
-    isCallerAborted: () => callerAborted || Boolean(callerSignal?.aborted),
-    isTimedOut: () => timedOut,
-    cleanup: () => {
-      globalThis.clearTimeout(timer);
-      callerSignal?.removeEventListener('abort', onCallerAbort);
-    },
-  };
-}
-
 function formatUnknownError(err: unknown): string | undefined {
   if (typeof err === 'string') return asNonEmptyString(err);
   if (err instanceof Error) return asNonEmptyString(err.message);
@@ -151,7 +123,7 @@ async function tryTauriCandidatesDetailed<T>(
 ): Promise<TauriCandidateOutcome<T>> {
   if (!isTauriDesktopHost()) return { kind: 'unavailable' };
   if (options?.signal?.aborted) return { kind: 'aborted' };
-  const bound = createTauriIpcAbort(options);
+  const bound = createBoundedAbort(options?.timeoutMs ?? DEFAULT_TAURI_IPC_TIMEOUT_MS, options?.signal);
   try {
     for (const cmd of commands) {
       if (bound.isCallerAborted()) return { kind: 'aborted' };
@@ -159,7 +131,7 @@ async function tryTauriCandidatesDetailed<T>(
         return { kind: 'error', error: TAURI_IPC_TIMEOUT_ERROR };
       }
       try {
-        const res = await raceBodyWithSignal(invokeTauriCommand<T>(cmd, args), bound.signal);
+        const res = await raceWithAbortSignal(invokeTauriCommand<T>(cmd, args), bound.signal);
         if (bound.isCallerAborted()) return { kind: 'aborted' };
         if (res !== undefined && res !== null) return { kind: 'ok', value: res };
       } catch (err) {
@@ -187,14 +159,14 @@ async function tryTauriCandidates<T>(
 ): Promise<T | null> {
   if (!isTauriDesktopHost()) return null;
   if (options?.signal?.aborted) return null;
-  const bound = createTauriIpcAbort(options);
+  const bound = createBoundedAbort(options?.timeoutMs ?? DEFAULT_TAURI_IPC_TIMEOUT_MS, options?.signal);
   try {
     for (const cmd of commands) {
       if (bound.isCallerAborted() || bound.isTimedOut() || bound.signal.aborted) {
         return null;
       }
       try {
-        const res = await raceBodyWithSignal(invokeTauriCommand<T>(cmd, args), bound.signal);
+        const res = await raceWithAbortSignal(invokeTauriCommand<T>(cmd, args), bound.signal);
         if (bound.isCallerAborted()) return null;
         if (res !== undefined && res !== null) return res;
       } catch {
@@ -242,29 +214,6 @@ function extractDesktopError(data: unknown, fallback: string): string {
   return fallback;
 }
 
-function raceBodyWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    void promise.catch(() => undefined);
-    return Promise.reject(new DOMException('Aborted', 'AbortError'));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(new DOMException('Aborted', 'AbortError'));
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (err) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 async function fetchDesktopJson(
   path: string,
   init?: RequestInit,
@@ -275,35 +224,22 @@ async function fetchDesktopJson(
     return { ok: false, status: 0, data: null, aborted: true, error: '请求已取消' };
   }
   const url = resolveHubApiUrl(path);
-  const ctrl = new AbortController();
-  let timedOut = false;
-  let callerAborted = false;
-  const onCallerAbort = () => {
-    callerAborted = true;
-    ctrl.abort();
-  };
-  if (callerSignal) {
-    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
-  }
-  const timer = globalThis.setTimeout(() => {
-    timedOut = true;
-    ctrl.abort();
-  }, timeoutMs);
+  const bound = createBoundedAbort(timeoutMs, callerSignal);
   try {
-    const res = await fetchWithAndroidLoopbackAuth(url, { ...init, signal: ctrl.signal });
+    const res = await fetchWithAndroidLoopbackAuth(url, { ...init, signal: bound.signal });
     const ctype = (res.headers.get('content-type') ?? '').toLowerCase();
     let data: Record<string, unknown> | unknown[] | null = null;
     if (ctype.includes('application/json')) {
       try {
-        data = (await raceBodyWithSignal(res.json(), ctrl.signal)) as Record<string, unknown> | unknown[];
+        data = (await raceWithAbortSignal(res.json(), bound.signal)) as Record<string, unknown> | unknown[];
       } catch (jsonErr) {
-        if (callerAborted || callerSignal?.aborted || timedOut || ctrl.signal.aborted) {
+        if (bound.isCallerAborted() || bound.isTimedOut() || bound.signal.aborted) {
           throw jsonErr;
         }
         return { ok: false, status: res.status, data: null, error: res.ok ? '响应 JSON 解析失败' : `HTTP ${res.status}` };
       }
     }
-    if (callerAborted || callerSignal?.aborted || timedOut || ctrl.signal.aborted) {
+    if (bound.isCallerAborted() || bound.isTimedOut() || bound.signal.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
     if (res.ok && data !== null) {
@@ -316,19 +252,16 @@ async function fetchDesktopJson(
       error: !res.ok ? `HTTP ${res.status}` : '响应格式无效（非 JSON）',
     };
   } catch (err) {
-    if (callerAborted || callerSignal?.aborted) {
+    if (bound.isCallerAborted()) {
       return { ok: false, status: 0, data: null, aborted: true, error: '请求已取消' };
     }
-    const isTimeoutAbort = timedOut || ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+    const isTimeoutAbort = bound.isTimedOut() || bound.signal.aborted || (err instanceof Error && err.name === 'AbortError');
     const error = isTimeoutAbort
       ? '请求超时，请确认本机桌面服务正在运行。'
       : (err instanceof Error && err.message ? err.message : '无法连接本机桌面服务。');
     return { ok: false, status: 0, data: null, error };
   } finally {
-    globalThis.clearTimeout(timer);
-    if (callerSignal) {
-      callerSignal.removeEventListener('abort', onCallerAbort);
-    }
+    bound.cleanup();
   }
 }
 

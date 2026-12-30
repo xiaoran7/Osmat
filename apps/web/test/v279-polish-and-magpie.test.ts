@@ -470,7 +470,8 @@ describe('v2.7.9 Sidebar Dedup, Live Codex Running State, Single-Layer Composer 
 
     const wsMenuSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/components/ComposerWorkspaceMenu.tsx'), 'utf8');
     expect(wsMenuSrc).toContain("const canPortal = typeof document !== 'undefined'");
-    expect(wsMenuSrc).toContain('if (canPortal)');
+    expect(wsMenuSrc).toContain('canPortal ? createPortal(panel, document.body) : panel');
+    expect(wsMenuSrc).not.toContain('ws-sheet-backdrop');
 
     const gestureSrc = readFileSync(resolve(process.cwd(), 'apps/web/src/utils/useMobileGesturesAndViewport.ts'), 'utf8');
     expect(gestureSrc).toContain('.mp-stage-tablist');

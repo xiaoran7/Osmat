@@ -30,6 +30,7 @@ export const OSMAT_DIAGNOSTICS_SCHEMA_VERSION = 1 as const;
 export const MAX_DIAGNOSTICS_ERRORS = 200;
 export const MAX_DIAGNOSTICS_ERROR_MESSAGE_CHARS = 512;
 export const REDACTED_IP_PLACEHOLDER = '[REDACTED_IP]' as const;
+export const REDACTED_HOST_PLACEHOLDER = '[REDACTED_HOST]' as const;
 
 export type DiagnosticErrorLevel = 'warn' | 'error';
 export type DiagnosticErrorSource = 'hub' | 'runner' | 'mcp' | 'host' | 'system';
@@ -199,8 +200,23 @@ const PRIVATE_OR_TAILSCALE_IPV4_RE = new RegExp(
   'g',
 );
 
-const POSIX_HOME_RE = /(?:^|(?<=[\s"'(=,:]))\/(?:Users|home)\/[^/\s"'<>:;]+(?=[/\\]|$|\s|["'),;:])/g;
-const WIN_HOME_RE = /(?:^|(?<=[\s"'(=,:]))[A-Za-z]:[/\\]Users[/\\][^/\\\s"'<>:;]+(?=[/\\]|$|\s|["'),;:])/gi;
+// Private ULA IPv6 (fc00::/7, including Tailscale fd7a:115c:a1e0::/48) and link-local IPv6 (fe80::/10).
+const PRIVATE_IPV6_FIRST = '(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f])';
+const PRIVATE_IPV6_ZONE = '(?:%(?:25)?[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*)?';
+const PRIVATE_IPV6_BODY = `${PRIVATE_IPV6_FIRST}(?:(?::[0-9a-f]{1,4}){7}|(?::[0-9a-f]{1,4}){0,6}::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5})?)${PRIVATE_IPV6_ZONE}`;
+const PRIVATE_OR_LINK_LOCAL_IPV6_RE = new RegExp(
+  `\\[${PRIVATE_IPV6_BODY}\\]|(?<![A-Za-z0-9:])${PRIVATE_IPV6_BODY}(?![0-9A-Fa-f]|:[0-9A-Fa-f])`,
+  'gi',
+);
+
+// Tailscale MagicDNS (*.ts.net) and local mDNS (*.local) hostnames.
+const PRIVATE_HOST_RE =
+  /(?<![A-Za-z0-9._-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:ts\.net|local)(?![A-Za-z0-9_-]|\.[A-Za-z0-9])/gi;
+
+const POSIX_HOME_RE =
+  /(?:^|(?<=[\s"'(=,:]|file:\/\/(?:localhost)?))\/(?:Users|home)\/[^/\s"'<>:;]+(?=[/\\]|$|\s|["'),;:])/g;
+const WIN_HOME_RE =
+  /(?:^|(?<=[\s"'(=,:]|file:\/\/\/?))[A-Za-z]:([/\\])Users\1(?:[^/\\\s"'<>:;]+(?: +[^/\\\s"'<>:;]+){1,3}(?=\1)|[^/\\\s"'<>:;]+(?=[/\\]|$|\s|["'),;:]))/gi;
 
 const PROTOCOL_VERSION: string = (() => {
   try {
@@ -253,7 +269,9 @@ export function redactDiagnosticsText(raw: string, maxLength?: number): string {
     .replace(SINGLE_QUOTED_SECRET_KV_RE, `$1${REDACTED_SECRET_PLACEHOLDER}$3`)
     .replace(UNQUOTED_SECRET_KV_RE, `$1${REDACTED_SECRET_PLACEHOLDER}`)
     .replace(KNOWN_TOKEN_RE, REDACTED_SECRET_PLACEHOLDER)
-    .replace(PRIVATE_OR_TAILSCALE_IPV4_RE, REDACTED_IP_PLACEHOLDER);
+    .replace(PRIVATE_OR_TAILSCALE_IPV4_RE, REDACTED_IP_PLACEHOLDER)
+    .replace(PRIVATE_OR_LINK_LOCAL_IPV6_RE, REDACTED_IP_PLACEHOLDER)
+    .replace(PRIVATE_HOST_RE, REDACTED_HOST_PLACEHOLDER);
 
   if (typeof maxLength === 'number' && maxLength > 0 && text.length > maxLength) {
     const suffix = '…';
@@ -408,16 +426,6 @@ async function buildMcpSummary(ctx: DiagnosticsBundleContext): Promise<Diagnosti
     const servers = snapshot.servers.map(summarizeMcpServer);
     const connectedCount = servers.filter((s) => s.status === 'connected').length;
     const errorCount = servers.filter((s) => s.status === 'error').length;
-    for (const srv of servers) {
-      if (srv.status === 'error' && srv.error) {
-        ctx.errorBuffer?.record({
-          level: 'warn',
-          source: 'mcp',
-          code: srv.errorCode,
-          message: `MCP server "${srv.name}" (${srv.transport}): ${srv.error}`,
-        });
-      }
-    }
     return {
       status: 'ok',
       serverCount: servers.length,
@@ -434,12 +442,6 @@ async function buildMcpSummary(ctx: DiagnosticsBundleContext): Promise<Diagnosti
     };
   } catch (err) {
     const msg = redactDiagnosticsText(err instanceof Error ? err.message : String(err), 256);
-    ctx.errorBuffer?.record({
-      level: 'error',
-      source: 'mcp',
-      code: extractErrorCode(msg),
-      message: `Local MCP status probe failed: ${msg}`,
-    });
     return {
       status: 'unavailable',
       serverCount: null,
@@ -477,14 +479,6 @@ async function buildRunnerSummary(ctx: DiagnosticsBundleContext): Promise<Diagno
   }
   try {
     const status = await ctx.runnerSidecar.getStatus(false);
-    if (status.lastError) {
-      ctx.errorBuffer?.record({
-        level: 'warn',
-        source: 'runner',
-        code: extractErrorCode(status.lastError),
-        message: status.lastError,
-      });
-    }
     return {
       status: status.running ? 'running' : 'unavailable',
       state: status.state,
@@ -506,12 +500,6 @@ async function buildRunnerSummary(ctx: DiagnosticsBundleContext): Promise<Diagno
     };
   } catch (err) {
     const msg = redactDiagnosticsText(err instanceof Error ? err.message : String(err), 256);
-    ctx.errorBuffer?.record({
-      level: 'error',
-      source: 'runner',
-      code: extractErrorCode(msg),
-      message: `Desktop runner status probe failed: ${msg}`,
-    });
     return {
       status: 'unavailable',
       state: null,
@@ -537,13 +525,13 @@ async function buildRunnerSummary(ctx: DiagnosticsBundleContext): Promise<Diagno
 async function buildHostDriverSummary(ctx: DiagnosticsBundleContext): Promise<DiagnosticsHostDriverSummary> {
   try {
     const report: DesktopHostDoctorReport = await ctx.desktopBridge.doctor();
-    if (!report.driverAvailable) {
+    if (!report.ok || !report.driverAvailable) {
       return {
         status: 'unavailable',
         driverAvailable: false,
         platform: report.platform,
-        dpiAwareness: report.dpiAwareness === 'Unavailable' ? null : report.dpiAwareness,
-        integrityLevel: report.integrityLevel === 'Unknown' ? null : report.integrityLevel,
+        dpiAwareness: null,
+        integrityLevel: null,
         floorJobKernelVerified: null,
         antiFlashCloakSupported: null,
         snapLayoutsSupported: null,
@@ -565,12 +553,6 @@ async function buildHostDriverSummary(ctx: DiagnosticsBundleContext): Promise<Di
     };
   } catch (err) {
     const msg = redactDiagnosticsText(err instanceof Error ? err.message : String(err), 256);
-    ctx.errorBuffer?.record({
-      level: 'error',
-      source: 'host',
-      code: extractErrorCode(msg),
-      message: `Desktop host doctor failed: ${msg}`,
-    });
     return {
       status: 'unavailable',
       driverAvailable: false,

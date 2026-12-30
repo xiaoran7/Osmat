@@ -44,6 +44,7 @@ export function ComposerRulesPopoverContent({
 }) {
   const summary = store.rulesSummary ?? EMPTY_RULES_SUMMARY;
   const [busyId, setBusyId] = useState<string | null>(null);
+  const busyRef = useRef(false);
   const canToggle = store.connectionMode === 'server-hub' && Boolean(store.patchRule);
 
   useEffect(() => {
@@ -51,7 +52,8 @@ export function ComposerRulesPopoverContent({
   }, [store.refreshRules, store.selectedWorkspacePath, store.connectionMode]);
 
   const handleToggle = async (rule: ProjectRuleItem) => {
-    if (!store.patchRule || busyId) return;
+    if (!canToggle || !store.patchRule || busyRef.current || busyId) return;
+    busyRef.current = true;
     setBusyId(rule.id);
     try {
       const res = await store.patchRule({ id: rule.id, enabled: !rule.enabled });
@@ -59,6 +61,7 @@ export function ComposerRulesPopoverContent({
         store.pushToast(res.error || (isEn ? 'Failed to update rule' : '切换规则失败'));
       }
     } finally {
+      busyRef.current = false;
       setBusyId(null);
     }
   };
@@ -127,8 +130,9 @@ export function ComposerRulesPopoverContent({
                 type="button"
                 role="switch"
                 aria-checked={rule.enabled}
+                aria-busy={busyId === rule.id}
                 aria-label={isEn ? `Toggle ${rule.name}` : `切换规则 ${rule.name}`}
-                disabled={!canToggle || busyId === rule.id}
+                disabled={!canToggle}
                 data-rule-toggle={rule.id}
                 className={`composer-auto-approve-switch${rule.enabled ? ' is-on' : ''}`}
                 onClick={() => { void handleToggle(rule); }}

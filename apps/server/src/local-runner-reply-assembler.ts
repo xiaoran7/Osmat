@@ -177,8 +177,16 @@ export function collectRepliesAndLatestState(
   options?: CollectRepliesOptions,
 ): { replies: Array<Record<string, unknown>>; inferredState: string | null } {
   const replies: Array<Record<string, unknown>> = [];
-  const deltaByItemId = new Map<string, number>();
+  const deltaByItemId = new Map<string, Record<string, unknown>>();
   const firstCursorByItemId = new Map<string, number>();
+  const moveReplyToTail = (entry: Record<string, unknown>): void => {
+    if (replies[replies.length - 1] === entry) return;
+    const idx = replies.indexOf(entry);
+    if (idx >= 0) {
+      replies.splice(idx, 1);
+      replies.push(entry);
+    }
+  };
   const runnerId = options?.runnerId ?? '';
   const hubSessionId = options?.hubSessionId ?? '';
   const deltaCache = options?.deltaCache && runnerId && hubSessionId ? options.deltaCache : undefined;
@@ -214,15 +222,20 @@ export function collectRepliesAndLatestState(
     }
     if (extracted.isDelta && extracted.itemId) {
       deltaCache?.recordDelta(runnerId, hubSessionId, extracted.itemId, extracted.cursor, extracted.text);
-      const existingIdx = deltaByItemId.get(extracted.itemId);
-      if (existingIdx !== undefined) {
-        const prev = replies[existingIdx]!;
-        prev.text = `${String(prev.text ?? '')}${extracted.text}`;
-        prev.cursor = extracted.cursor;
+      const existing = deltaByItemId.get(extracted.itemId);
+      if (existing) {
+        existing.text = `${String(existing.text ?? '')}${extracted.text}`;
+        existing.cursor = extracted.cursor;
+        moveReplyToTail(existing);
         continue;
       }
-      deltaByItemId.set(extracted.itemId, replies.length);
-      replies.push({ cursor: extracted.cursor, text: extracted.text, itemId: extracted.itemId });
+      const entry: Record<string, unknown> = {
+        cursor: extracted.cursor,
+        text: extracted.text,
+        itemId: extracted.itemId,
+      };
+      deltaByItemId.set(extracted.itemId, entry);
+      replies.push(entry);
       continue;
     }
     if (!extracted.isDelta && extracted.itemId) {
@@ -236,10 +249,12 @@ export function collectRepliesAndLatestState(
       const pageText = priorPrefix && extracted.text.startsWith(priorPrefix)
         ? extracted.text.slice(priorPrefix.length)
         : extracted.text;
-      const existingIdx = deltaByItemId.get(extracted.itemId);
-      if (existingIdx !== undefined) {
+      const existing = deltaByItemId.get(extracted.itemId);
+      if (existing) {
         if (pageText.length > 0) {
-          replies[existingIdx] = { cursor: extracted.cursor, text: pageText, itemId: extracted.itemId };
+          existing.cursor = extracted.cursor;
+          existing.text = pageText;
+          moveReplyToTail(existing);
         }
         continue;
       }

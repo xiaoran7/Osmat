@@ -2,17 +2,22 @@ package dev.tanner.osmat
 
 import dev.tanner.osmat.keepalive.AndroidRunRegistry
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
+import dev.tanner.osmat.keepalive.OnDeviceToolPersistenceSupport
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.security.SecureConfigStore
 import dev.tanner.osmat.security.SecureConfigStore.StoredSessionMessage
+import dev.tanner.osmat.security.SecureConfigStore.StoredSessionRecord
+import dev.tanner.osmat.security.SecureConfigStore.StoredToolCall
 import dev.tanner.osmat.security.SessionDiskStore
+import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -28,6 +33,7 @@ import java.nio.file.Files
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -399,5 +405,209 @@ class AndroidRunErrorUsageAndAbortTest {
         } finally {
             registry.close()
         }
+    }
+
+    @Test
+    fun midBatchCancellationPersistsRunAbortedToolResultOnlyForUnfinishedCalls() = runBlocking {
+        val (store, dir) = newStore("osmat-abort-midbatch-")
+        try {
+            val args1 = buildJsonObject { put("query", "shell") }
+            val args2 = buildJsonObject { put("query", "read") }
+            val wire = object : PhoneDirectWireClient() {
+                override fun streamAgentTurn(
+                    request: AgentWireRequest,
+                    onThinkingDelta: (String) -> Unit,
+                    onTextDelta: (String) -> Unit,
+                ): AgentWireOutcome = AgentWireOutcome(
+                    ok = true,
+                    statusCode = 200,
+                    protocol = request.protocol,
+                    text = "Running two tools",
+                    toolCalls = listOf(
+                        AgentToolCall(id = "tc_done_1", name = "tool_search", arguments = args1, argumentsJson = args1.toString()),
+                        AgentToolCall(id = "tc_aborted_2", name = "tool_search", arguments = args2, argumentsJson = args2.toString()),
+                    ),
+                    usage = AgentTokenUsage(inputTokens = 400, outputTokens = 40),
+                )
+            }
+            val cancelled = AtomicBoolean(false)
+            val runner = OnDeviceAgentRunner(null, wire, store, EmbeddedPosixShell(File(dir, "ws")), null, null)
+            var caught: CancellationException? = null
+            try {
+                runner.runStreaming(
+                    OnDeviceAgentRunner.AgentRunParams("run_midbatch", "sess_midbatch", "Run batch", enableApprovals = false),
+                    OnDeviceAgentRunner.AgentRunControl(isCancelled = { cancelled.get() }),
+                ) { ev, data ->
+                    if (ev == "tool_end" && data.contains("tc_done_1")) {
+                        cancelled.set(true)
+                    }
+                }
+            } catch (e: CancellationException) {
+                caught = e
+            }
+            assertNotNull("Expected CancellationException on mid-batch abort", caught)
+
+            val persisted = store.getSession("sess_midbatch")
+            assertNotNull(persisted)
+            val toolMsgs = persisted!!.messages.filter { SessionStoreSupport.isToolRole(it.role) }
+            assertEquals("Expected one completed and one synthetic aborted tool result", 2, toolMsgs.size)
+
+            val doneMsg = toolMsgs.single { it.toolCallId == "tc_done_1" }
+            assertFalse("Completed call must keep isError=false", doneMsg.isError)
+            assertEquals("tc_done_1_res", doneMsg.entryId)
+
+            val abortedMsg = toolMsgs.single { it.toolCallId == "tc_aborted_2" }
+            assertTrue("Aborted call must persist isError=true", abortedMsg.isError)
+            assertEquals("tc_aborted_2_res", abortedMsg.entryId)
+            assertEquals("tool_search", abortedMsg.toolName)
+            val abortedPayload = json.parseToJsonElement(abortedMsg.content).jsonObject
+            assertEquals(false, abortedPayload["ok"]?.jsonPrimitive?.booleanOrNull)
+            assertEquals("RUN_ABORTED", abortedPayload["code"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(true, abortedPayload["aborted"]?.jsonPrimitive?.booleanOrNull)
+            assertTrue(abortedPayload["error"]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true)
+
+            val projected = ArrayList<JsonObject>()
+            SessionStoreSupport.projectEntries(persisted, projected)
+            val tcDoneProj = projected.single { it["kind"]?.jsonPrimitive?.contentOrNull == "tool_call" && it["toolCallId"]?.jsonPrimitive?.contentOrNull == "tc_done_1" }
+            val tcAbortedProj = projected.single { it["kind"]?.jsonPrimitive?.contentOrNull == "tool_call" && it["toolCallId"]?.jsonPrimitive?.contentOrNull == "tc_aborted_2" }
+            assertEquals("completed", tcDoneProj["toolStatus"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("failed", tcAbortedProj["toolStatus"]?.jsonPrimitive?.contentOrNull)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun immediateCancellationBeforeFirstToolCallPersistsRunAbortedForAllCalls() = runBlocking {
+        val (store, dir) = newStore("osmat-abort-before-first-")
+        try {
+            val args1 = buildJsonObject { put("command", "echo one") }
+            val args2 = buildJsonObject { put("query", "two") }
+            val wire = object : PhoneDirectWireClient() {
+                override fun streamAgentTurn(
+                    request: AgentWireRequest,
+                    onThinkingDelta: (String) -> Unit,
+                    onTextDelta: (String) -> Unit,
+                ): AgentWireOutcome = AgentWireOutcome(
+                    ok = true,
+                    statusCode = 200,
+                    protocol = request.protocol,
+                    text = "Plan two tools",
+                    toolCalls = listOf(
+                        AgentToolCall(id = "tc_first_1", name = "exec_shell", arguments = args1, argumentsJson = args1.toString()),
+                        AgentToolCall(id = "tc_second_2", name = "tool_search", arguments = args2, argumentsJson = args2.toString()),
+                    ),
+                )
+            }
+            val runner = OnDeviceAgentRunner(null, wire, store, EmbeddedPosixShell(File(dir, "ws")), null, null)
+            var caught: CancellationException? = null
+            try {
+                runner.runStreaming(
+                    OnDeviceAgentRunner.AgentRunParams(
+                        "run_imm",
+                        "sess_imm",
+                        "Run shell",
+                        permissionPolicy = "strict",
+                        enableApprovals = true,
+                    ),
+                    OnDeviceAgentRunner.AgentRunControl(
+                        awaitApproval = { _, _, _, _, _, _, _ ->
+                            throw CancellationException("Aborted before first tool executed.")
+                        },
+                    ),
+                ) { _, _ -> }
+            } catch (e: CancellationException) {
+                caught = e
+            }
+            assertNotNull("Expected CancellationException before first tool executed", caught)
+
+            val persisted = store.getSession("sess_imm")
+            assertNotNull(persisted)
+            val toolMsgs = persisted!!.messages.filter { SessionStoreSupport.isToolRole(it.role) }
+            assertEquals(2, toolMsgs.size)
+            for ((expectedId, expectedName) in listOf("tc_first_1" to "exec_shell", "tc_second_2" to "tool_search")) {
+                val msg = toolMsgs.single { it.toolCallId == expectedId }
+                assertTrue(msg.isError)
+                assertEquals("${expectedId}_res", msg.entryId)
+                assertEquals(expectedName, msg.toolName)
+                val payload = json.parseToJsonElement(msg.content).jsonObject
+                assertEquals(false, payload["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("RUN_ABORTED", payload["code"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(true, payload["aborted"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("Aborted before first tool executed.", payload["error"]?.jsonPrimitive?.contentOrNull)
+            }
+
+            val projected = ArrayList<JsonObject>()
+            SessionStoreSupport.projectEntries(persisted, projected)
+            val projectedStatuses = projected
+                .filter { it["kind"]?.jsonPrimitive?.contentOrNull == "tool_call" }
+                .associate { it["toolCallId"]?.jsonPrimitive?.contentOrNull to it["toolStatus"]?.jsonPrimitive?.contentOrNull }
+            assertEquals("failed", projectedStatuses["tc_first_1"])
+            assertEquals("failed", projectedStatuses["tc_second_2"])
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun appendAbortedToolResultsIsIdempotentAndHandlesEmptyQueue() {
+        val empty = mutableListOf<StoredSessionMessage>()
+        assertEquals(0, OnDeviceToolPersistenceSupport.appendAbortedToolResults(empty, "Run aborted."))
+        assertTrue(empty.isEmpty())
+
+        val queue = mutableListOf(
+            StoredSessionMessage(
+                role = "assistant",
+                content = "",
+                entryId = "a1",
+                toolCalls = listOf(
+                    StoredToolCall("c1", "tool_search", "{}"),
+                    StoredToolCall("c2", "shell", """{"command":"ls"}"""),
+                ),
+            ),
+            StoredSessionMessage(
+                role = "tool",
+                content = """{"ok":true}""",
+                entryId = "c1_res",
+                toolCallId = "c1",
+                toolName = "tool_search",
+                isError = false,
+            ),
+        )
+        assertEquals(1, OnDeviceToolPersistenceSupport.appendAbortedToolResults(queue, "Stopped by user", timestampMs = 1234L))
+        assertEquals(3, queue.size)
+        assertEquals(0, OnDeviceToolPersistenceSupport.appendAbortedToolResults(queue, "Stopped by user", timestampMs = 5678L))
+        assertEquals(3, queue.size)
+    }
+
+    @Test
+    fun legacySessionWithMissingToolResultsProjectsDanglingCallsAsFailed() {
+        val record = StoredSessionRecord(
+            id = "sess_legacy_dangling",
+            title = "Legacy dangling",
+            messages = listOf(
+                StoredSessionMessage(role = "user", content = "Do 3 things", entryId = "u1"),
+                StoredSessionMessage(
+                    role = "assistant",
+                    content = "Working",
+                    entryId = "a1",
+                    toolCalls = listOf(
+                        StoredToolCall("tc_ok", "tool_search", "{}"),
+                        StoredToolCall("tc_err", "shell", "{}"),
+                        StoredToolCall("tc_missing", "read", "{}"),
+                    ),
+                ),
+                StoredSessionMessage(role = "tool", content = """{"ok":true}""", entryId = "tc_ok_res", toolCallId = "tc_ok", toolName = "tool_search", isError = false),
+                StoredSessionMessage(role = "tool", content = """{"ok":false}""", entryId = "tc_err_res", toolCallId = "tc_err", toolName = "shell", isError = true),
+            ),
+        )
+        val projected = ArrayList<JsonObject>()
+        SessionStoreSupport.projectEntries(record, projected)
+        val statusByCallId = projected
+            .filter { it["kind"]?.jsonPrimitive?.contentOrNull == "tool_call" }
+            .associate { it["toolCallId"]?.jsonPrimitive?.contentOrNull to it["toolStatus"]?.jsonPrimitive?.contentOrNull }
+        assertEquals("completed", statusByCallId["tc_ok"])
+        assertEquals("failed", statusByCallId["tc_err"])
+        assertEquals("failed", statusByCallId["tc_missing"])
     }
 }

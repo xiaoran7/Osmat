@@ -4,7 +4,7 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { isRemoteSessionRunning, sameProviderSessionId } from '../lib/agenthubSessionTree';
 import { extractEventTurnId, latestContextUsage } from '@xiaoran7/agenthub-remote-core/fold';
-import { resolveIncrementalContextUsage, toCoreRemoteEvent } from '../lib/remoteFoldLineage';
+import { resolveIncrementalContextUsage, toCoreCandidate, toCoreRemoteEvent } from '../lib/remoteFoldLineage';
 import { interruptedTurnIds } from '../lib/remoteFollowUps';
 import { latestFailedTurn, type FailedRemoteTurn } from '../lib/remoteTurnRetry';
 import { applyRemoteReadGuard, type RemoteReadGuardCallbacks } from '../lib/remoteReadGuard';
@@ -119,10 +119,7 @@ export function resolveActiveContextUsage(
       candidate,
     );
   }
-  return latestContextUsage([], candidate ? {
-    provider_session_id: candidate.providerSessionId, workspace_path: candidate.workspacePath,
-    title: candidate.title, context_used_tokens: candidate.contextUsed, context_window_tokens: candidate.contextWindow,
-  } : null);
+  return latestContextUsage([], toCoreCandidate(candidate));
 }
 
 export function resolveActiveFoldedTranscript(
@@ -350,6 +347,7 @@ export async function readRemoteHistory(
     cached.cursorMeta.replayEpoch === detail.replay_epoch &&
     range.existingEvents === cached.events && range.startCursor === cached.cursorMeta.cursor &&
     hasHistory &&
+    !cached.hasUnverifiedTail &&
     !(typeof resumeTranscript === 'number' && resumeTranscript > cached.cursorMeta.cursor) &&
     (cached.events.at(-1)?.cursor ?? 0) <= cached.cursorMeta.cursor
   ) {
@@ -435,7 +433,8 @@ export function mergeStreamFrames(
       // A completed message and a late snapshot can arrive in one animation frame.
       merged = mergeTranscriptEvents(merged, fresh, cursor);
       fresh = [];
-      if (missingStreamContent(merged, frame) || shouldRejectRegressiveBackgroundSnapshot(merged, [frame], cached?.direct)) continue;
+      const liveForSnapCheck = cached?.previewEvents?.length ? filterOutPreviewEvents(merged, cached.previewEvents) : merged;
+      if (missingStreamContent(liveForSnapCheck, frame) || shouldRejectRegressiveBackgroundSnapshot(liveForSnapCheck, [frame], cached?.direct)) continue;
       const items = extractSnapshotItemsArray(merged.findLast(entry => extractSnapshotItemsArray(entry)));
       merged = mergeTranscriptEvents(merged, [items ? keepVisibleWindow(frame, items) : frame], cursor);
       turn = finalAnswerTurn(merged);
@@ -511,16 +510,34 @@ function shouldEmitHistoryBindingUpdate(
   return resolveEffectiveBindingStateAtMs(currentSession) <= requestedAt;
 }
 
+export function filterOutPreviewEvents(
+  liveEvents: RemoteEventEnvelope[],
+  previewEvents: readonly RemoteEventEnvelope[],
+): RemoteEventEnvelope[] {
+  if (!liveEvents.length || !previewEvents.length) return liveEvents;
+  const previewRefs = new Set<RemoteEventEnvelope>(previewEvents);
+  const previewCursors = new Set<number>();
+  for (const event of previewEvents) {
+    if (event.cursor > 0) previewCursors.add(event.cursor);
+  }
+  return liveEvents.filter(
+    event => !previewRefs.has(event) && !(event.cursor > 0 && previewCursors.has(event.cursor)),
+  );
+}
+
 export function reconcileHistoryRefresh(params: {
   result: NonNullable<Awaited<ReturnType<typeof readRemoteHistory>>>;
   cachedHit: CachedRemoteSessionEntry | null;
   liveEvents: RemoteEventEnvelope[];
+  previewEvents?: readonly RemoteEventEnvelope[];
   isBackground: boolean;
   currentSession: RemoteSessionInfo | undefined;
   detailRequestedAt: number;
   runnerId: string;
 }) {
-  const { result, cachedHit, liveEvents, isBackground, currentSession, detailRequestedAt, runnerId } = params;
+  const { result, cachedHit, previewEvents, isBackground, currentSession, detailRequestedAt, runnerId } = params;
+  const effectivePreviewEvents = previewEvents?.length ? previewEvents : cachedHit?.previewEvents;
+  const liveEvents = effectivePreviewEvents?.length ? filterOutPreviewEvents(params.liveEvents, effectivePreviewEvents) : params.liveEvents;
   const detailCursor = normalizePositiveCursor(result.detail?.cursor);
   const bindingUpdate =
     result.detail?.binding && shouldEmitHistoryBindingUpdate(currentSession, detailCursor, detailRequestedAt)
@@ -559,7 +576,11 @@ export function resolvePreloadedAdoption(params: {
     !cachedHit ||
     (!preloaded && !snapshot) ||
     !hasLoadedHistory(cachedHit.events) ||
-    (cachedHit.direct ? !params.localDirect : cachedHit.cursorMeta.lastPolledGlobalCursor < 0) ||
+    (cachedHit.direct
+      ? !params.localDirect
+      : (cachedHit.cursorMeta.lastPolledGlobalCursor < 0 ||
+         Boolean(cachedHit.hasUnverifiedTail) ||
+         (cachedHit.events.at(-1)?.cursor ?? 0) > cachedHit.cursorMeta.cursor)) ||
     cachedHit.commands.some(c => !c.receipt) ||
     !currentSession?.providerSessionId ||
     (preloaded && (preloaded.hostGeneration !== currentSession.hostGeneration ||

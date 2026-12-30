@@ -35,6 +35,7 @@ export interface FormatTelemetryErrorOptions {
 }
 
 const TELEMETRY_TIMEOUT_MS = 10_000;
+const DESKTOP_RPC_TIMEOUT_MS = 15_000;
 export const DEFAULT_TELEMETRY_STALE_AFTER_MS = 30_000;
 
 export interface TelemetryFreshness {
@@ -45,9 +46,20 @@ export interface TelemetryFreshness {
   cached: boolean;
 }
 
-function composeTelemetrySignal(signal?: AbortSignal): { deadline: AbortSignal; reqSignal: AbortSignal } {
-  const deadline = AbortSignal.timeout(TELEMETRY_TIMEOUT_MS);
+function composeTimeoutSignal(timeoutMs: number, signal?: AbortSignal): { deadline: AbortSignal; reqSignal: AbortSignal } {
+  const deadline = AbortSignal.timeout(timeoutMs);
   return { deadline, reqSignal: signal ? AbortSignal.any([signal, deadline]) : deadline };
+}
+
+function classifyAbortOrTimeoutCatch(
+  err: unknown,
+  signal?: AbortSignal,
+  deadline?: AbortSignal,
+): 'aborted' | 'timeout' | 'network' {
+  if (signal?.aborted) return 'aborted';
+  if (deadline?.aborted || (err instanceof Error && err.name === 'TimeoutError')) return 'timeout';
+  if (err instanceof Error && err.name === 'AbortError') return 'aborted';
+  return 'network';
 }
 
 function classifyTelemetryCatch(
@@ -56,8 +68,9 @@ function classifyTelemetryCatch(
   signal?: AbortSignal,
   deadline?: AbortSignal,
 ): FetchDeviceTelemetryResult {
-  if (signal?.aborted) return { ok: false, snapshot: null, aborted: true };
-  if (deadline?.aborted || (err instanceof Error && err.name === 'TimeoutError')) {
+  const kind = classifyAbortOrTimeoutCatch(err, signal, deadline);
+  if (kind === 'aborted') return { ok: false, snapshot: null, aborted: true };
+  if (kind === 'timeout') {
     return {
       ok: false,
       snapshot: null,
@@ -66,7 +79,6 @@ function classifyTelemetryCatch(
       error: '读取设备状态超时（10s），请检查工作站连接后重试',
     };
   }
-  if (err instanceof Error && err.name === 'AbortError') return { ok: false, snapshot: null, aborted: true };
   return {
     ok: false,
     snapshot: null,
@@ -129,22 +141,56 @@ export interface RunnerDesktopRpcResult<T> {
   data?: T;
   unsupported?: boolean;
   offline?: boolean;
+  aborted?: boolean;
+  timedOut?: boolean;
   status?: number;
   errorCode?: string;
   error?: string;
 }
 
-const desktopErrors: Record<string, string> = {
-  window_not_found: '窗口已关闭，请重新选择窗口',
-  window_not_focused: '目标窗口未在前台，请重新选择窗口后再操作',
-  window_obscured: '点击位置被其他窗口遮挡，请重新选择窗口',
-  window_protected: '系统或受保护的窗口不允许远控',
-  desktop_input_blocked: 'Windows 拒绝了输入，请检查电脑是否锁屏或目标程序权限较高',
-  desktop_input_partial: 'Windows 只接收了部分输入，请先核对电脑上的内容',
-  unsupported_input_key: '工作站不支持该按键',
-  invalid_desktop_input: '输入内容或位置无效',
-  input_unconfirmed: '未收到电脑的确认，文字可能已输入，请核对后再发送',
+const desktopErrors: Record<string, { zh: string; en: string }> = {
+  window_not_found: {
+    zh: '窗口已关闭，请重新选择窗口',
+    en: 'The window has closed. Please select another window.',
+  },
+  window_not_focused: {
+    zh: '目标窗口未在前台，请重新选择窗口后再操作',
+    en: 'Target window is not in the foreground. Select the window again before interacting.',
+  },
+  window_obscured: {
+    zh: '点击位置被其他窗口遮挡，请重新选择窗口',
+    en: 'Click target is obscured by another window. Please select the window again.',
+  },
+  window_protected: {
+    zh: '系统或受保护的窗口不允许远控',
+    en: 'System or protected windows cannot be controlled remotely.',
+  },
+  desktop_input_blocked: {
+    zh: 'Windows 拒绝了输入，请检查电脑是否锁屏或目标程序权限较高',
+    en: 'Windows blocked the input. Check whether the PC is locked or the target app runs with elevated privileges.',
+  },
+  desktop_input_partial: {
+    zh: 'Windows 只接收了部分输入，请先核对电脑上的内容',
+    en: 'Windows accepted only part of the input. Check the content on the PC first.',
+  },
+  unsupported_input_key: {
+    zh: '工作站不支持该按键',
+    en: 'This key is not supported by the workstation.',
+  },
+  invalid_desktop_input: {
+    zh: '输入内容或位置无效',
+    en: 'Invalid input content or coordinates.',
+  },
+  input_unconfirmed: {
+    zh: '未收到电脑的确认，文字可能已输入，请核对后再发送',
+    en: 'No confirmation received from the PC. Text may already be entered; verify before resending.',
+  },
 };
+
+function lookupDesktopError(code: string, isEn: boolean): string | undefined {
+  const entry = desktopErrors[code];
+  return entry ? (isEn ? entry.en : entry.zh) : undefined;
+}
 
 const BUSINESS_NOT_FOUND_RE = /(?:^|_)(?:session|device|runner)_not_found$/i;
 
@@ -239,20 +285,27 @@ export function formatTelemetryError(
     : (isEn ? 'Telemetry unavailable on this runner' : '该工作站暂未上报实时硬件状态');
 }
 
-export function describeDesktopError(code: string): string {
-  return desktopErrors[code] ?? (isBusinessNotFoundCode(code) ? formatBusinessNotFoundMessage(code) : `远端输入失败 (${code})`);
+export function describeDesktopError(code: string, isEn = false): string {
+  return (
+    lookupDesktopError(code, isEn) ??
+    (isBusinessNotFoundCode(code)
+      ? formatBusinessNotFoundMessage(code, isEn)
+      : isEn
+        ? `Remote input failed (${code})`
+        : `远端输入失败 (${code})`)
+  );
 }
 
 async function callRunnerDesktopRpc<T extends Record<string, unknown>>(
   runnerId: string,
   payload: Record<string, unknown>,
   signal?: AbortSignal,
+  isEn = false,
 ): Promise<RunnerDesktopRpcResult<T>> {
+  const { deadline, reqSignal } = composeTimeoutSignal(DESKTOP_RPC_TIMEOUT_MS, signal);
   try {
     const path = `/v3/remote/runners/${encodeURIComponent(runnerId)}/desktop`;
     const url = resolveHubApiUrl(path);
-    const deadline = AbortSignal.timeout(15_000);
-    const reqSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const res = await fetchWithAndroidLoopbackAuth(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -275,25 +328,47 @@ async function callRunnerDesktopRpc<T extends Record<string, unknown>>(
     const offline = res.status === 503 || errCode === 'runner_offline';
     const rawMessage = typeof raw?.message === 'string' ? raw.message.trim() : '';
     const fallbackMessage = unsupported
-      ? '该工作站的 osmat-runner 版本较旧，升级本机 Osmat 后即可通过 Runner 通道零配置远控'
+      ? (isEn
+          ? 'This workstation runs an older osmat-runner. Update Osmat on that PC to enable zero-config remote control.'
+          : '该工作站的 osmat-runner 版本较旧，升级本机 Osmat 后即可通过 Runner 通道零配置远控')
       : offline
-        ? '目标工作站当前离线或 Runner 通道未就绪，请确认电脑端 Osmat 已运行'
-        : rawMessage || (businessNotFound ? formatBusinessNotFoundMessage(errCode) : errCode || `远控请求失败 (HTTP ${res.status})`);
+        ? (isEn
+            ? 'Target workstation is offline or its Runner tunnel is not ready. Confirm Osmat is running on the PC.'
+            : '目标工作站当前离线或 Runner 通道未就绪，请确认电脑端 Osmat 已运行')
+        : rawMessage ||
+          (businessNotFound
+            ? formatBusinessNotFoundMessage(errCode, isEn)
+            : errCode || (isEn ? `Remote control request failed (HTTP ${res.status})` : `远控请求失败 (HTTP ${res.status})`));
     return {
       ok: false,
       unsupported,
       offline,
       status: res.status,
       ...(errCode ? { errorCode: errCode } : {}),
-      error: desktopErrors[errCode] || fallbackMessage,
+      error: lookupDesktopError(errCode, isEn) || fallbackMessage,
     };
   } catch (err) {
-    if (err instanceof Error && err.name === 'AbortError') {
-      return { ok: false, error: 'aborted' };
+    const kind = classifyAbortOrTimeoutCatch(err, signal, deadline);
+    if (kind === 'aborted') {
+      return { ok: false, aborted: true, error: 'aborted' };
+    }
+    if (kind === 'timeout') {
+      return {
+        ok: false,
+        timedOut: true,
+        error: isEn
+          ? 'Remote desktop request timed out (15s). Check workstation connection and retry.'
+          : '远控请求超时（15s），请检查工作站连接后重试',
+      };
     }
     return {
       ok: false,
-      error: err instanceof Error ? err.message : '网络异常，无法连接远端工作站',
+      error:
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : isEn
+            ? 'Network error: unable to reach remote workstation'
+            : '网络异常，无法连接远端工作站',
     };
   }
 }
@@ -301,8 +376,9 @@ async function callRunnerDesktopRpc<T extends Record<string, unknown>>(
 export async function fetchRunnerDesktopScreenInfo(
   runnerId: string,
   signal?: AbortSignal,
+  isEn = false,
 ): Promise<RunnerDesktopRpcResult<RunnerDesktopScreenInfo>> {
-  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'screen_info' }, signal);
+  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'screen_info' }, signal, isEn);
   if (!res.ok || !res.data) return { ...res, data: undefined };
   const d = res.data;
   return {
@@ -322,8 +398,9 @@ export async function fetchRunnerDesktopScreenInfo(
 export async function fetchRunnerDesktopWindows(
   runnerId: string,
   signal?: AbortSignal,
+  isEn = false,
 ): Promise<RunnerDesktopRpcResult<RunnerDesktopWindow[]>> {
-  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'list_windows' }, signal);
+  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'list_windows' }, signal, isEn);
   if (!res.ok || !res.data) return { ...res, data: undefined };
   const list = Array.isArray(res.data.windows) ? res.data.windows : [];
   const windows: RunnerDesktopWindow[] = [];
@@ -348,10 +425,13 @@ export async function focusRunnerDesktopWindow(
   runnerId: string,
   hwnd: number,
   signal?: AbortSignal,
+  isEn = false,
 ): Promise<RunnerDesktopRpcResult<{ focused: boolean }>> {
-  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'focus_window', hwnd }, signal);
+  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, { action: 'focus_window', hwnd }, signal, isEn);
   if (!res.ok) return { ...res, data: undefined };
-  if (res.data?.focused !== true) return { ok: false, error: '工作站未确认窗口焦点' };
+  if (res.data?.focused !== true) {
+    return { ok: false, error: isEn ? 'Workstation did not confirm window focus' : '工作站未确认窗口焦点' };
+  }
   return { ok: true, status: res.status, data: { focused: true } };
 }
 
@@ -359,6 +439,7 @@ export async function captureRunnerDesktopFrame(
   runnerId: string,
   opts: { maxWidth?: number; quality?: number; hwnd?: number; lastHash?: string } = {},
   signal?: AbortSignal,
+  isEn = false,
 ): Promise<RunnerDesktopRpcResult<RunnerDesktopFrame>> {
   const res = await callRunnerDesktopRpc<Record<string, unknown>>(
     runnerId,
@@ -370,6 +451,7 @@ export async function captureRunnerDesktopFrame(
       ...(opts.lastHash ? { last_hash: opts.lastHash } : {}),
     },
     signal,
+    isEn,
   );
   if (!res.ok || !res.data) return { ...res, data: undefined };
   const d = res.data;
@@ -398,6 +480,7 @@ export async function sendRunnerDesktopInput(
   runnerId: string,
   input: RunnerDesktopInputPayload,
   signal?: AbortSignal,
+  isEn = false,
 ): Promise<RunnerDesktopRpcResult<{ applied: boolean }>> {
   const res = await callRunnerDesktopRpc<Record<string, unknown>>(
     runnerId,
@@ -406,30 +489,45 @@ export async function sendRunnerDesktopInput(
       ...input,
     },
     signal,
+    isEn,
   );
   if (!res.ok) return { ...res, data: undefined };
   if ((res.data?.dispatched ?? res.data?.applied) !== true) {
-    return { ok: false, status: res.status, error: '工作站未确认输入，请核对电脑上的内容' };
+    return {
+      ok: false,
+      status: res.status,
+      error: isEn ? 'Workstation did not confirm input. Check the content on the PC.' : '工作站未确认输入，请核对电脑上的内容',
+    };
   }
   return { ok: true, status: res.status, data: { applied: true } };
 }
 
-export async function openRunnerLocalPage(runnerId: string, url: string, signal: AbortSignal) {
-  return callRunnerDesktopRpc<{ opened: boolean }>(runnerId, { action: 'open_local_page', url }, signal);
+export async function openRunnerLocalPage(runnerId: string, url: string, signal: AbortSignal, isEn = false) {
+  return callRunnerDesktopRpc<{ opened: boolean }>(runnerId, { action: 'open_local_page', url }, signal, isEn);
 }
 
 export async function writeRunnerDesktopClipboard(
   runnerId: string,
   text: string,
   signal?: AbortSignal,
+  isEn = false,
 ): Promise<RunnerDesktopRpcResult<{ written: boolean }>> {
-  const res = await callRunnerDesktopRpc<Record<string, unknown>>(runnerId, {
-    action: 'clipboard_set',
-    text,
-  }, signal);
+  const res = await callRunnerDesktopRpc<Record<string, unknown>>(
+    runnerId,
+    {
+      action: 'clipboard_set',
+      text,
+    },
+    signal,
+    isEn,
+  );
   if (!res.ok) return { ...res, data: undefined };
   if (res.data?.written !== true) {
-    return { ok: false, status: res.status, error: '工作站未确认剪贴板写入' };
+    return {
+      ok: false,
+      status: res.status,
+      error: isEn ? 'Workstation did not confirm clipboard write' : '工作站未确认剪贴板写入',
+    };
   }
   return { ok: true, status: res.status, data: { written: true } };
 }
@@ -449,8 +547,8 @@ export async function syncRunnerDesktopClipboard(
   }
   if (!isCurrent() || signal?.aborted) return null;
   if (!text) return isEn ? 'Local clipboard is empty' : '当前剪贴板为空';
-  const res = await writeRunnerDesktopClipboard(runnerId, text, signal);
-  if (!isCurrent() || signal?.aborted || res.error === 'aborted') return null;
+  const res = await writeRunnerDesktopClipboard(runnerId, text, signal, isEn);
+  if (!isCurrent() || signal?.aborted || res.aborted || res.error === 'aborted') return null;
   if (res.ok) return isEn ? 'Clipboard sent to remote PC' : '已同步剪贴板至远端电脑';
   return res.error || (isEn ? 'Failed to send clipboard' : '同步剪贴板失败');
 }
@@ -574,7 +672,7 @@ export async function fetchLocalDesktopSystemStatus(
   force = false,
   signal?: AbortSignal,
 ): Promise<FetchDeviceTelemetryResult> {
-  const { deadline, reqSignal } = composeTelemetrySignal(signal);
+  const { deadline, reqSignal } = composeTimeoutSignal(TELEMETRY_TIMEOUT_MS, signal);
   try {
     const url = resolveHubApiUrl(`/v1/desktop/system-status${force ? '?force=1' : ''}`);
     const res = await fetchWithAndroidLoopbackAuth(url, { signal: reqSignal });
@@ -606,7 +704,7 @@ export async function fetchRemoteRunnerSystemStatus(
   force = false,
   signal?: AbortSignal,
 ): Promise<FetchDeviceTelemetryResult> {
-  const { deadline, reqSignal } = composeTelemetrySignal(signal);
+  const { deadline, reqSignal } = composeTimeoutSignal(TELEMETRY_TIMEOUT_MS, signal);
   try {
     const path = `/v3/remote/runners/${encodeURIComponent(runnerId)}/system${force ? '?force=1' : ''}`;
     const url = resolveHubApiUrl(path);

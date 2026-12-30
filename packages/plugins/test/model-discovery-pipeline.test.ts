@@ -333,4 +333,62 @@ describe('@osmat/plugins model-discovery-pipeline', () => {
     expect(models[1]!.tierReasons).toContain('price:ultra-cheap-or-local');
     expect(models[1]!.tierReasons).not.toContain('reasoning:absent');
   });
+
+  it('classifies native Anthropic endpoint models (builtin and non-builtin) as anthropic-messages while respecting explicit upstream fields', () => {
+    const anthropicRaw = normalizeDiscoveredRawModel(
+      { id: 'claude-sonnet-5-20260601', display_name: 'Claude Sonnet 5' },
+      false,
+      true,
+    );
+    expect(anthropicRaw).toMatchObject({
+      id: 'claude-sonnet-5-20260601',
+      owned_by: 'anthropic',
+      native_endpoints: ['/v1/messages'],
+    });
+
+    const models = parseDiscoveredModelsPayload(
+      {
+        data: [
+          { id: 'claude-opus-4-6', display_name: 'Claude Opus 4.6' },
+          { id: 'claude-sonnet-5-preview', display_name: 'Claude Sonnet 5 Preview' },
+        ],
+      },
+      { baseUrl: 'https://api.anthropic.com/v1' },
+    );
+    expect(models).toHaveLength(2);
+    expect(models[0]).toMatchObject({
+      id: 'claude-opus-4-6',
+      provider: 'anthropic',
+      preferredWireApi: 'anthropic-messages',
+      reasoning: true,
+    });
+    expect(models[1]).toMatchObject({
+      id: 'claude-sonnet-5-preview',
+      provider: 'anthropic',
+      preferredWireApi: 'anthropic-messages',
+    });
+
+    // OpenAI-compatible path on Anthropic host must stay openai-completions
+    const compatModels = parseDiscoveredModelsPayload(
+      { data: [{ id: 'claude-opus-4-6' }] },
+      { baseUrl: 'https://api.anthropic.com/v1/openai' },
+    );
+    expect(compatModels[0]?.preferredWireApi).toBe('openai-completions');
+  });
+
+  it('clears reasoningUnknown and supportedEffortsUnknown when backfilling known non-reasoning builtins', () => {
+    const catalog = getDefaultModelCatalog();
+    const builtinLocal = findBuiltinModelMatch(catalog, 'local/qwen3-8b-termux')!;
+    expect(builtinLocal.reasoning).toBe(false);
+
+    const sparseLocal = classifyModel({ id: 'local/qwen3-8b-termux' });
+    expect(sparseLocal.reasoningUnknown).toBe(true);
+    expect(sparseLocal.supportedEffortsUnknown).toBe(true);
+
+    const backfilled = backfillModelDescriptorFromBuiltin(sparseLocal, builtinLocal);
+    expect(backfilled.reasoning).toBe(false);
+    expect(backfilled.supportedEfforts).toEqual([]);
+    expect(backfilled.reasoningUnknown).toBeUndefined();
+    expect(backfilled.supportedEffortsUnknown).toBeUndefined();
+  });
 });

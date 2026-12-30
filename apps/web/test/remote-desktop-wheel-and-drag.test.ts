@@ -18,6 +18,7 @@ import {
   hasPendingTouchDispatch,
   normalizeWheelAxisDelta,
   normalizeWheelEventDeltas,
+  shouldForwardDesktopWheelEvent,
   WHEEL_DELTA_LINE_UNITS,
   WHEEL_DELTA_PAGE_MAX,
   WHEEL_DELTA_PAGE_UNITS,
@@ -34,6 +35,7 @@ interface HookCell {
  */
 async function mountCanvasSurfaceHarness(initialProps: {
   gestureMode?: 'direct' | 'scroll' | 'trackpad';
+  canvasRect?: { left: number; top: number; width: number; height: number };
   onSendInput: (input: RunnerDesktopInputPayload) => void;
 }) {
   vi.resetModules();
@@ -122,12 +124,53 @@ async function mountCanvasSurfaceHarness(initialProps: {
   });
 
   const { RemoteDesktopCanvasSurface } = await import('../src/components/RemoteDesktopCanvasSurface');
+  const canvasListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  const canvasListenerOptions: Array<{ type: string; options?: boolean | AddEventListenerOptions }> = [];
+  let canvasRect = initialProps.canvasRect ?? { left: 0, top: 0, width: 960, height: 540 };
   const fakeCanvas = {
     width: 1920,
     height: 1080,
     focus: vi.fn(),
-    getBoundingClientRect: () => ({ left: 0, top: 0, width: 960, height: 540 }),
+    getBoundingClientRect: () => canvasRect,
+    addEventListener: (type: string, cb: (...args: unknown[]) => void, options?: boolean | AddEventListenerOptions) => {
+      canvasListenerOptions.push({ type, options });
+      let set = canvasListeners.get(type);
+      if (!set) {
+        set = new Set();
+        canvasListeners.set(type, set);
+      }
+      set.add(cb);
+    },
+    removeEventListener: (type: string, cb: (...args: unknown[]) => void) => {
+      canvasListeners.get(type)?.delete(cb);
+    },
   } as unknown as HTMLCanvasElement;
+  const dispatchWheel = (init: {
+    clientX: number;
+    clientY: number;
+    deltaX?: number;
+    deltaY?: number;
+    deltaMode?: number;
+    ctrlKey?: boolean;
+  }) => {
+    const event = {
+      clientX: init.clientX,
+      clientY: init.clientY,
+      deltaX: init.deltaX ?? 0,
+      deltaY: init.deltaY ?? 0,
+      deltaMode: init.deltaMode ?? 0,
+      ctrlKey: init.ctrlKey ?? false,
+      cancelable: true,
+      defaultPrevented: false,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
+    for (const cb of [...(canvasListeners.get('wheel') ?? [])]) {
+      cb(event);
+    }
+    return event;
+  };
   const canvasRef = { current: fakeCanvas };
   const surfaceControlRef = { current: null };
 
@@ -168,6 +211,12 @@ async function mountCanvasSurfaceHarness(initialProps: {
   return {
     getCanvasProps: () => canvasProps,
     getImperativeHandle: () => imperativeHandle,
+    getCanvasListenerOptions: () => canvasListenerOptions,
+    getCanvasListenerCount: (type: string) => canvasListeners.get(type)?.size ?? 0,
+    setCanvasRect: (rect: { left: number; top: number; width: number; height: number }) => {
+      canvasRect = rect;
+    },
+    dispatchWheel,
     rerender: render,
     triggerBlur: () => emitListener('win:blur'),
     triggerVisibilityHidden: () => {
@@ -227,8 +276,11 @@ describe('Remote desktop wheel deltaMode scaling, coalescing, and direct-drag fl
     try {
       // 1. Burst of 6 wheel events within 55ms -> leading edge sends 1, remaining 5 coalesce into 1 trailing flush
       const props = harness.getCanvasProps();
+      expect(props.onWheel).toBeUndefined();
+      expect(harness.getCanvasListenerOptions()).toContainEqual({ type: 'wheel', options: { passive: false } });
       for (let i = 0; i < 6; i += 1) {
-        props.onWheel!({ clientX: 480 + i * 10, clientY: 270, deltaX: 0, deltaY: 20, deltaMode: 0 });
+        const ev = harness.dispatchWheel({ clientX: 480 + i * 10, clientY: 270, deltaX: 0, deltaY: 20, deltaMode: 0 });
+        expect(ev.defaultPrevented).toBe(true);
         nowMs += 8;
       }
       expect(sent).toHaveLength(1);
@@ -243,7 +295,7 @@ describe('Remote desktop wheel deltaMode scaling, coalescing, and direct-drag fl
       // 2. Buffered wheel flushes immediately BEFORE onPointerDown (causal order)
       sent.length = 0;
       nowMs += 10;
-      props.onWheel!({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 3, deltaMode: 1 });
+      expect(harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 3, deltaMode: 1 }).defaultPrevented).toBe(true);
       expect(sent).toHaveLength(0);
       props.onPointerDown!({ pointerType: 'mouse', button: 0, clientX: 480, clientY: 270 });
       expect(sent).toEqual([
@@ -254,7 +306,7 @@ describe('Remote desktop wheel deltaMode scaling, coalescing, and direct-drag fl
       // 3. Buffered wheel flushes immediately BEFORE onPointerUp
       sent.length = 0;
       nowMs += 10;
-      props.onWheel!({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 30, deltaMode: 0 });
+      expect(harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 30, deltaMode: 0 }).defaultPrevented).toBe(true);
       expect(sent).toHaveLength(0);
       props.onPointerUp!({ pointerType: 'mouse', button: 0, clientX: 480, clientY: 270 });
       expect(sent).toEqual([
@@ -265,7 +317,7 @@ describe('Remote desktop wheel deltaMode scaling, coalescing, and direct-drag fl
       // 4. Buffered wheel flushes immediately BEFORE onKeyDown
       sent.length = 0;
       nowMs += 10;
-      props.onWheel!({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 25, deltaMode: 0 });
+      expect(harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 25, deltaMode: 0 }).defaultPrevented).toBe(true);
       expect(sent).toHaveLength(0);
       const preventDefault = vi.fn();
       const stopPropagation = vi.fn();
@@ -291,7 +343,7 @@ describe('Remote desktop wheel deltaMode scaling, coalescing, and direct-drag fl
       sent.length = 0;
       props.onPointerDown!({ pointerType: 'mouse', button: 0, clientX: 480, clientY: 270 });
       nowMs += 10;
-      props.onWheel!({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 50, deltaMode: 0 });
+      harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 50, deltaMode: 0 });
       harness.triggerBlur();
       vi.advanceTimersByTime(100);
       expect(sent).toEqual([
@@ -302,17 +354,75 @@ describe('Remote desktop wheel deltaMode scaling, coalescing, and direct-drag fl
       // 6. Visibility hidden clears pending wheel without sending stale delta
       sent.length = 0;
       nowMs += 10;
-      props.onWheel!({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 50, deltaMode: 0 });
+      harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 50, deltaMode: 0 });
       harness.triggerVisibilityHidden();
       vi.advanceTimersByTime(100);
       expect(sent).toHaveLength(0);
 
-      // 7. Unmount clears pending wheel timer without firing afterwards
+      // 7. Unmount clears pending wheel timer and removes native wheel listener
       nowMs += 10;
-      props.onWheel!({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 50, deltaMode: 0 });
+      harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 50, deltaMode: 0 });
       harness.unmount();
+      expect(harness.getCanvasListenerCount('wheel')).toBe(0);
       vi.advanceTimersByTime(100);
       expect(sent).toHaveLength(0);
+    } finally {
+      harness.unmount();
+    }
+  });
+
+  it('prevents default browser zoom on Ctrl+wheel without sending wheel RPCs, including near unmapped borders', async () => {
+    expect(shouldForwardDesktopWheelEvent({ ctrlKey: true })).toBe(false);
+    expect(shouldForwardDesktopWheelEvent({ ctrlKey: false })).toBe(true);
+    expect(shouldForwardDesktopWheelEvent({})).toBe(true);
+
+    vi.useFakeTimers();
+    let nowMs = 3000;
+    vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+
+    const sent: RunnerDesktopInputPayload[] = [];
+    const harness = await mountCanvasSurfaceHarness({
+      onSendInput: (input) => sent.push(input),
+    });
+
+    try {
+      expect(harness.getCanvasProps().onWheel).toBeUndefined();
+      expect(harness.getCanvasListenerOptions()).toContainEqual({ type: 'wheel', options: { passive: false } });
+
+      // Ctrl+wheel / trackpad pinch inside video frame: defaultPrevented === true, zero RPCs
+      const pinchIn = harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: -120, ctrlKey: true });
+      const pinchOut = harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 120, ctrlKey: true });
+      expect(pinchIn.defaultPrevented).toBe(true);
+      expect(pinchOut.defaultPrevented).toBe(true);
+      nowMs += 100;
+      vi.advanceTimersByTime(100);
+      expect(sent).toEqual([]);
+
+      // Ctrl+wheel when mapClientToNorm returns null (zero-sized/border rect): still prevents browser zoom
+      harness.setCanvasRect({ left: 0, top: 0, width: 0, height: 0 });
+      const borderZoom = harness.dispatchWheel({ clientX: 0, clientY: 0, deltaX: 0, deltaY: -120, ctrlKey: true });
+      expect(borderZoom.defaultPrevented).toBe(true);
+      expect(sent).toEqual([]);
+
+      // Normal wheel restores coalesced forwarding while still preventing host page scroll
+      harness.setCanvasRect({ left: 0, top: 0, width: 960, height: 540 });
+      const scroll1 = harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 40, ctrlKey: false });
+      nowMs += 10;
+      const scroll2 = harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: 80, ctrlKey: false });
+      expect(scroll1.defaultPrevented).toBe(true);
+      expect(scroll2.defaultPrevented).toBe(true);
+      nowMs += 60;
+      vi.advanceTimersByTime(60);
+      expect(sent).toEqual([
+        { kind: 'wheel', x: 0.5, y: 0.5, delta_x: 0, delta_y: -40 },
+        { kind: 'wheel', x: 0.5, y: 0.5, delta_x: 0, delta_y: -80 },
+      ]);
+
+      // Unmount removes listener cleanly
+      harness.unmount();
+      expect(harness.getCanvasListenerCount('wheel')).toBe(0);
+      const afterUnmount = harness.dispatchWheel({ clientX: 480, clientY: 270, deltaX: 0, deltaY: -120, ctrlKey: true });
+      expect(afterUnmount.defaultPrevented).toBe(false);
     } finally {
       harness.unmount();
     }

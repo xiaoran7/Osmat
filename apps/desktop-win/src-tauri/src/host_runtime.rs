@@ -19,6 +19,8 @@ use crate::node_probe::{node_supports_use_env_proxy, probe_where_node};
 pub(crate) use crate::single_instance::generate_csprng_hex_token;
 
 const LOCAL_HUB_PORT: u16 = 4390;
+const GRACEFUL_HUB_EXIT_WAIT_MS: u64 = 2_500;
+const GRACEFUL_HUB_EXIT_POLL_MS: u64 = 25;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const HUB_TOKEN_MISMATCH_ERROR: &str =
     "Existing local hub on :4390 rejected this desktop session token (possible orphaned hub).";
@@ -159,6 +161,22 @@ pub(super) fn managed_hub_allows_quit() -> bool {
     !alive || crate::hub_auth::hub_allows_quit(LOCAL_HUB_PORT)
 }
 
+fn wait_until_exited<F>(timeout: Duration, poll_interval: Duration, mut check_exited: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        if check_exited() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(poll_interval);
+    }
+}
+
 pub fn stop_managed_hub_child() {
     HUB_STOP_REQUESTED.store(true, Ordering::SeqCst);
     let has_managed = managed_hub_child()
@@ -170,18 +188,17 @@ pub fn stop_managed_hub_child() {
         let token = crate::hub_auth::local_hub_api_token();
         let shutdown_token = crate::hub_auth::local_hub_shutdown_token();
         if crate::hub_auth::request_graceful_hub_shutdown(LOCAL_HUB_PORT, token, shutdown_token) {
-            let deadline = Instant::now() + Duration::from_millis(600);
-            while Instant::now() < deadline {
-                let exited = managed_hub_child()
-                    .lock()
-                    .ok()
-                    .and_then(|mut g| g.as_mut().map(|c| matches!(c.try_wait(), Ok(Some(_)))))
-                    .unwrap_or(true);
-                if exited {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
+            let _ = wait_until_exited(
+                Duration::from_millis(GRACEFUL_HUB_EXIT_WAIT_MS),
+                Duration::from_millis(GRACEFUL_HUB_EXIT_POLL_MS),
+                || {
+                    managed_hub_child()
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.as_mut().map(|c| matches!(c.try_wait(), Ok(Some(_)))))
+                        .unwrap_or(true)
+                },
+            );
         }
     }
     reap_registered_hub_child();

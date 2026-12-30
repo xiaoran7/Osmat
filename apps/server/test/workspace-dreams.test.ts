@@ -306,4 +306,110 @@ describe('Workspace memory', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('excludes sessions matching the exclusion predicate on manual and automatic runs even for legacy turns', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-exclude-'));
+    const root = join(dataDir, 'work');
+    const store = new ProductStore({ dataDir, workspaceRoot: root });
+    try {
+      store.dreams.setSessionExcluded(sessionId => sessionId === 'bot-legacy');
+      const ts = new Date().toISOString();
+      store.createSession({ sessionId: 'bot-legacy', workspacePath: root, agentId: 'osmat' });
+      store.appendSessionEntries('bot-legacy', [
+        { id: 'b1', parentId: null, timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: 'Legacy bot turn without memoryWorkspace' },
+        { id: 'b2', parentId: 'b1', timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: 'Legacy bot turn stamped with workspace', memoryWorkspace: root },
+      ]);
+      store.createSession({ sessionId: 'plain-chat', workspacePath: root, agentId: 'osmat' });
+      store.appendSessionEntries('plain-chat', [
+        { id: 'p1', parentId: null, timestamp: ts, kind: 'user', harnessMode: 'pi-sovereign', content: 'Ordinary user preference' },
+      ]);
+
+      const summarize = vi.fn(async () => '{"summary":"Ordinary preference"}');
+      expect(await store.dreams.run(root, summarize)).toBeUndefined();
+      expect(summarize).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(summarize.mock.calls[0]![0]).messages).toEqual(['Ordinary user preference']);
+      expect(store.dreams.view(root).sources.map(s => s.sessionId)).toEqual(['plain-chat']);
+
+      // Subsequent bot-only turns must not trigger manual or automatic dream summarization.
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      vi.advanceTimersByTime(1_000);
+      store.appendSessionEntries('bot-legacy', [
+        { id: 'b3', parentId: 'b2', timestamp: new Date().toISOString(), kind: 'user', harnessMode: 'pi-sovereign', content: 'Another private bot turn', memoryWorkspace: root },
+      ]);
+      expect(await store.dreams.run(root, summarize)).toBe('no_new_turns');
+      store.dreams.change(root, store.dreams.view(root).revision, { automatic: true });
+      store.dreams.schedule(root, summarize);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(summarize).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('purgeSession aborts in-flight runs, clears timers, and scrubs contaminated workspace-summaries.json', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-purge-'));
+    const root = join(dataDir, 'work');
+    const cleanRoot = join(dataDir, 'clean');
+    const summariesPath = join(dataDir, 'workspace-summaries.json');
+    const key = process.platform === 'win32' ? root.toLowerCase() : root;
+    const cleanKey = process.platform === 'win32' ? cleanRoot.toLowerCase() : cleanRoot;
+    writeFileSync(summariesPath, JSON.stringify({
+      [key]: {
+        automatic: true,
+        recall: true,
+        text: 'Leaked bot secret',
+        topics: [{ fact: 'Secret fact', keys: ['secret'], since: Date.now() }],
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        sources: ['bot-contaminated'],
+        revision: 3,
+      },
+      [cleanKey]: {
+        automatic: false,
+        recall: true,
+        text: 'Unrelated workspace summary',
+        topics: [],
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        sources: ['other-plain'],
+        revision: 1,
+      },
+    }));
+    const store = new ProductStore({ dataDir, workspaceRoot: root });
+    try {
+      store.createSession({ sessionId: 'bot-contaminated', workspacePath: root, agentId: 'osmat' });
+      store.appendSessionEntries('bot-contaminated', [{
+        id: 'bc1', parentId: null, timestamp: '2026-01-02T00:00:00.000Z',
+        kind: 'user', harnessMode: 'pi-sovereign', content: 'Old legacy bot message', memoryWorkspace: root,
+      }]);
+
+      let release!: (value: string) => void;
+      const pending = store.dreams.run(root, () => new Promise<string>(resolve => { release = resolve; }));
+      expect(store.dreams.purgeSession('unknown-session')).toBe(false);
+      expect(store.dreams.purgeSession('bot-contaminated')).toBe(true);
+      release('{"summary":"Should be discarded"}');
+      expect(await pending).toBe('conflict');
+
+      expect(store.dreams.view(root)).toMatchObject({ text: '', topics: [], sources: [], automatic: true, revision: 4 });
+      expect(store.dreams.context(root, 'secret')).toBe('');
+      expect(store.dreams.view(cleanRoot).text).toBe('Unrelated workspace summary');
+
+      // Reload from disk to confirm atomic persistence and verify legacy turns do not re-harvest.
+      await store.flush();
+      store.close();
+      const reloaded = new ProductStore({ dataDir, workspaceRoot: root });
+      try {
+        expect(reloaded.dreams.view(root)).toMatchObject({ text: '', topics: [], sources: [], automatic: true, revision: 4 });
+        expect(reloaded.dreams.view(cleanRoot).text).toBe('Unrelated workspace summary');
+        const summarize = vi.fn(async () => '{"summary":"Should not reharvest"}');
+        expect(await reloaded.dreams.run(root, summarize)).toBe('no_new_turns');
+        expect(summarize).not.toHaveBeenCalled();
+      } finally {
+        reloaded.close();
+      }
+    } finally {
+      store.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

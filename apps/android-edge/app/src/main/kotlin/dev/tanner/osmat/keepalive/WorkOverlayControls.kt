@@ -54,6 +54,11 @@ internal class WorkOverlayControls(
     private val collapse = action(R.string.work_collapse, R.drawable.ic_work_expand, onCollapse)
     private val close = action(R.string.work_close, R.drawable.ic_work_close, onClose)
     private val grip = GradientDrawable().apply { cornerRadius = dp(2).toFloat() }
+    private val dragTrack = FrameLayout(ctx).apply {
+        contentDescription = ctx.getString(R.string.work_move)
+        setOnTouchListener(onDrag)
+        addView(View(ctx).apply { background = grip }, FrameLayout.LayoutParams(dp(36), dp(4), Gravity.CENTER))
+    }
     private val handleMark = ImageView(ctx).apply { setImageResource(R.drawable.ic_work_expand) }
     private val handleSurface = GradientDrawable()
     val toolbar = LinearLayout(ctx).apply {
@@ -62,13 +67,28 @@ internal class WorkOverlayControls(
         setPadding(dp(6), 0, dp(6), 0)
         addView(back)
         addView(fullscreen)
-        addView(FrameLayout(ctx).apply {
-            contentDescription = ctx.getString(R.string.work_move)
-            setOnTouchListener(onDrag)
-            addView(View(ctx).apply { background = grip }, FrameLayout.LayoutParams(dp(36), dp(4), Gravity.CENTER))
-        }, LinearLayout.LayoutParams(0, dp(40), 1f))
+        addView(dragTrack, LinearLayout.LayoutParams(0, dp(40), 1f))
         addView(collapse)
         addView(close)
+    }
+
+    fun setLandscapeCompact(compact: Boolean) {
+        val buttonSize = dp(if (compact) 36 else 40)
+        val iconPad = dp(if (compact) 10 else 12)
+        for (button in listOf(back, fullscreen, collapse, close)) {
+            val lp = button.layoutParams
+            if (lp.width != buttonSize || lp.height != buttonSize) {
+                lp.width = buttonSize
+                lp.height = buttonSize
+                button.layoutParams = lp
+            }
+            button.setPadding(iconPad, iconPad, iconPad, iconPad)
+        }
+        val trackLp = dragTrack.layoutParams
+        if (trackLp.height != buttonSize) {
+            trackLp.height = buttonSize
+            dragTrack.layoutParams = trackLp
+        }
     }
     val handle = FrameLayout(ctx).apply {
         contentDescription = ctx.getString(R.string.work_restore)

@@ -622,11 +622,13 @@ export function InlineErrorBanner({
   message,
   isEn,
   retrying = false,
+  disabled = false,
   onRetry,
 }: {
   message: string;
   isEn: boolean;
   retrying?: boolean;
+  disabled?: boolean;
   onRetry: () => void;
 }) {
   return (
@@ -645,7 +647,7 @@ export function InlineErrorBanner({
       <button
         type="button"
         className="btn btn-compact btn-subtle"
-        disabled={retrying}
+        disabled={retrying || disabled}
         onClick={onRetry}
       >
         {retrying ? (isEn ? 'Retrying…' : '重试中…') : (isEn ? 'Retry' : '重试')}

@@ -646,13 +646,9 @@ describe('sidebar bulk local session delete', () => {
     };
 
     let hook = runHook();
-    hook.toggleBatchMode();
+    hook.toggleBatchMode('local:loc-24');
     hook = runHook();
     expect(batchMode).toBe(true);
-
-    // Check off-page local row 24, then click Select visible -> preserves row 24 + adds 24 visible rows.
-    hook.toggleBatchKey('local:loc-24');
-    hook = runHook();
     expect(hook.selection.localSelectedCount).toBe(1);
     expect(hook.selection.allVisibleSelected).toBe(false);
 
@@ -694,74 +690,16 @@ describe('sidebar bulk local session delete', () => {
     expect(batchMode).toBe(false);
   });
 
-  it('SidebarAgentHubPanel disables ah-sb-batch-toggle while batchDeleting is true', async () => {
-    vi.resetModules();
+  it('disables Done while batchDeleting is true', async () => {
     const { createElement } = await import('react');
     const { renderToStaticMarkup } = await import('react-dom/server');
-    const localSession = (makeLocalConv('loc-1') as Extract<Conversation, { kind: 'local' }>).session;
-    vi.doMock('../src/state/useSidebarBatchState', () => ({
-      useSidebarBatchState: () => ({
-        batchDeleting: true,
-        selection: {
-          selectedItems: [makeLocalConv('loc-1')],
-          selectedCount: 1,
-          localSelectedCount: 1,
-          remoteSelectedCount: 0,
-          allVisibleSelected: true,
-        },
-        resetBatchState: () => {},
-        toggleBatchMode: () => {},
-        toggleBatchKey: () => {},
-        toggleAllVisibleBatch: () => {},
-        handleApplyBatchArchive: async () => {},
-        handleApplyBatchDelete: async () => {},
-      }),
+    const { SidebarTabActionBar } = await import('../src/components/SidebarGroupSection');
+    const html = renderToStaticMarkup(createElement(SidebarTabActionBar, {
+      isEn: true, activeTab: 'all', activeCount: 1, hasPinnedItems: false, showPinned: false,
+      batchMode: true, batchDeleting: true, selectedCount: 1,
+      filterAllLabel: 'All', filterPinnedLabel: 'Pinned', filterArchivedLabel: 'Archived',
+      onSelectTab: vi.fn(), onFinishBatch: vi.fn(),
     }));
-
-    const { I18nProvider } = await import('../src/i18n/messages');
-    const { SidebarAgentHubPanel } = await import('../src/components/SidebarAgentHubPanel');
-    const html = renderToStaticMarkup(
-      createElement(
-        I18nProvider,
-        { locale: 'en', setLocale: () => {} },
-        createElement(SidebarAgentHubPanel, {
-          store: {
-            sessions: [localSession],
-            sessionsUnavailable: false,
-            activeSessionId: '',
-            sessionFilter: 'all',
-            sessionSearchQuery: '',
-            setSessionSearchQuery: () => {},
-            setSessionFilter: () => {},
-            selectSession: () => {},
-            setDrawerOpen: () => {},
-            pushToast: () => {},
-            archiveSession: async () => true,
-            renameSession: async () => {},
-            togglePinSession: async () => {},
-            exportSessionMarkdown: async () => {},
-            deleteSession: async () => true,
-            refreshBootstrap: async () => {},
-          } as unknown as OsmatProductStore,
-          agentHub: {
-            configured: true,
-            loading: false,
-            error: '',
-            runners: [],
-            onlineRunners: [],
-            sessions: [],
-            activeTarget: null,
-            activeSession: null,
-            allPendingApprovals: [],
-            allPendingQuestions: [],
-            pendingCountForSession: () => 0,
-            selectRemoteSession: () => {},
-            resumeCandidate: async () => {},
-          } as unknown as import('../src/state/useAgentHubStore').AgentHubGlobalStore,
-          isMobile: false,
-        }),
-      ),
-    );
-    expect(html).toMatch(/<button[^>]*class="ah-sb-batch-toggle(?:\s+active)?"[^>]*disabled=""/);
+    expect(html).toMatch(/<button[^>]*class="ah-sb-batch-done"[^>]*disabled=""/);
   });
 });

@@ -436,7 +436,7 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     expect(tickHtml).toContain('<code class="md-inline-code">`code`</code>');
   });
 
-  it('anchors mobile workspace picker as IME-safe bottom sheet without header overlap and defaults notifyReplies ON', () => {
+  it('keeps the workspace trigger, keyboard and header clear and defaults notifyReplies ON', () => {
     // Mobile with Android adjustResize IME open (vpH=430, winH=430, safeTop=28)
     const imeResize = computeWorkspacePopoverLayout({
       vpW: 360,
@@ -452,11 +452,10 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
     });
     expect(imeResize).not.toBeNull();
     expect(imeResize!.isMobileSheet).toBe(true);
-    const bottomPx = Number.parseInt(String(imeResize!.style.bottom), 10);
+    const topPx = Number.parseInt(String(imeResize!.style.top), 10);
     const maxH = Number.parseInt(String(imeResize!.style.maxHeight), 10);
-    expect(bottomPx).toBe(8);
-    // Sheet top edge MUST remain strictly below header + status bar (28 + 56 = 84px)
-    expect(430 - bottomPx - maxH).toBeGreaterThanOrEqual(84);
+    expect(topPx).toBe(236 + 8);
+    expect(topPx + maxH).toBeLessThanOrEqual(430 - 8);
 
     // Mobile with visualViewport keyboard shrink (vpH=430 while windowInnerH=800)
     const imeVv = computeWorkspacePopoverLayout({
@@ -472,7 +471,17 @@ describe('Osmat v2.6.9 UX, Markdown, Thinking Merge & IME Workspace Sheet regres
       desiredDesktopWidth: 336,
     });
     expect(imeVv!.isMobileSheet).toBe(true);
-    expect(Number.parseInt(String(imeVv!.style.bottom), 10)).toBe(800 - 430 + 8);
+    expect(imeVv!.style.top).toBe(imeResize!.style.top);
+    expect(imeVv!.style.maxHeight).toBe(imeResize!.style.maxHeight);
+
+    const above = computeWorkspacePopoverLayout({
+      vpW: 390, vpH: 510, vpOffsetTop: 32, windowInnerH: 844,
+      safeTop: 28, safeBottom: 12, isMobile: true,
+      triggerRect: { left: 12, top: 398, bottom: 438, width: 148 },
+      cardRect: null, desiredDesktopWidth: 336,
+    })!;
+    expect(above.style.bottom).toBe(`${844 - 398 + 8}px`);
+    expect(398 - 8 - parseFloat(String(above.style.maxHeight))).toBeGreaterThanOrEqual(32 + 28 + 56);
 
     // Desktop flips downward when trigger is near top of window
     const desktopTightTop = computeWorkspacePopoverLayout({

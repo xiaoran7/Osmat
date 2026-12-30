@@ -6,7 +6,7 @@ import { DynamicBackdrop } from './components/DynamicBackdrop';
 import { bindExternalLinks, localPageUrl } from './utils/externalLinks';
 import { resolveHubApiUrl } from './state/productApiClient';
 import { LazyStageSlot } from './components/LazyStageSlot';
-import { Sidechat } from './components/Sidechat';
+import { Sidechat, supportsSidechat } from './components/Sidechat';
 import { OsmatRemoteComposer } from './components/OsmatRemoteComposer';
 import { OsmatRemoteHeader } from './components/OsmatRemoteHeader';
 import { OsmatRemoteSidebar } from './components/OsmatRemoteSidebar';
@@ -30,7 +30,6 @@ import { useAgentHubStore } from './state/useAgentHubStore';
 import { useDeferredOptionalPlugins } from './state/useDeferredOptionalPlugins';
 import { useProductStore } from './state/useProductStore';
 import { useRemoteDesktopStore } from './state/useRemoteDesktopStore';
-import { useMobileComposerFold } from './utils/useMobileComposerFold';
 import {
   readPersistedStageState,
   writePersistedStageState,
@@ -386,7 +385,7 @@ export function App() {
   useDesktopNotificationDeepLink({
     enabled: inTauriHost,
     bootstrapped: store.bootstrapped === true,
-    activeLocalSessionId: store.activeSessionId,
+    localNavigationSeq: store.localNavigationSeq ?? 0,
     activeRemoteTarget: agentHub.activeTarget,
     agentHubConfigured: agentHub.configured,
     agentHubFromCache: agentHub.fromCache,
@@ -466,7 +465,7 @@ export function App() {
     `${primaryStage}:${store.activeSessionId}:${store.sidebarCollapsed}:${store.rightSidebarOpen}:${store.settingsOpen}:${settingsWarmed}:${prefs.chat.zoomPct}`,
   );
 
-  const rightDocked = store.rightSidebarOpen && store.rightSidebarTab !== 'host' && !isMobile && !isCompactOverlay;
+  const rightDocked = store.rightSidebarOpen && !isMobile && !isCompactOverlay;
   const enabledStagePlugins = pluginRegistry.resolveSlots('stage');
   const activePluginStage =
     !showRemoteSession && effectivePrimaryStage !== 'local'
@@ -474,18 +473,11 @@ export function App() {
       : undefined;
   const isLocalStageVisible = !showRemoteSession && !activePluginStage && !store.settingsOpen;
   const localScrollRef = useRef<HTMLDivElement | null>(null);
-  const nativeComposerFold = useMobileComposerFold({
-    enabled: isMobile && isLocalStageVisible && Boolean(store.activeSession),
-    resetKey: store.activeSessionId ?? '',
-    getScrollHost: () => localScrollRef.current,
-    isPromptFocused: () => typeof document !== 'undefined' && document.activeElement?.id === 'osmat-remote-prompt',
-    onScroll: handleChatScroll,
-  });
   const handleBringDovetToChat = useCallback((label: string, text: string) => {
     store.addQuote(label, text);
     switchPrimaryStage('local', { clearRemote: true });
   }, [store, switchPrimaryStage]);
-
+  const openPromptLibrary = useCallback(() => storeRef.current.openContextSidebar('snippets'), []);
   const chatVisible = effectivePrimaryStage === 'local' && !store.settingsOpen && !store.commandPaletteOpen &&
     !store.checkpointsModalOpen && !shortcutsModalOpen && !remoteDesktop.activeDesktopTarget && !remoteDesktop.detailTarget &&
     !(isMobile && store.drawerOpen) && !(store.rightSidebarOpen && !rightDocked);
@@ -596,7 +588,7 @@ export function App() {
                       key={`${agentHub.activeSession.runnerId}:${agentHub.activeSession.hubSessionId}`}
                       stageVisible={showRemoteSession && !store.settingsOpen}
                       agentHub={agentHub} session={agentHub.activeSession}
-                      onOpenDesktop={remoteDesktop.openRemoteDesktop}
+                      onOpenDesktop={remoteDesktop.openRemoteDesktop} onOpenLibrary={openPromptLibrary}
                       isMobile={isMobile} chatPrefs={prefs.chat} textSize={prefs.textSize} onScroll={handleChatScroll}
                       findInChatOpen={store.findInChatOpen} findInChatQuery={store.findInChatQuery}
                       onFindInChatOpenChange={store.setFindInChatOpen} onFindInChatQueryChange={store.setFindInChatQuery}
@@ -623,7 +615,7 @@ export function App() {
                 inert={(showRemoteSession || Boolean(activePluginStage)) || undefined}
               >
                 <div className="remote-session-view">
-                  <div ref={localScrollRef} className={`remote-scroll-area${store.activeSession === null ? ' is-welcome-centered' : ''}`} onScroll={nativeComposerFold.onScroll}>
+                  <div ref={localScrollRef} className={`remote-scroll-area${store.activeSession === null ? ' is-welcome-centered' : ''}`} onScroll={handleChatScroll}>
                     {store.activeSession === null ? (
                       <OsmatWelcome
                         store={store}
@@ -670,10 +662,8 @@ export function App() {
                       onOpenRemoteSession={openRemoteSessionWithTransition}
                       isMobile={isMobile}
                       stageVisible={isLocalStageVisible}
-                      folded={nativeComposerFold.folded}
                       runningSend={prefs.chat.runningSend}
                       suggestedReplies={prefs.chat.suggestedReplies}
-                      onExpandFolded={nativeComposerFold.expand}
                       onOpenForkDialog={() => { if (store.activeSession) setForkSessionId(store.activeSession.sessionId); }}
                     />
                   </div>
@@ -681,7 +671,7 @@ export function App() {
               </div>
             </div>
 
-            {hasActiveChat && <Sidechat host={sidechatHost} store={store} remote={agentHub} isEn={prefs.locale === 'en'}
+            {hasActiveChat && supportsSidechat(store.connectionMode) && <Sidechat host={sidechatHost} store={store} remote={agentHub} isEn={prefs.locale === 'en'}
               key={JSON.stringify([activeKey, store.connectionMode, store.gatewayBaseUrl, store.settings?.agentHubAuthFingerprint, agentHub.endpointKey, agentHub.draftScope?.account])} />}
             {store.rightSidebarOpen ? (
               <LazyStageSlot scope="context-sidebar" locale={prefs.locale} loadingLabel={msg.lazyLoadingSidebar} fallbackVariant="sidebar" onDismiss={() => store.setRightSidebarOpen(false)}>

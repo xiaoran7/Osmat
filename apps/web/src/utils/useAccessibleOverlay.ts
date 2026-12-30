@@ -7,7 +7,16 @@
  * - `useMenuPopoverKeyboard`: `role="menu"` focus entry, arrow/Home/End navigation, and `Escape`/`Tab` focus restoration.
  * Author: Tanner
  */
-import { useCallback, useEffect, useId, useMemo, useRef, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type RefObject,
+} from 'react';
 
 export interface ComboboxAriaProps {
   readonly role: 'combobox';
@@ -16,6 +25,26 @@ export interface ComboboxAriaProps {
   readonly 'aria-autocomplete': 'list' | 'none' | 'inline' | 'both';
   readonly 'aria-haspopup': 'listbox' | 'menu' | 'tree' | 'grid' | 'dialog';
   readonly 'aria-activedescendant'?: string;
+}
+
+export interface ComboboxOptionProps {
+  readonly id: string;
+  readonly type: 'button';
+  readonly role: 'option';
+  readonly tabIndex: -1;
+  readonly 'aria-selected': boolean;
+  readonly onMouseDown: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+}
+
+export interface BuildComboboxOptionPropsOptions {
+  id: string;
+  selected: boolean;
+  onMouseDown?: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+}
+
+export interface GetComboboxOptionPropsOptions {
+  selected: boolean;
+  onMouseDown?: (event: ReactMouseEvent<HTMLButtonElement>) => void;
 }
 
 export interface UseComboboxAriaOptions {
@@ -66,6 +95,21 @@ export function buildComboboxAriaProps(options: {
   };
 }
 
+export function buildComboboxOptionProps(options: BuildComboboxOptionPropsOptions): ComboboxOptionProps {
+  const { id, selected, onMouseDown } = options;
+  return {
+    id,
+    type: 'button',
+    role: 'option',
+    tabIndex: -1,
+    'aria-selected': selected,
+    onMouseDown: (event) => {
+      event.preventDefault();
+      onMouseDown?.(event);
+    },
+  };
+}
+
 export function useComboboxAria(options: UseComboboxAriaOptions) {
   const autoId = useId();
   const listboxId = options.listboxId ?? `osmat-lb-${autoId}`;
@@ -74,9 +118,19 @@ export function useComboboxAria(options: UseComboboxAriaOptions) {
     (index: number) => (customGetOptionId ? customGetOptionId(index) : `${listboxId}-opt-${index}`),
     [customGetOptionId, listboxId],
   );
+  const getOptionProps = useCallback(
+    (index: number, optionOptions: GetComboboxOptionPropsOptions): ComboboxOptionProps =>
+      buildComboboxOptionProps({
+        id: getOptionId(index),
+        selected: optionOptions.selected,
+        onMouseDown: optionOptions.onMouseDown,
+      }),
+    [getOptionId],
+  );
   return useMemo(() => ({
     listboxId,
     getOptionId,
+    getOptionProps,
     ...buildComboboxAriaProps({
       open: options.open,
       activeIndex: options.activeIndex,
@@ -86,7 +140,7 @@ export function useComboboxAria(options: UseComboboxAriaOptions) {
       autocomplete: options.autocomplete,
       hasPopup: options.hasPopup,
     }),
-  }), [options.open, options.activeIndex, options.itemCount, listboxId, getOptionId, options.autocomplete, options.hasPopup]);
+  }), [options.open, options.activeIndex, options.itemCount, listboxId, getOptionId, getOptionProps, options.autocomplete, options.hasPopup]);
 }
 
 export interface RovingTabKeyEventLike extends ImeKeyEventLike {
@@ -239,6 +293,8 @@ export type UseMenuPopoverKeyboardOptions = MenuAccessibleName & {
   menuRef: RefObject<HTMLElement | null>;
   triggerRef: RefObject<HTMLElement | null>;
   onClose: () => void;
+  onStepBack?: () => boolean;
+  onOpenSubmenu?: (item: HTMLElement) => boolean;
 };
 
 const MENU_ITEM_SELECTOR =
@@ -270,6 +326,7 @@ export function handleMenuNavigationKeyDown(
   else if (event.key === 'ArrowUp') nextIdx = currentIdx >= 0 ? (currentIdx - 1 + items.length) % items.length : items.length - 1;
   else if (event.key === 'End') nextIdx = items.length - 1;
   items[nextIdx]?.focus({ preventScroll: true });
+  items[nextIdx]?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   return true;
 }
 
@@ -289,6 +346,8 @@ export function useMenuPopoverKeyboard({
   menuRef,
   triggerRef,
   onClose,
+  onStepBack,
+  onOpenSubmenu,
   ariaLabel,
   ariaLabelledBy,
 }: UseMenuPopoverKeyboardOptions): {
@@ -335,7 +394,25 @@ export function useMenuPopoverKeyboard({
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();
+      if (onStepBack?.()) return;
       closeAndRestoreFocus();
+      return;
+    }
+    if (event.key === 'ArrowLeft') {
+      if (onStepBack?.()) event.preventDefault();
+      return;
+    }
+    if (event.key === 'ArrowRight') {
+      if (onOpenSubmenu) {
+        const items = getEnabledMenuItems(menuRef.current);
+        const active = typeof document !== 'undefined' ? document.activeElement : null;
+        const item = (active && items.includes(active as HTMLElement)
+          ? active
+          : (event.target && items.includes(event.target as HTMLElement) ? event.target : null)) as HTMLElement | null;
+        if (item?.getAttribute?.('aria-haspopup') === 'menu' && onOpenSubmenu(item)) {
+          event.preventDefault();
+        }
+      }
       return;
     }
     if (event.key === 'Tab') {
@@ -344,7 +421,7 @@ export function useMenuPopoverKeyboard({
       return;
     }
     handleMenuNavigationKeyDown(event, menuRef.current);
-  }, [closeAndRestoreFocus, menuRef]);
+  }, [closeAndRestoreFocus, menuRef, onOpenSubmenu, onStepBack]);
 
   const menuProps = useMemo(
     () => buildMenuContainerProps(

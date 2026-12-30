@@ -152,6 +152,42 @@ export function canSteerRemoteDraft({
   return !prompt.trimStart().startsWith('/');
 }
 
+export interface CanSteerQueuedEntryOptions {
+  canSteer: boolean;
+  prompt: string;
+  queueIndex: number;
+  queueHeadPaused?: boolean;
+  entryState?: 'waiting' | 'sending' | 'failed';
+  queueBusy?: boolean;
+  currentTurnId?: string | null;
+}
+
+export function canSteerQueuedEntry({
+  canSteer,
+  prompt,
+  queueIndex,
+  queueHeadPaused = false,
+  entryState,
+  queueBusy = false,
+  currentTurnId,
+}: CanSteerQueuedEntryOptions): boolean {
+  if (
+    queueIndex !== 0 ||
+    queueHeadPaused ||
+    entryState !== 'waiting' ||
+    queueBusy ||
+    !currentTurnId
+  ) {
+    return false;
+  }
+  return canSteerRemoteDraft({
+    canSteer,
+    prompt,
+    isGoal: isCodexGoalCommand(prompt),
+    queueIntent: false,
+  });
+}
+
 export function formatQuotedPrompt(
   rawBody: string,
   quotes?: ReadonlyArray<Pick<QuotedSnippet, 'label' | 'text'>>,

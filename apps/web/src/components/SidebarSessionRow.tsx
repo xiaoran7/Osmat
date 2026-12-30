@@ -1,4 +1,4 @@
-import { memo, type ReactNode } from 'react';
+import { memo, useEffect, useRef, type ReactNode } from 'react';
 import type { SessionGroup } from '@osmat/protocol';
 import type { AgentHubSidebarItem } from '../lib/agenthubSessionTree';
 import { conversationSelectionKey, type ClusterGroup, type Conversation } from '../lib/conversationList';
@@ -25,6 +25,9 @@ export interface SidebarSessionRowProps {
   showDeviceTagOnRow: boolean;
   isEn: boolean;
   filterPinnedLabel: string;
+  pinned: boolean;
+  onTogglePin: (item: AgentHubSidebarItem) => void;
+  onStartBatch: (key: string) => void;
   localActions: LocalSessionStoreActions;
   selectedChildKey?: string | null;
   onOpenSubagents: (parentKey: string) => void;
@@ -100,6 +103,9 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
   showDeviceTagOnRow,
   isEn,
   filterPinnedLabel,
+  pinned,
+  onTogglePin,
+  onStartBatch,
   localActions,
   selectedChildKey = null,
   onOpenSubagents,
@@ -119,7 +125,13 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
   const { status, pendingCount } = item.kind === 'local' || batchMode ? item : item.ownActivity ?? item;
   const isRunning = !showArchived && !reconnecting && status.dotClass === 'running';
   const isLiveItem = !showArchived && (status.dotClass === 'running' || status.dotClass === 'waiting');
-  const pinned = item.kind === 'local' && item.session.pinned;
+  const press = useRef<{ timer: number; left: number; top: number } | null>(null);
+  const suppressClick = useRef(false);
+  const cancelPress = () => {
+    if (press.current) window.clearTimeout(press.current.timer);
+    press.current = null;
+  };
+  useEffect(() => cancelPress, [batchMode, isRenaming]);
   const parent = item.kind === 'local' ? item.mirror : item;
   const childItems = parent?.childItems ?? [];
   const activity = showArchived ? '' : taskCounts(childItems, isEn);
@@ -142,14 +154,47 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
             type="button"
             className="ah-tree-row-main"
             aria-current={isSelected ? 'page' : undefined}
-            disabled={!batchMode && !item.canOpen}
+            aria-disabled={!batchMode && !item.canOpen || undefined}
             aria-pressed={batchMode ? isChecked : undefined}
+            aria-keyshortcuts={batchMode ? undefined : 'Shift+Space'}
             title={!batchMode && !item.canOpen ? (isEn ? 'Active on PC (preview unavailable)' : '电脑端运行中（暂不支持预览）') : undefined}
             onPointerEnter={(e) => { if (e.pointerType !== 'touch') onWarm(item, false); }}
-            onPointerLeave={onCancelWarm}
+            onPointerDown={event => {
+              cancelPress();
+              suppressClick.current = false;
+              if (batchMode || !event.isPrimary || event.button !== 0) return;
+              press.current = {
+                left: event.clientX, top: event.clientY,
+                timer: window.setTimeout(() => {
+                  press.current = null;
+                  onCancelWarm();
+                  onStartBatch(conversationSelectionKey(item));
+                }, 480),
+              };
+            }}
+            onPointerMove={event => {
+              const start = press.current;
+              if (start && Math.hypot(event.clientX - start.left, event.clientY - start.top) > 8) {
+                cancelPress();
+                suppressClick.current = true;
+              }
+            }}
+            onPointerCancel={cancelPress}
+            onPointerUp={cancelPress}
+            onPointerLeave={() => { cancelPress(); onCancelWarm(); }}
+            onContextMenu={event => event.preventDefault()}
+            onKeyDown={event => {
+              if (!batchMode && event.shiftKey && event.key === ' ' && !event.repeat) {
+                event.preventDefault();
+                onStartBatch(conversationSelectionKey(item));
+              }
+            }}
             onFocus={() => onWarm(item, false)}
-            onBlur={onCancelWarm}
-            onClick={() => onOpen(item)}
+            onBlur={() => { cancelPress(); onCancelWarm(); }}
+            onClick={event => {
+              if (!suppressClick.current || !event.detail) onOpen(item);
+              suppressClick.current = false;
+            }}
           >
             {batchMode ? (
               <span className={`ah-tree-check${isChecked ? ' is-checked' : ''}`} aria-hidden="true">
@@ -214,6 +259,7 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
                 store={localActions}
                 onFork={onForkSession ? () => onForkSession(item.session.sessionId) : undefined}
                 groups={groups}
+                currentGroupId={currentGroupId}
                 onMoveToGroup={onMoveToGroup ? (gid) => onMoveToGroup(item, gid) : undefined}
                 onCreateGroup={onCreateGroupForItem ? () => onCreateGroupForItem(item) : undefined}
                 onRename={() => onStartRename(item.session.sessionId)}
@@ -222,6 +268,8 @@ export const SidebarSessionRow = memo(function SidebarSessionRow({
               <RemoteSessionRowMenu
                 title={item.title}
                 showArchived={showArchived}
+                pinned={pinned}
+                onTogglePin={() => onTogglePin(item)}
                 groups={groups}
                 currentGroupId={currentGroupId}
                 onMoveToGroup={onMoveToGroup ? (gid) => onMoveToGroup(item, gid) : undefined}

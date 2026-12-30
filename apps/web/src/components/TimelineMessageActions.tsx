@@ -584,7 +584,8 @@ export function buildLiveToolSnapshots(
     id: tool.id,
     kind: 'tool',
     title: tool.name,
-    command: ((tool.status === 'running' ? toolSummaries?.[tool.id] : undefined) ?? tool.summary) || undefined,
+    command: tool.summary || undefined,
+    output: tool.status === 'running' ? toolSummaries?.[tool.id] : undefined,
     status: tool.status,
   }));
 }

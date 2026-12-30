@@ -325,8 +325,9 @@
     transition: transform 0.25s var(--ease-sheet), visibility 0s linear 0s;
   }
 }
-@media (orientation: landscape) {
-  .remote-sidebar.is-drawer .remote-session-tree { flex: 1 0 auto; overflow: visible; }
+@media (max-height: 520px) {
+  .remote-sidebar.is-drawer .ah-sb-panel { flex: 1 0 auto; overflow: visible; }
+  .remote-sidebar.is-drawer .remote-session-tree { flex: 1 0 13rem; }
 }
 @media (max-width: 700px) {
   .remote-main > header { gap: 8px; padding: calc(8px + var(--safe-top)) calc(12px + var(--safe-right)) 8px calc(12px + var(--safe-left)); min-block-size: calc(56px + var(--safe-top)); }
@@ -531,8 +532,8 @@
   height: 34px;
   padding: 0;
   border-radius: 999px;
-  border: 1px solid var(--remote-line);
-  background: var(--well-bg);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--remote-ink);
   cursor: pointer;
   flex-shrink: 0;

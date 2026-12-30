@@ -6,6 +6,7 @@
 import { randomUUID } from 'node:crypto';
 import type { RunStreamSseEvent, ToolApprovalDecision, WireUserMessage } from '@osmat/protocol';
 import type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState } from './product-store-helpers.js';
+import { findSteerConfigMismatch, type SteerRunConfig } from './steer-config.js';
 
 export type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState };
 
@@ -28,9 +29,27 @@ const MAX_DELTA_EVICTION_PREFIX = 64;
 const FINISHED_RUN_TTL_MS = 60_000;
 const MAX_RECENT_FINISHED_RUNS = 32;
 export const MAX_RUN_BODY_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_RUN_DRAIN_TIMEOUT_MS = 500;
+
+export interface RunDrainResult {
+  drained: boolean;
+  remaining: number;
+}
 
 /** Error of a run that another run in the same conversation replaced. */
 export const SUPERSEDED_IN_SESSION = 'Superseded by a new run in this session.';
+
+/** Error raised when a caller attempts to register a runId already active in a different session. */
+export class RunIdConflictError extends Error {
+  readonly code = 'run_id_conflict' as const;
+  readonly runId: string;
+
+  constructor(runId: string) {
+    super(`Run ID "${runId}" is already active in another session.`);
+    this.name = 'RunIdConflictError';
+    this.runId = runId;
+  }
+}
 
 export class ProductRunRegistry {
   private readonly activeRuns = new Map<string, ActiveRunController>();
@@ -132,6 +151,10 @@ export class ProductRunRegistry {
 
   registerRun(runId: string | undefined, sessionId: string, opts?: { compareGroupId?: string }): ActiveRunController {
     const cleanRunId = runId?.trim() || `run_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const existingActive = this.activeRuns.get(cleanRunId);
+    if (existingActive && existingActive.sessionId !== sessionId) {
+      throw new RunIdConflictError(cleanRunId);
+    }
     const cleanGroupId = opts?.compareGroupId?.trim() || undefined;
     const priorSessionRuns = this.activeRunsBySession.get(sessionId);
     if (priorSessionRuns) {
@@ -342,12 +365,16 @@ export class ProductRunRegistry {
     return ctrl?.sessionId === sessionId && ctrl.status === 'completed' ? ctrl.promptSuggestion : undefined;
   }
 
-  enqueueSteer(runId: string, message: WireUserMessage) {
+  enqueueSteer(runId: string, message: WireUserMessage, expectedConfig?: SteerRunConfig) {
     const ctrl = this.getActiveRun(runId);
     if (!ctrl || ctrl.abortController.signal.aborted || ctrl.status === 'completed' || ctrl.status === 'failed') {
       return { error: 'run_not_active', status: 404 } as const;
     }
     if (ctrl.steerClosed) return { error: 'steer_closed', status: 409 } as const;
+    const mismatchField = findSteerConfigMismatch(ctrl.lockedConfig, expectedConfig);
+    if (mismatchField) {
+      return { error: 'steer_config_mismatch', status: 409, mismatchField } as const;
+    }
     if (message.images?.length && !ctrl.acceptsSteerImages) {
       return { error: 'steer_images_unavailable', status: 409 } as const;
     }
@@ -404,5 +431,65 @@ export class ProductRunRegistry {
     }
     this.activeRuns.clear();
     this.activeRunsBySession.clear();
+  }
+
+  async abortAndDrainActiveRuns(timeoutMs = DEFAULT_RUN_DRAIN_TIMEOUT_MS): Promise<RunDrainResult> {
+    const snapshot = [...this.activeRuns.values()];
+    if (snapshot.length === 0) return { drained: true, remaining: 0 };
+
+    const budgetMs = Number.isFinite(timeoutMs) ? Math.max(0, timeoutMs) : DEFAULT_RUN_DRAIN_TIMEOUT_MS;
+    const pending = new Set<ActiveRunController>(snapshot);
+    const listeners = new Map<ActiveRunController, () => void>();
+    let resolveAll: (() => void) | null = null;
+    const allFinished = new Promise<void>((resolve) => {
+      resolveAll = resolve;
+    });
+
+    for (const ctrl of snapshot) {
+      const onFinish = () => {
+        pending.delete(ctrl);
+        listeners.delete(ctrl);
+        if (pending.size === 0) resolveAll?.();
+      };
+      if (!ctrl.finishListeners) ctrl.finishListeners = new Set();
+      ctrl.finishListeners.add(onFinish);
+      listeners.set(ctrl, onFinish);
+    }
+
+    for (const ctrl of snapshot) {
+      ctrl.abortController.abort();
+      this.cancelPendingApproval(ctrl, 'Server shutting down.');
+    }
+
+    if (pending.size === 0) {
+      return { drained: true, remaining: 0 };
+    }
+
+    if (budgetMs > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          allFinished,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, budgetMs);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    for (const [ctrl, onFinish] of listeners) {
+      ctrl.finishListeners?.delete(onFinish);
+    }
+    listeners.clear();
+
+    const remaining = pending.size;
+    if (remaining > 0) {
+      this.abortAllActiveRuns();
+      return { drained: false, remaining };
+    }
+    return { drained: true, remaining: 0 };
   }
 }

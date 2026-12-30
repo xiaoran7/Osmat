@@ -29,6 +29,7 @@ export interface FetchLocalEventsPaginatedOptions {
   limit: number;
   hubSessionId?: string;
   signal?: AbortSignal;
+  expectedClearEpoch?: number;
   onSnapshotRequired?: () => void;
 }
 
@@ -54,6 +55,7 @@ export async function fetchLocalEventsPaginated(
     ),
   );
   const cleanHub = hubSessionId?.trim() || undefined;
+  const clearEpoch = options.expectedClearEpoch ?? receiptBuffer.getClearEpoch();
   let pageAfter = Math.max(0, Number.isFinite(afterCursor) ? Math.trunc(afterCursor) : 0);
 
   for (let page = 0; ; page += 1) {
@@ -71,7 +73,7 @@ export async function fetchLocalEventsPaginated(
 
     const unwrapped = unwrapDaemonResult(res.json);
     if (Array.isArray(unwrapped?.events)) {
-      receiptBuffer.ingestRawEventReceipts(localId, unwrapped.events, cleanHub);
+      receiptBuffer.ingestRawEventReceipts(localId, unwrapped.events, cleanHub, clearEpoch);
     }
 
     const translated = translateLocalEventsResponse(res.json, localId, pageAfter, clampedLimit, cleanHub);
@@ -91,10 +93,13 @@ export async function fetchLocalEventsPaginated(
       return translated;
     }
     if (nextCursor <= pageAfter || page + 1 >= MAX_EMPTY_FILTERED_EVENT_PAGES) {
+      onSnapshotRequired?.();
       return {
         ...translated,
         body: {
           ...translated.body,
+          truncated: true,
+          snapshot_required: true,
           has_more: false,
         },
       };

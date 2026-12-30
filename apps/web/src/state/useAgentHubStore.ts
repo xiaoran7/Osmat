@@ -428,6 +428,8 @@ export function useAgentHubStore(params: {
       commitActiveEvents(partial, targetKey);
       setCachedRemoteSessionEvents(target.runnerId, target.hubSessionId, partial, cursor, {
         preserveHttpCursor: true,
+        hasUnverifiedTail: true,
+        previewEvents: events,
         ...(partial[0] && partial[0].cursor > 0 ? { direct: false } : {}),
       });
       setHistoryState('ready');
@@ -490,12 +492,15 @@ export function useAgentHubStore(params: {
       const { detail, commands: nextCommands, cursorMeta } = result;
       const current = currentSession();
       const { bindingUpdate, nextEvents: merged } = reconcileHistoryRefresh({
-        result, cachedHit, liveEvents: activeEventsRef.current, isBackground, currentSession: current, detailRequestedAt, runnerId: target.runnerId,
+        result, cachedHit, liveEvents: activeEventsRef.current, previewEvents: peekRemoteSession(target)?.previewEvents, isBackground, currentSession: current, detailRequestedAt, runnerId: target.runnerId,
       });
       if (bindingUpdate) applyBindings([bindingUpdate], detailRequestedAt);
       settleHistoryFailure(historySource, target, result.events);
       outcome = 'ready';
-      if (!merged) return;
+      if (!merged) {
+        if (!result.reconcile && hasLoadedHistory(activeEventsRef.current)) setHistoryVerified(true);
+        return;
+      }
 
       if (detail?.commands) setActiveCommands(prev => stabilizeCommands(prev, nextCommands));
       const nextEvents = stabilizeEvents(activeEventsRef.current, merged);
@@ -578,12 +583,8 @@ export function useAgentHubStore(params: {
 
     return startAgentHubStreamSync({
       endpointKey,
-      globalCursorRef,
-      snapshotCursorRef,
-      cursorRegressionRef,
-      activeTargetRef,
-      activeEventsRef,
-      activeEventsOwnerKeyRef,
+      globalCursorRef, snapshotCursorRef, cursorRegressionRef,
+      activeTargetRef, activeEventsRef, activeEventsOwnerKeyRef,
       streamStateRef,
       backoffAttemptRef,
       authGuardRef,

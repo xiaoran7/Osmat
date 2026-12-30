@@ -12,13 +12,14 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { MagpieCloudError, describeFetchError, validateMagpieEndpoint } from '@osmat/plugins';
 import type {
+  MagpieEffectiveConnection,
   MagpiePluginAdapter,
   MagpiePluginAdapterFactoryContext,
   MagpiePluginRouteOptions,
@@ -26,14 +27,12 @@ import type {
 import { MagpiePluginStore } from './magpie-plugin-store.js';
 import { createMagpieMcpToolRuntime } from './magpie-runtime-tools.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
-import { handleMagpiePluginRoute, invalidateMagpieDashboardCache } from './routes-magpie-plugin.js';
 import {
-  HttpPayloadError,
-  hasSameUrlOrigin,
-  isMaskedApiKeyPlaceholder,
-  readJsonBody,
-  sendJson,
-} from './routes-v2.js';
+  handleMagpiePluginRoute,
+  invalidateMagpieDashboardCache,
+  type MagpiePluginProbeTarget,
+  type MagpiePluginTransportResponse,
+} from './routes-magpie-plugin.js';
 
 export type MagpiePluginAdapterMode = 'builtin' | 'official-acp';
 
@@ -119,58 +118,6 @@ export function resolveOfficialMagpieAdapterEntry(
       ? join(resolve(dataDir.trim()), 'plugins', 'magpie', 'adapter.mjs')
       : resolve(REPO_ROOT, '..', 'agenthub-plugins', 'plugins', 'magpie', 'adapter.mjs');
   return existsSync(candidate) ? candidate : undefined;
-}
-
-function sendOfficialAdapterError(res: ServerResponse, err: unknown): void {
-  if (err instanceof HttpPayloadError) {
-    sendJson(res, err.statusCode, { ok: false, error: err.errorCode, code: err.errorCode, message: err.message });
-    return;
-  }
-  if (err instanceof MagpieCloudError) {
-    sendJson(res, err.status, {
-      ok: false,
-      error: err.errorCode,
-      code: err.errorCode,
-      ...(err.causeCode ? { causeCode: err.causeCode } : {}),
-      heldKey: err.isHeldKey,
-      message: err.message,
-    });
-    return;
-  }
-  const info = describeFetchError(err);
-  sendJson(res, 502, {
-    ok: false,
-    error: 'MAGPIE_GATEWAY_UNREACHABLE',
-    code: 'MAGPIE_GATEWAY_UNREACHABLE',
-    causeCode: info.code,
-    message: info.detail,
-  });
-}
-
-function ensureCurrentStore(
-  res: ServerResponse,
-  store: MagpiePluginStore,
-  getCurrentStore?: () => MagpiePluginStore | undefined,
-): boolean {
-  if (!getCurrentStore) return true;
-  const current = getCurrentStore();
-  if (current === store) return true;
-  if (!current) {
-    sendJson(res, 404, {
-      ok: false,
-      code: 'MAGPIE_PLUGIN_NOT_INSTALLED',
-      error: 'MAGPIE_PLUGIN_NOT_INSTALLED',
-      message: 'Magpie plugin is not installed.',
-    });
-    return false;
-  }
-  sendJson(res, 409, {
-    ok: false,
-    code: 'MAGPIE_PLUGIN_INSTANCE_STALE',
-    error: 'MAGPIE_PLUGIN_INSTANCE_STALE',
-    message: 'Magpie plugin was reinstalled while the request was in flight; retry against the new instance.',
-  });
-  return false;
 }
 
 function extractOrigin(rawUrl: string): string {
@@ -471,92 +418,39 @@ export function createOfficialMagpiePluginAdapter(
     return resolved;
   };
 
-  async function handleOfficialProbe(
-    req: IncomingMessage,
-    res: ServerResponse,
+  async function probeViaOfficialAcp(
+    target: MagpiePluginProbeTarget,
     routeOptions?: MagpiePluginRouteOptions,
-  ): Promise<boolean> {
-    try {
-      const body = await readJsonBody(req);
-      if (!ensureCurrentStore(res, store, routeOptions?.getCurrentStore)) return true;
-      const rawCfg = store.getRawConfig();
-      const rawDraftBase = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined;
-      if (!rawCfg.enabled && !rawDraftBase) {
-        sendJson(res, 403, {
-          ok: false,
-          code: 'MAGPIE_PLUGIN_DISABLED',
-          error: 'MAGPIE_PLUGIN_DISABLED',
-          enabled: false,
-          message: 'Magpie 云网关插件尚未启用，请先启用插件或显式提供探测地址。',
-        });
-        return true;
-      }
+  ): Promise<MagpiePluginTransportResponse> {
+    const validation = validateMagpieEndpoint(target.baseUrl, Boolean(target.cfClientId || target.cfClientSecret));
+    if (!validation.ok) {
+      throw new MagpieCloudError(400, validation.code, validation.message);
+    }
 
-      const hasReuseOverride = typeof body.reusePrimaryEndpoint === 'boolean';
-      const reuseOverride = hasReuseOverride ? { reusePrimaryEndpoint: body.reusePrimaryEndpoint as boolean } : undefined;
-      const eff = store.resolveEffectiveConnection(reuseOverride);
-      const targetBase =
-        body.reusePrimaryEndpoint === true
-          ? eff.baseUrl
-          : body.reusePrimaryEndpoint === false
-            ? (rawDraftBase !== undefined ? rawDraftBase : eff.baseUrl)
-            : (rawDraftBase || eff.baseUrl);
-      const sameOrigin = Boolean(targetBase && eff.baseUrl && hasSameUrlOrigin(targetBase, eff.baseUrl));
-      const rawProbeKey = typeof body.apiKey === 'string' ? body.apiKey.trim() : '';
-      const targetKey =
-        body.clearApiKey === true
-          ? ''
-          : rawProbeKey && !isMaskedApiKeyPlaceholder(rawProbeKey)
-            ? rawProbeKey
-            : sameOrigin
-              ? eff.apiKey
-              : '';
-      const targetCfId =
-        typeof body.cfClientId === 'string' ? body.cfClientId.trim() : sameOrigin ? eff.cfClientId : '';
-      const rawProbeCfSecret = typeof body.cfClientSecret === 'string' ? body.cfClientSecret.trim() : undefined;
-      const resolvedCfSecret =
-        body.clearCfSecret === true
-          ? ''
-          : rawProbeCfSecret === undefined
-            ? body.cfClientSecret === undefined && sameOrigin
-              ? eff.cfClientSecret
-              : ''
-            : !rawProbeCfSecret
-              ? ''
-              : isMaskedApiKeyPlaceholder(rawProbeCfSecret)
-                ? sameOrigin
-                  ? eff.cfClientSecret
-                  : ''
-                : rawProbeCfSecret;
-      const targetCfSecret = targetCfId ? resolvedCfSecret : '';
+    const acpRes = await invokeOfficialMagpieAcp({
+      adapterEntryPath: resolveEntryPath(),
+      baseUrl: validation.normalizedBaseUrl,
+      apiKey: target.apiKey,
+      cfClientId: target.cfClientId,
+      cfClientSecret: target.cfClientSecret,
+      methods: ['agenthub/probe', 'agenthub/models'],
+      nodeExecutable: options.nodeExecutable,
+      timeoutMs: options.acpTimeoutMs,
+      fetchImpl: routeOptions?.fetchImpl,
+    });
 
-      const validation = validateMagpieEndpoint(targetBase, Boolean(targetCfId || targetCfSecret));
-      if (!validation.ok) {
-        throw new MagpieCloudError(400, validation.code, validation.message);
-      }
+    const probe = acpRes.probe;
+    const models = acpRes.models?.models ?? [];
+    const reachable = Boolean(probe?.available || models.length > 0);
+    const hello = probe?.available
+      ? { service: 'magpie', version: probe.version ?? acpRes.initialize.serverInfo?.version ?? '1.0.0' }
+      : null;
+    const causeCode = !reachable ? (probe?.code || acpRes.models?.code) : undefined;
+    const detail = !reachable ? (probe?.error || acpRes.models?.error || undefined) : undefined;
 
-      const acpRes = await invokeOfficialMagpieAcp({
-        adapterEntryPath: resolveEntryPath(),
-        baseUrl: validation.normalizedBaseUrl,
-        apiKey: targetKey,
-        cfClientId: targetCfId,
-        cfClientSecret: targetCfSecret,
-        methods: ['agenthub/probe', 'agenthub/models'],
-        nodeExecutable: options.nodeExecutable,
-        timeoutMs: options.acpTimeoutMs,
-        fetchImpl: routeOptions?.fetchImpl,
-      });
-
-      const probe = acpRes.probe;
-      const models = acpRes.models?.models ?? [];
-      const reachable = Boolean(probe?.available || models.length > 0);
-      const hello = probe?.available
-        ? { service: 'magpie', version: probe.version ?? acpRes.initialize.serverInfo?.version ?? '1.0.0' }
-        : null;
-      const causeCode = !reachable ? (probe?.code || acpRes.models?.code) : undefined;
-      const detail = !reachable ? (probe?.error || acpRes.models?.error || undefined) : undefined;
-
-      sendJson(res, reachable ? 200 : 502, {
+    return {
+      status: reachable ? 200 : 502,
+      body: {
         ok: reachable,
         adapterId: 'official-magpie-acp',
         baseUrl: validation.normalizedBaseUrl,
@@ -575,77 +469,57 @@ export function createOfficialMagpiePluginAdapter(
                 : '无法连通该 Magpie 网关地址，请检查网络或鉴权。',
             }
           : {}),
-      });
-    } catch (err) {
-      sendOfficialAdapterError(res, err);
-    }
-    return true;
+      },
+    };
   }
 
-  async function handleOfficialModels(
-    res: ServerResponse,
+  async function listModelsViaOfficialAcp(
+    eff: MagpieEffectiveConnection,
     routeOptions?: MagpiePluginRouteOptions,
-  ): Promise<boolean> {
-    if (!ensureCurrentStore(res, store, routeOptions?.getCurrentStore)) return true;
-    const rawCfg = store.getRawConfig();
-    if (!rawCfg.enabled) {
-      sendJson(res, 403, {
-        ok: false,
-        code: 'MAGPIE_PLUGIN_DISABLED',
-        error: 'MAGPIE_PLUGIN_DISABLED',
-        enabled: false,
-        message: 'Magpie 云网关插件尚未启用，请先在「设置 -> Magpie 网关」开启。',
-      });
-      return true;
+  ): Promise<MagpiePluginTransportResponse> {
+    const validation = validateMagpieEndpoint(eff.baseUrl, Boolean(eff.cfClientId || eff.cfClientSecret));
+    if (!validation.ok) {
+      throw new MagpieCloudError(400, validation.code, validation.message);
     }
 
-    try {
-      const eff = store.resolveEffectiveConnection();
-      if (eff.baseUrl && !eff.originBound) {
-        throw new MagpieCloudError(409, 'MAGPIE_ORIGIN_CHANGED', 'Confirm the new gateway in Magpie settings.');
-      }
-      const validation = validateMagpieEndpoint(eff.baseUrl, Boolean(eff.cfClientId || eff.cfClientSecret));
-      if (!validation.ok) {
-        throw new MagpieCloudError(400, validation.code, validation.message);
-      }
+    const acpRes = await invokeOfficialMagpieAcp({
+      adapterEntryPath: resolveEntryPath(),
+      baseUrl: validation.normalizedBaseUrl,
+      apiKey: eff.apiKey,
+      cfClientId: eff.cfClientId,
+      cfClientSecret: eff.cfClientSecret,
+      methods: ['agenthub/models'],
+      nodeExecutable: options.nodeExecutable,
+      timeoutMs: options.acpTimeoutMs,
+      fetchImpl: routeOptions?.fetchImpl,
+    });
 
-      const acpRes = await invokeOfficialMagpieAcp({
-        adapterEntryPath: resolveEntryPath(),
-        baseUrl: validation.normalizedBaseUrl,
-        apiKey: eff.apiKey,
-        cfClientId: eff.cfClientId,
-        cfClientSecret: eff.cfClientSecret,
-        methods: ['agenthub/models'],
-        nodeExecutable: options.nodeExecutable,
-        timeoutMs: options.acpTimeoutMs,
-        fetchImpl: routeOptions?.fetchImpl,
-      });
-
-      const modelsRes = acpRes.models;
-      if (modelsRes?.error && (!modelsRes.models || modelsRes.models.length === 0)) {
-        const status = modelsRes.status === 401 || modelsRes.status === 403 ? modelsRes.status : 502;
-        sendJson(res, status, {
+    const modelsRes = acpRes.models;
+    if (modelsRes?.error && (!modelsRes.models || modelsRes.models.length === 0)) {
+      const status = modelsRes.status === 401 || modelsRes.status === 403 ? modelsRes.status : 502;
+      return {
+        status,
+        body: {
           ok: false,
           error: 'MAGPIE_GATEWAY_UNREACHABLE',
           code: 'MAGPIE_GATEWAY_UNREACHABLE',
           causeCode: modelsRes.code,
           message: modelsRes.error,
-        });
-        return true;
-      }
+        },
+      };
+    }
 
-      const mapped = mapAcpModelsToOsmat(modelsRes?.models ?? []);
-      sendJson(res, 200, {
+    const mapped = mapAcpModelsToOsmat(modelsRes?.models ?? []);
+    return {
+      status: 200,
+      body: {
         ok: true,
         adapterId: 'official-magpie-acp',
         count: mapped.length,
         models: mapped,
         route: modelsRes?.route ?? null,
-      });
-    } catch (err) {
-      sendOfficialAdapterError(res, err);
-    }
-    return true;
+      },
+    };
   }
 
   return {
@@ -655,21 +529,15 @@ export function createOfficialMagpiePluginAdapter(
     resolveEffectiveConnection: (override) => store.resolveEffectiveConnection(override),
     modelHeaders: (endpointBase) => store.modelHeaders(endpointBase),
     invalidateDashboardCache: () => invalidateMagpieDashboardCache(store),
-    handleRoute: async (req, res, reqUrl, routeOptions) => {
-      const method = (req.method ?? 'GET').toUpperCase();
-      if (method === 'POST' && reqUrl.pathname === '/v1/plugins/magpie/probe') {
-        return handleOfficialProbe(req, res, routeOptions);
-      }
-      if (method === 'GET' && reqUrl.pathname === '/v1/plugins/magpie/models') {
-        return handleOfficialModels(res, routeOptions);
-      }
-      return handleMagpiePluginRoute(req, res, reqUrl, {
+    handleRoute: (req, res, reqUrl, routeOptions) =>
+      handleMagpiePluginRoute(req, res, reqUrl, {
         magpiePluginStore: store,
         getCurrentStore: routeOptions?.getCurrentStore,
         fetchImpl: routeOptions?.fetchImpl,
         onConfigChanged: routeOptions?.onConfigChanged,
-      });
-    },
+        probeTransport: (target) => probeViaOfficialAcp(target, routeOptions),
+        modelsTransport: (connection) => listModelsViaOfficialAcp(connection, routeOptions),
+      }),
     createMcpToolRuntime: (fetchImpl) => createMagpieMcpToolRuntime(store, fetchImpl),
   };
 }

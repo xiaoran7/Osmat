@@ -32,6 +32,7 @@ import { DovetPluginStore } from './dovet-plugin-store.js';
 import { FcmPushService, OSMAT_FCM_CHANNEL_ID, buildSignedGoogleJwtAssertion, type FcmPushServiceOptions } from './fcm-push.js';
 import { LocalOsmatRunnerDirectClient } from './local-runner-direct.js';
 import { createHubLifecycle, isMatchingEntryPath } from './hub-lifecycle.js';
+import { runShutdownWithHardExit } from './server-shutdown.js';
 import {
   MagpiePluginLifecycleHost,
   handleMagpieLifecycleRoute,
@@ -743,12 +744,7 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
 }
 
 function shutdownAndExit(shutdown: () => Promise<void>, exitCode = 0): void {
-  void shutdown().then(() => {
-    if (isMainModule) process.exit(exitCode);
-  }, (err) => {
-    console.error('[osmat-hub] Shutdown failed', err);
-    if (isMainModule) process.exit(1);
-  });
+  void runShutdownWithHardExit(shutdown, { exitCode, shouldExit: isMainModule });
 }
 
 const isMainModule = isMatchingEntryPath(process.argv[1], fileURLToPath(import.meta.url));

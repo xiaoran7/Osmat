@@ -6,7 +6,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import { IconChevronRight, IconTerminal } from './Icons';
-import { toolActivity } from '../lib/turnActivity';
+import { isForegroundTool, toolActivity } from '../lib/turnActivity';
 import { programLabel, TurnProgressIndicator } from './TurnProgressIndicator';
 import '../styles/live-progress.css';
 import {
@@ -19,7 +19,6 @@ import {
   formatElapsedCompact,
   humanizeToolStatusLabel,
   isCommandPreview,
-  looksLikeBackgroundTaskOutput,
   resolveLiveActivityLabel,
   shouldShowLowerLiveShimmer,
   type LiveToolSnapshot,
@@ -155,7 +154,7 @@ export interface LiveTurnProgressProps {
 export const LiveTurnProgress = memo(function LiveTurnProgress({
   items,
   eventPlanSteps = [],
-  activeTurnKey: _activeTurnKey = null,
+  activeTurnKey = null,
   startedAtMs = null,
   isTurnExecuting,
   awaitingPromptDelivery = false,
@@ -185,24 +184,19 @@ export const LiveTurnProgress = memo(function LiveTurnProgress({
     [inFlight, items],
   );
   const currentTurnTools = useMemo(
-    () => collectCurrentTurnTools(items, turnScopeOpts),
-    [items, turnScopeOpts],
+    () => collectCurrentTurnTools(items, turnScopeOpts).filter(
+      item => !activeTurnKey || !('turnId' in item) || !item.turnId || item.turnId === activeTurnKey,
+    ),
+    [activeTurnKey, items, turnScopeOpts],
   );
 
-  const hasRunningFg = useMemo(
-    () =>
-      currentTurnTools.some(
-        (it) => it.status === 'running' && !it.background && !looksLikeBackgroundTaskOutput(it.output),
-      ),
-    [currentTurnTools],
-  );
+  const currentCommand = currentTurnTools.findLast(isForegroundTool);
+  const hasRunningFg = Boolean(currentCommand);
   const showShimmer = inFlight && !hasPendingInterventions;
   const resolvedLabel = useMemo(
-    () => resolveLiveActivityLabel(items, null, turnScopeOpts),
-    [items, turnScopeOpts],
+    () => resolveLiveActivityLabel(currentTurnTools, null),
+    [currentTurnTools],
   );
-  const turnKeyNorm = _activeTurnKey ?? '';
-  const currentCommand = currentTurnTools.findLast(item => item.status === 'running' && !item.background);
   const activity = currentCommand ? toolActivity(currentCommand) : isStreamingAssistant ? 'reply' : 'thinking';
   const command = currentCommand && formatCompactToolDetail(currentCommand);
   const localizedResolvedLabel = command && resolvedLabel.startsWith('Running ') && isCommandPreview(resolvedLabel.slice(8), command)
@@ -211,7 +205,7 @@ export const LiveTurnProgress = memo(function LiveTurnProgress({
     ? (isEn ? 'Writing a reply' : '正在回复')
     : (resolvedLabel === 'Thinking' || resolvedLabel === 'Working') && fallbackLabel
       ? fallbackLabel : localizedResolvedLabel);
-  const statusLabel = useStabilizedStatusLabel(rawStatusLabel, effectiveExecuting, turnKeyNorm);
+  const statusLabel = useStabilizedStatusLabel(rawStatusLabel, effectiveExecuting, activeTurnKey ?? '');
   const elapsedLabel = useRealElapsedLabel(startedAtMs, effectiveExecuting && !hasPendingInterventions);
   const hasBg = runningTasks.length > 0;
   const lowerShimmerEnabled = !retryingText && shouldShowLowerLiveShimmer(hasBg);

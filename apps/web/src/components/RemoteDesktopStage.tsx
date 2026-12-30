@@ -194,7 +194,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     const ctrl = new AbortController();
     windowsRefreshAbortRef.current = ctrl;
     try {
-      const res = await fetchRunnerDesktopWindows(runnerId, ctrl.signal);
+      const res = await fetchRunnerDesktopWindows(runnerId, ctrl.signal, isEn);
       if (!isLatestRequest(seq, windowsRefreshSeqRef.current, ctrl.signal, mountedRef.current)) return;
       if (res.ok && res.data) {
         setWindows(res.data);
@@ -204,7 +204,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
         windowsRefreshAbortRef.current = null;
       }
     }
-  }, [runnerId]);
+  }, [isEn, runnerId]);
 
   // Release canvas backing memory whenever the stage disconnects or unmounts.
   useEffect(() => {
@@ -324,7 +324,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
     };
 
     const runLoop = async () => {
-      const infoRes = await fetchRunnerDesktopScreenInfo(runnerId, ctrl.signal);
+      const infoRes = await fetchRunnerDesktopScreenInfo(runnerId, ctrl.signal, isEn);
       if (cancelled) return;
       if (!infoRes.ok) {
         setConnecting(false);
@@ -355,7 +355,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
             setHudFps(fps);
             setRttMs(rtt);
           },
-          onInputError: (code) => setInputError(describeDesktopError(code)),
+          onInputError: (code) => setInputError(describeDesktopError(code, isEn)),
           onWindowLost: () => {
             leaveClosedWindow();
             void refreshWindows();
@@ -413,7 +413,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
               hwnd: capturedWindow ?? undefined,
               lastHash: lastHashRef.current || undefined,
             },
-            AbortSignal.any([ctrl.signal, reqCtrl.signal]),
+            AbortSignal.any([ctrl.signal, reqCtrl.signal]), isEn,
           );
         } finally {
           if (captureAbortRef.current === reqCtrl) {
@@ -599,8 +599,8 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
           }
           signal = controller.signal;
         }
-        const result = await sendRunnerDesktopInput(runnerId, hwnd ? { ...activeInput, hwnd } : activeInput, signal);
-        if (!isRelease && (result.error === 'aborted' || epoch !== inputEpochRef.current)) {
+        const result = await sendRunnerDesktopInput(runnerId, hwnd ? { ...activeInput, hwnd } : activeInput, signal, isEn);
+        if (!isRelease && (result.aborted || result.error === 'aborted' || epoch !== inputEpochRef.current)) {
           return false;
         }
         if (!result.ok || !result.data?.applied) {
@@ -648,7 +648,7 @@ export function RemoteDesktopStage({ target, isMobile, isEn, onClose, onToast }:
       const ctrl = new AbortController();
       windowSwitchAbortRef.current = ctrl;
       try {
-        const result = await focusRunnerDesktopWindow(runnerId, win.hwnd, ctrl.signal);
+        const result = await focusRunnerDesktopWindow(runnerId, win.hwnd, ctrl.signal, isEn);
         if (!isLatestRequest(seq, windowSwitchSeqRef.current, ctrl.signal, mountedRef.current)) return;
         if (!result.ok || !result.data?.focused) {
           setInputError(result.error || (isEn ? 'Cannot focus window' : '无法切换到该窗口'));

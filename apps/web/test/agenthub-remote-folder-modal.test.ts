@@ -558,4 +558,196 @@ describe('AgentHubRemoteFolderModal', () => {
       unmountHarness(h);
     }
   });
+
+  it.each([
+    { locale: 'zh' as const, messages: AGENTHUB_PANEL_MESSAGES_ZH },
+    { locale: 'en' as const, messages: AGENTHUB_PANEL_MESSAGES_EN },
+  ])('localizes REQUEST_TIMEOUT and NETWORK_ERROR across browse, mkdir, and authorize in $locale', async ({ locale, messages }) => {
+    mockLocale = locale;
+    const onToast = vi.fn();
+    const h = createHookHarness();
+    const render = () => {
+      const tree = renderWithHarness(h, () =>
+        AgentHubRemoteFolderModal({
+          open: true,
+          runnerId: 'runner-1',
+          runnerLabel: 'Studio',
+          onClose: vi.fn(),
+          onToast,
+          onSelected: vi.fn(),
+        }),
+      );
+      flushEffects(h);
+      return tree;
+    };
+
+    const okListing: BrowseRes = {
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        current_path: '/work/app',
+        display_path: '/work/app',
+        parent_path: '/work',
+        roots: ['/work'],
+        entries: [{ name: 'sub', path: '/work/app/sub' }],
+      },
+    };
+
+    try {
+      // Browse resolves REQUEST_TIMEOUT -> localized timeout copy, no raw code
+      browseRemoteFsDirsMock
+        .mockResolvedValueOnce({ ok: false, status: 408, errorCode: 'REQUEST_TIMEOUT' })
+        .mockResolvedValueOnce({ ok: false, status: 0, errorCode: 'network_error' })
+        .mockResolvedValueOnce(okListing);
+
+      render();
+      await flushMicrotasks();
+      let tree = render();
+      let alertText = extractText(collectElements(tree).find((el) => el.props.role === 'alert'));
+      expect(alertText).toContain(messages.ahFolderTimeout);
+      expect(alertText).not.toContain('REQUEST_TIMEOUT');
+
+      // Retry browse resolves lowercase network_error -> localized network copy
+      const retryBtn = collectElements(tree).find((el) => el.type === 'button' && extractText(el).includes(messages.ahRetry))!;
+      (retryBtn.props.onClick as () => void)();
+      await flushMicrotasks();
+      tree = render();
+      alertText = extractText(collectElements(tree).find((el) => el.props.role === 'alert'));
+      expect(alertText).toContain(messages.ahFolderNetworkErr);
+      expect(alertText).not.toContain('network_error');
+
+      // Retry browse succeeds so mkdir and authorize actions are enabled
+      const retryBtn2 = collectElements(tree).find((el) => el.type === 'button' && extractText(el).includes(messages.ahRetry))!;
+      (retryBtn2.props.onClick as () => void)();
+      await flushMicrotasks();
+      tree = render();
+
+      // Mkdir resolves NETWORK_ERROR and lowercase request_timeout
+      createRemoteFsDirMock
+        .mockResolvedValueOnce({ ok: false, status: 0, errorCode: 'NETWORK_ERROR' })
+        .mockResolvedValueOnce({ ok: false, status: 408, data: { ok: false, error: 'request_timeout' } });
+
+      const input = collectElements(tree).find((el) => el.type === 'input')!;
+      (input.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'demo' } });
+      tree = render();
+      const form = collectElements(tree).find((el) => el.type === 'form')!;
+      (form.props.onSubmit as (e: FormEvent<HTMLFormElement>) => void)({ preventDefault: vi.fn() } as unknown as FormEvent<HTMLFormElement>);
+      await flushMicrotasks();
+      expect(onToast).toHaveBeenLastCalledWith(messages.ahFolderNetworkErr);
+      expect(String(onToast.mock.calls.at(-1)?.[0])).not.toContain('NETWORK_ERROR');
+
+      tree = render();
+      const form2 = collectElements(tree).find((el) => el.type === 'form')!;
+      (form2.props.onSubmit as (e: FormEvent<HTMLFormElement>) => void)({ preventDefault: vi.fn() } as unknown as FormEvent<HTMLFormElement>);
+      await flushMicrotasks();
+      expect(onToast).toHaveBeenLastCalledWith(messages.ahFolderTimeout);
+      expect(String(onToast.mock.calls.at(-1)?.[0])).not.toContain('request_timeout');
+
+      // Authorize resolves REQUEST_TIMEOUT and NETWORK_ERROR
+      selectRemoteFsWorkspaceMock
+        .mockResolvedValueOnce({ ok: false, status: 408, errorCode: 'REQUEST_TIMEOUT' })
+        .mockResolvedValueOnce({ ok: false, status: 0, errorCode: 'NETWORK_ERROR' });
+
+      tree = render();
+      const selectBtn = collectElements(tree).find((el) => el.type === 'button' && extractText(el).includes(messages.ahFolderSelectAndStart))!;
+      (selectBtn.props.onClick as () => void)();
+      await flushMicrotasks();
+      expect(onToast).toHaveBeenLastCalledWith(messages.ahFolderTimeout);
+      expect(String(onToast.mock.calls.at(-1)?.[0])).not.toContain('REQUEST_TIMEOUT');
+
+      tree = render();
+      const selectBtn2 = collectElements(tree).find((el) => el.type === 'button' && extractText(el).includes(messages.ahFolderSelectAndStart))!;
+      (selectBtn2.props.onClick as () => void)();
+      await flushMicrotasks();
+      expect(onToast).toHaveBeenLastCalledWith(messages.ahFolderNetworkErr);
+      expect(String(onToast.mock.calls.at(-1)?.[0])).not.toContain('NETWORK_ERROR');
+    } finally {
+      unmountHarness(h);
+    }
+  });
+
+  it('prevents and stops Escape during IME composition while preserving non-composing Escape', async () => {
+    browseRemoteFsDirsMock.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      data: {
+        ok: true,
+        current_path: '/work',
+        display_path: '/work',
+        parent_path: '/',
+        roots: ['/work'],
+        entries: [],
+      },
+    });
+
+    const h = createHookHarness();
+    const render = () => {
+      const tree = renderWithHarness(h, () =>
+        AgentHubRemoteFolderModal({
+          open: true,
+          runnerId: 'runner-1',
+          runnerLabel: 'Studio',
+          onClose: vi.fn(),
+          onToast: vi.fn(),
+          onSelected: vi.fn(),
+        }),
+      );
+      flushEffects(h);
+      return tree;
+    };
+
+    try {
+      render();
+      await flushMicrotasks();
+      const tree = render();
+      const input = collectElements(tree).find((el) => el.type === 'input')!;
+      const onCompositionStart = input.props.onCompositionStart as () => void;
+      const onCompositionEnd = input.props.onCompositionEnd as (e?: { timeStamp?: number }) => void;
+      const onKeyDown = input.props.onKeyDown as (e: {
+        key: string;
+        timeStamp?: number;
+        nativeEvent?: { isComposing?: boolean; keyCode?: number };
+        preventDefault: () => void;
+        stopPropagation: () => void;
+      }) => void;
+
+      // Active IME composition: Escape must preventDefault AND stopPropagation
+      onCompositionStart();
+      const composingEsc = {
+        key: 'Escape',
+        nativeEvent: { isComposing: true, keyCode: 229 },
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      };
+      onKeyDown(composingEsc);
+      expect(composingEsc.preventDefault).toHaveBeenCalledTimes(1);
+      expect(composingEsc.stopPropagation).toHaveBeenCalledTimes(1);
+
+      // Active IME composition: Enter still prevents default
+      const composingEnter = {
+        key: 'Enter',
+        nativeEvent: { isComposing: true, keyCode: 229 },
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      };
+      onKeyDown(composingEnter);
+      expect(composingEnter.preventDefault).toHaveBeenCalledTimes(1);
+
+      // Outside composition (after post-end window): Escape must NOT preventDefault or stopPropagation
+      onCompositionEnd({ timeStamp: 100 });
+      const plainEsc = {
+        key: 'Escape',
+        timeStamp: 500,
+        nativeEvent: { isComposing: false, keyCode: 27 },
+        preventDefault: vi.fn(),
+        stopPropagation: vi.fn(),
+      };
+      onKeyDown(plainEsc);
+      expect(plainEsc.preventDefault).not.toHaveBeenCalled();
+      expect(plainEsc.stopPropagation).not.toHaveBeenCalled();
+    } finally {
+      unmountHarness(h);
+    }
+  });
 });

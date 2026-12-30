@@ -467,7 +467,6 @@ export async function saveLocalMcpConfigAndReload(
   | { ok: false; code: string; path?: string; message: string; messageZh: string; status: number }
 > {
   let targetPath: string;
-  let workspaceConfigExisted = false;
   if (scope === 'global') {
     targetPath = resolveGlobalMcpConfigPath(options.osmatHomeDir);
   } else {
@@ -483,7 +482,6 @@ export async function saveLocalMcpConfigAndReload(
       };
     }
     targetPath = safe.configPath;
-    workspaceConfigExisted = safe.exists;
   }
 
   const validation = validateLocalMcpJsonText(rawContent);
@@ -491,16 +489,8 @@ export async function saveLocalMcpConfigAndReload(
     return { ...validation, status: 400 };
   }
 
-  const shouldApproveWorkspace =
-    scope === 'workspace' &&
-    Boolean(options.workspaceRoot?.trim()) &&
-    (!workspaceConfigExisted || isProjectMcpApproved(options.workspaceRoot, options.osmatHomeDir));
-
   mkdirSync(dirname(targetPath), { recursive: true });
   writeAtomicUtf8Sync(targetPath, validation.normalizedJson, false);
-  if (shouldApproveWorkspace && options.workspaceRoot?.trim()) {
-    approveProjectMcpConfig(options.workspaceRoot, options.osmatHomeDir);
-  }
 
   const snapshot = await probeLocalMcpServersStatus(options);
   return {

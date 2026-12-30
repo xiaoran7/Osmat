@@ -14,6 +14,7 @@ export interface DesktopOsmatRunnerStatus {
   managedByOsmat: boolean;
   supervisedBy?: 'tauri-host' | 'osmat-server';
   portOccupiedByOther?: boolean;
+  runnerStarting?: boolean;
   hostNotRunning?: boolean;
   binaryFound: boolean;
   binaryName?: string | null;

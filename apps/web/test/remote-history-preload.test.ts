@@ -575,7 +575,7 @@ describe('Recent remote sessions', () => {
     await vi.runAllTimersAsync();
   });
 
-  it('rejects regressive gateway snapshots for Claude/ACP/Osmat and keeps completed turns settled across all agents', () => {
+  it('rejects regressive gateway snapshots for Claude/ACP/Osmat and keeps completed Codex turns settled while allowing non-Codex turn-2 running states', () => {
     const snap = (cursor: number, items: Array<Record<string, unknown>>) => ({
       cursor, runner_id: 'pc',
       payload: { type: 'event', event: { kind: 'history/snapshot', hub_session_id: 'hub', raw: { params: { items } } } },
@@ -623,10 +623,16 @@ describe('Recent remote sessions', () => {
       for (const lateState of liveStates) {
         const late: RemoteSessionInfo = { ...done, executionState: lateState };
         const afterFsm = applyBindingUpdatesToSessions(settled, [toBinding(late)], [{ ...runner, hostGeneration: 'gen' }], 20);
-        expect(afterFsm[0]?.executionState).toBe('completed');
-        expect(isRemoteSessionRunning(afterFsm[0])).toBe(false);
         const afterPoll = stabilizeSessions(settled, [{ ...late, bindingStateAtMs: 25 }]);
-        expect(afterPoll[0]).toMatchObject({ executionState: 'completed', bindingStateAtMs: 10 });
+        if (agent === 'codex') {
+          expect(afterFsm[0]?.executionState).toBe('completed');
+          expect(isRemoteSessionRunning(afterFsm[0])).toBe(false);
+          expect(afterPoll[0]).toMatchObject({ executionState: 'completed', bindingStateAtMs: 10 });
+        } else {
+          expect(afterFsm[0]?.executionState).toBe(lateState);
+          expect(isRemoteSessionRunning(afterFsm[0])).toBe(true);
+          expect(afterPoll[0]).toMatchObject({ executionState: lateState, bindingStateAtMs: 25 });
+        }
       }
       const nextTurn = applyBindingUpdatesToSessions(settled, [toBinding({ ...base, currentTurnId: 'turn-2', executionState: 'working' })], [{ ...runner, hostGeneration: 'gen' }], 30);
       expect(isRemoteSessionRunning(nextTurn[0])).toBe(true);

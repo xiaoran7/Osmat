@@ -88,13 +88,13 @@ export class MagpiePluginStore {
   private readonly fallbackMagpieUrl?: string;
   private config: StoredMagpiePluginConfig;
 
-  constructor(options: { dataDir?: string; productStore: ProductStore; fallbackMagpieUrl?: string }) {
+  constructor(options: { dataDir?: string; productStore: ProductStore; fallbackMagpieUrl?: string; freshInstall?: boolean }) {
     this.configFile = options.dataDir?.trim()
       ? join(resolve(options.dataDir.trim()), 'magpie-plugin.json')
       : null;
     this.productStore = options.productStore;
     this.fallbackMagpieUrl = options.fallbackMagpieUrl?.trim() || undefined;
-    this.config = this.load();
+    this.config = options.freshInstall ? { ...DEFAULT_MAGPIE_PLUGIN_CONFIG, enabledMcpServers: [] } : this.load();
   }
 
   private resolveTargetBaseUrl(cfg: Pick<MagpiePluginConfig, 'reusePrimaryEndpoint' | 'baseUrl'>): string {

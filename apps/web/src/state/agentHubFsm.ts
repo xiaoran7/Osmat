@@ -486,15 +486,27 @@ export function applyBindingUpdatesToSessions(
     const controlChanged = cur.controlConnected !== nextCtrl || cur.executionState === 'releasing_control';
     const curBindingAt = resolveEffectiveBindingStateAtMs(cur);
     const curCursor = resolveEffectiveBindingCursor(cur);
-    const nextStateView = { executionState: resolvedExec, currentTurnId: nextTurnId, controlConnected: nextCtrl, desktopActive: false };
+    const sameBindingIdentity =
+      cur.hostGeneration === nextHostGen &&
+      (sameProviderSessionId(cur.providerSessionId, nextProviderSid) || !nextProviderSid);
+    const nextDesktopActive =
+      sameBindingIdentity &&
+      !nextCtrl &&
+      !nextTurnId?.trim() &&
+      !controlChanged &&
+      resolvedExec === 'unknown' &&
+      cur.desktopActive === true;
+    const nextStateView = {
+      executionState: resolvedExec,
+      currentTurnId: nextTurnId,
+      controlConnected: nextCtrl,
+      desktopActive: nextDesktopActive,
+    };
     const isActiveOwned = isActiveSessionState(nextStateView) && (nextCtrl || Boolean(nextTurnId?.trim()));
     const isFenceableTransition =
       isFenceableStateTransition(cur, nextStateView) ||
       cur.bindingStateAtMs !== undefined;
     const effectiveObservedAtMs = observedAtMs ?? (isActiveOwned || controlChanged ? Date.now() : undefined);
-    const sameBindingIdentity =
-      cur.hostGeneration === nextHostGen &&
-      (sameProviderSessionId(cur.providerSessionId, nextProviderSid) || !nextProviderSid);
     if (sameBindingIdentity && shouldRejectBindingUpdate(cur, nextStateView, effectiveObservedAtMs, updCursor)) {
       continue;
     }
@@ -527,14 +539,14 @@ export function applyBindingUpdatesToSessions(
       cur.currentTurnId !== nextTurnId ||
       cur.bindingStateAtMs !== bindingStateAtMs ||
       cur.bindingCursor !== bindingCursor ||
-      cur.desktopActive
+      Boolean(cur.desktopActive) !== nextDesktopActive
     ) {
       ensureMutable()[idx] = preserveFinishedCodexTurn(cur, {
         ...cur,
         title: nextTitle,
         hasExplicitTitle: Boolean(incomingTitle) || cur.hasExplicitTitle,
         executionState: resolvedExec,
-        desktopActive: false,
+        desktopActive: nextDesktopActive,
         bindingStateAtMs,
         bindingCursor,
         controlConnected: nextCtrl,

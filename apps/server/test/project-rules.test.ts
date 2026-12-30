@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -365,5 +365,89 @@ describe('project rules discovery, /v1/rules HTTP API, and prompt assembly', () 
     expect(recreatedFalse.ok).toBe(true);
     if (recreatedFalse.ok) expect(recreatedFalse.rule?.enabled).toBe(false);
     expect(resolveEnabledProjectRules(homeDir, wsDir).content).toBeUndefined();
+  });
+
+  it('keeps disabled workspace rules disabled when opening the workspace through a symlink', () => {
+    const homeDir = makeTempDir('osmat-rules-symlink-home-');
+    const parentDir = makeTempDir('osmat-rules-symlink-parent-');
+    const realWs = join(parentDir, 'real-ws');
+    const symlinkWs = join(parentDir, 'link-ws');
+    mkdirSync(join(realWs, '.Osmat', 'rules'), { recursive: true });
+    writeFileSync(join(realWs, '.Osmat', 'rules', 'strict.md'), 'Always run tests.\n', 'utf8');
+    symlinkSync(realWs, symlinkWs, process.platform === 'win32' ? 'junction' : 'dir');
+
+    const disabled = updateProjectRule({
+      osmatHomeDir: homeDir,
+      workspaceRoot: realWs,
+      id: 'workspace:strict.md',
+      enabled: false,
+    });
+    expect(disabled.ok).toBe(true);
+
+    const viaReal = resolveEnabledProjectRules(homeDir, realWs);
+    const viaSymlink = resolveEnabledProjectRules(homeDir, symlinkWs);
+    expect(viaReal.summary.enabledCount).toBe(0);
+    expect(viaSymlink.summary.enabledCount).toBe(0);
+    expect(viaSymlink.content).toBeUndefined();
+
+    const reenabled = updateProjectRule({
+      osmatHomeDir: homeDir,
+      workspaceRoot: symlinkWs,
+      id: 'workspace:strict.md',
+      enabled: true,
+    });
+    expect(reenabled.ok).toBe(true);
+    expect(resolveEnabledProjectRules(homeDir, realWs).summary.enabledCount).toBe(1);
+  });
+
+  it('migrates legacy symlink workspace keys in rules-state.json and merges duplicate entries', () => {
+    const homeDir = makeTempDir('osmat-rules-legacy-home-');
+    const parentDir = makeTempDir('osmat-rules-legacy-parent-');
+    const realWs = join(parentDir, 'real-ws');
+    const symlinkWs = join(parentDir, 'link-ws');
+    const missingWs = join(parentDir, 'deleted-ws');
+    mkdirSync(join(realWs, '.Osmat', 'rules'), { recursive: true });
+    writeFileSync(join(realWs, '.Osmat', 'rules', 'a.md'), 'Rule A\n', 'utf8');
+    writeFileSync(join(realWs, '.Osmat', 'rules', 'b.md'), 'Rule B\n', 'utf8');
+    symlinkSync(realWs, symlinkWs, process.platform === 'win32' ? 'junction' : 'dir');
+
+    writeFileSync(
+      join(homeDir, 'rules-state.json'),
+      JSON.stringify({
+        version: 1,
+        disabledGlobal: [],
+        disabledWorkspaces: {
+          [symlinkWs]: ['workspace:a.md', 'workspace:b.md'],
+          [realWs]: ['workspace:b.md'],
+          [missingWs]: ['workspace:ghost.md'],
+        },
+      }),
+      'utf8',
+    );
+
+    const resolved = resolveEnabledProjectRules(homeDir, realWs);
+    expect(resolved.summary.enabledCount).toBe(0);
+    expect(resolved.content).toBeUndefined();
+
+    const updated = updateProjectRule({
+      osmatHomeDir: homeDir,
+      workspaceRoot: realWs,
+      id: 'workspace:b.md',
+      enabled: true,
+    });
+    expect(updated.ok).toBe(true);
+
+    const persisted = JSON.parse(readFileSync(join(homeDir, 'rules-state.json'), 'utf8')) as {
+      version: number;
+      disabledWorkspaces: Record<string, string[]>;
+    };
+    const canonicalKey = process.platform === 'win32'
+      ? realpathSync.native(realWs).toLowerCase()
+      : realpathSync.native(realWs);
+    const missingKey = process.platform === 'win32' ? missingWs.toLowerCase() : missingWs;
+    expect(persisted.version).toBe(1);
+    expect(persisted.disabledWorkspaces[canonicalKey]).toEqual(['workspace:a.md']);
+    expect(persisted.disabledWorkspaces[symlinkWs]).toBeUndefined();
+    expect(persisted.disabledWorkspaces[missingKey]).toEqual(['workspace:ghost.md']);
   });
 });

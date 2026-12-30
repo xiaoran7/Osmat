@@ -136,15 +136,66 @@ export function contextMeter(system: string[], tools: WireToolSchema[], messages
 }
 
 const UNRESOLVED_COMMAND_STATUSES = new Set(['queued', 'indeterminate', 'pending']);
+const ACTIVE_COMMAND_STATUSES = new Set(['accepted', 'running', 'queued', 'pending', 'indeterminate']);
+const PRIORITY_ACTIVE_STATUSES = new Set(['accepted', 'running']);
+const TERMINAL_PC_SESSION_STATES = new Set(['idle', 'completed', 'failed', 'cancelled']);
 const MAX_RETAINED_PC_SESSIONS = 8;
 
 function isUnresolvedCommandStatus(status?: string): boolean {
   return !status || UNRESOLVED_COMMAND_STATUSES.has(status.toLowerCase());
 }
 
+function trimNonEmptyString(val: unknown): string | undefined {
+  return typeof val === 'string' && val.trim() ? val.trim() : undefined;
+}
+
+interface ParsedPcControlPayload {
+  root: Record<string, unknown>;
+  data: Record<string, unknown>;
+  runnerId: string;
+  hubSessionId: string;
+  cursor: number;
+}
+
+function parsePcControlPayload(raw: string): ParsedPcControlPayload | null {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const root = parsed as Record<string, unknown>;
+  const data = root.data && typeof root.data === 'object' && !Array.isArray(root.data)
+    ? (root.data as Record<string, unknown>)
+    : root;
+  const runnerId = trimNonEmptyString(data.runnerId) ?? '';
+  const hubSessionId = trimNonEmptyString(data.hubSessionId) ?? '';
+  if (
+    !runnerId ||
+    !hubSessionId ||
+    typeof data.cursor !== 'number' || !Number.isSafeInteger(data.cursor) || data.cursor < 0
+  ) return null;
+  return { root, data, runnerId, hubSessionId, cursor: data.cursor };
+}
+
+function resolveCarryoverState(
+  incomingState: string | undefined,
+  prevState: string | undefined,
+  incomingCommandId: string | undefined,
+  prevCommandId: string | undefined,
+  incomingStatus: string | undefined,
+): string | undefined {
+  if (incomingState) return incomingState;
+  if (!prevState) return undefined;
+  const isNewCommand = Boolean(incomingCommandId && incomingCommandId !== prevCommandId);
+  const hasActiveStatus = Boolean(incomingStatus && ACTIVE_COMMAND_STATUSES.has(incomingStatus.toLowerCase()));
+  if ((isNewCommand || hasActiveStatus) && prevState.toLowerCase() !== 'running') {
+    return undefined;
+  }
+  return prevState;
+}
+
 interface PcSessionState {
   runnerId: string;
   hubSessionId: string;
+  workspaceId?: string;
   cursor: number;
   commandId?: string;
   status?: string;
@@ -154,8 +205,12 @@ interface PcSessionState {
 }
 
 function isPriorityPcSession(session: PcSessionState): boolean {
+  const stateLower = session.state?.toLowerCase();
+  const statusLower = session.status?.toLowerCase();
   return (Boolean(session.commandId) && isUnresolvedCommandStatus(session.status)) ||
-    session.state?.toLowerCase() === 'running' ||
+    stateLower === 'running' ||
+    (Boolean(statusLower && PRIORITY_ACTIVE_STATUSES.has(statusLower)) &&
+      (!stateLower || !TERMINAL_PC_SESSION_STATES.has(stateLower))) ||
     session.hasMore === true;
 }
 
@@ -182,25 +237,20 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
   const sessions = new Map<string, PcSessionState>();
   for (const entry of branch) {
     if (entry.kind !== 'tool_result' || entry.toolName !== 'pc_control' || !entry.content) continue;
-    let data: Record<string, unknown> | undefined;
-    try { data = JSON.parse(entry.content)?.data; } catch { continue; }
-    const runnerId = typeof data?.runnerId === 'string' ? data.runnerId.trim() : '';
-    const hubSessionId = typeof data?.hubSessionId === 'string' ? data.hubSessionId.trim() : '';
-    if (
-      !runnerId ||
-      !hubSessionId ||
-      typeof data?.cursor !== 'number' || !Number.isSafeInteger(data.cursor) || data.cursor < 0
-    ) continue;
+    const parsed = parsePcControlPayload(entry.content);
+    if (!parsed) continue;
+    const { root, data, runnerId, hubSessionId, cursor: rawCursor } = parsed;
     const key = JSON.stringify([runnerId, hubSessionId]);
     const prev = sessions.get(key);
     const isReset = data.reset === true;
-    const cursor = prev && !isReset ? Math.max(prev.cursor, data.cursor) : data.cursor;
+    const cursor = prev && !isReset ? Math.max(prev.cursor, rawCursor) : rawCursor;
     const isLocal = data.local === true;
     const hasMore = data.has_more === true ? true : undefined;
-    const incomingCommandId = typeof data.commandId === 'string' && data.commandId.trim() ? data.commandId.trim() : undefined;
-    const incomingStatus = typeof data.status === 'string' && data.status.trim() ? data.status.trim() : undefined;
-    const incomingState = typeof data.state === 'string' && data.state.trim() ? data.state.trim() : undefined;
-    const incomingCode = typeof data.code === 'string' && data.code.trim() ? data.code.trim() : undefined;
+    const incomingWorkspaceId = trimNonEmptyString(data.workspaceId) ?? trimNonEmptyString(root.workspaceId);
+    const incomingCommandId = trimNonEmptyString(data.commandId);
+    const incomingStatus = trimNonEmptyString(data.status);
+    const incomingState = trimNonEmptyString(data.state);
+    const incomingCode = trimNonEmptyString(data.code) ?? trimNonEmptyString(root.code);
 
     let commandId: string | undefined;
     let status: string | undefined;
@@ -228,16 +278,17 @@ function pcSessionNotes(branch: SessionTreeEntry[]) {
     sessions.set(key, {
       runnerId,
       hubSessionId,
+      workspaceId: incomingWorkspaceId ?? prev?.workspaceId,
       cursor,
       commandId,
       status,
-      state: incomingState ?? prev?.state,
+      state: resolveCarryoverState(incomingState, prev?.state, incomingCommandId, prev?.commandId, incomingStatus),
       code,
       hasMore,
     });
   }
-  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, cursor, commandId, status, state, code, hasMore }) =>
-    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, commandId, after: cursor, status, state, code, ...(hasMore ? { has_more: true } : {}) })}`,
+  return selectRetainedPcSessions(Array.from(sessions.values())).reverse().map(({ runnerId, hubSessionId, workspaceId, cursor, commandId, status, state, code, hasMore }) =>
+    `pc_control read_session: ${JSON.stringify({ runnerId, hubSessionId, ...(workspaceId ? { workspaceId } : {}), commandId, after: cursor, status, state, code, ...(hasMore ? { has_more: true } : {}) })}`,
   );
 }
 
@@ -246,30 +297,19 @@ const FAILED_TOOL_FOLD_TAIL_CHARS = 120;
 const FOLDED_FAILED_PRIVATE_MEMORY_SUMMARY = '[Folded failed private memory tool_result: body omitted]';
 
 function extractFoldedPcControlMetadata(raw: string): string | null {
-  let parsed: unknown;
-  try { parsed = JSON.parse(raw); } catch { return null; }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-  const root = parsed as Record<string, unknown>;
-  const data = root.data && typeof root.data === 'object' && !Array.isArray(root.data)
-    ? (root.data as Record<string, unknown>)
-    : root;
-  const runnerId = typeof data.runnerId === 'string' ? data.runnerId.trim() : '';
-  const hubSessionId = typeof data.hubSessionId === 'string' ? data.hubSessionId.trim() : '';
-  if (
-    !runnerId ||
-    !hubSessionId ||
-    typeof data.cursor !== 'number' || !Number.isSafeInteger(data.cursor) || data.cursor < 0
-  ) return null;
-  const trimStr = (val: unknown): string | undefined =>
-    typeof val === 'string' && val.trim() ? val.trim() : undefined;
-  const commandId = trimStr(data.commandId);
-  const status = trimStr(data.status);
-  const state = trimStr(data.state);
-  const code = trimStr(data.code) ?? trimStr(root.code);
+  const parsed = parsePcControlPayload(raw);
+  if (!parsed) return null;
+  const { root, data, runnerId, hubSessionId, cursor } = parsed;
+  const workspaceId = trimNonEmptyString(data.workspaceId) ?? trimNonEmptyString(root.workspaceId);
+  const commandId = trimNonEmptyString(data.commandId);
+  const status = trimNonEmptyString(data.status);
+  const state = trimNonEmptyString(data.state);
+  const code = trimNonEmptyString(data.code) ?? trimNonEmptyString(root.code);
   const compact: Record<string, unknown> = {
     runnerId,
     hubSessionId,
-    cursor: data.cursor,
+    ...(workspaceId ? { workspaceId } : {}),
+    cursor,
     ...(commandId ? { commandId } : {}),
     ...(status ? { status } : {}),
     ...(state ? { state } : {}),

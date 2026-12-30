@@ -6,6 +6,7 @@ import type { AgentHubComposerDockProps } from '../src/components/AgentHubCompos
 import { AgentHubQueuedBanner } from '../src/components/AgentHubQueuedBanner';
 import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import { resolveCodexControlView, type CodexControlViewInput } from '../src/lib/codexControlView';
+import { canSteerQueuedEntry } from '../src/lib/composerSubmitPreflight';
 import type { RemoteQueueEntry } from '../src/state/useRemotePromptQueue';
 
 const baseSession: RemoteSessionInfo = {
@@ -473,5 +474,208 @@ describe('Remote queue retry FIFO gating, queueIndex reset, and blocker copy', (
     const { renderDock } = await mountDockWithHooks(offlineFallbackProps);
     const fbView = renderDock(offlineFallbackProps);
     expect(fbView.composerProps.retryDisabledReason).toBe('Browser is offline. Reconnect before retrying.');
+  });
+
+  it('enforces shared head-only canSteerQueuedEntry gate across banner visibility and handleFlushQueuedNow', async () => {
+    const runningSession: RemoteSessionInfo = {
+      ...baseSession,
+      executionState: 'running',
+      currentTurnId: 'turn-42',
+    };
+
+    const renderBannerForComposer = (composerProps: AgentHubComposerProps) =>
+      renderToStaticMarkup(
+        createElement(AgentHubQueuedBanner, {
+          isEn: true,
+          queuedPrompt: composerProps.queuedPrompt,
+          queuedAttachmentCount: composerProps.queuedAttachmentCount ?? 0,
+          queuedState: composerProps.queuedState,
+          queuedError: composerProps.queuedError,
+          queueHeadPaused: composerProps.queueHeadPaused,
+          queueLength: composerProps.queueLength ?? 1,
+          queueIndex: composerProps.queueIndex ?? 0,
+          sendingQueued: composerProps.sendingQueued ?? false,
+          canSteer: composerProps.canSteer ?? false,
+          canFlushQueuedNow: composerProps.canFlushQueuedNow,
+          retryDisabledReason: composerProps.retryDisabledReason,
+          onQueueIndexChange: composerProps.onQueueIndexChange,
+          onRetryQueued: composerProps.onRetryQueued,
+          onFlushQueuedNow: composerProps.onFlushQueuedNow,
+          onEditQueued: composerProps.onEditQueued,
+          onCancelQueued: composerProps.onCancelQueued,
+        }),
+      );
+
+    // Pure helper truth table
+    expect(canSteerQueuedEntry({
+      canSteer: true,
+      prompt: 'Follow up',
+      queueIndex: 0,
+      queueHeadPaused: false,
+      entryState: 'waiting',
+      queueBusy: false,
+      currentTurnId: 'turn-42',
+    })).toBe(true);
+    expect(canSteerQueuedEntry({
+      canSteer: true,
+      prompt: 'Follow up',
+      queueIndex: 1,
+      queueHeadPaused: false,
+      entryState: 'waiting',
+      queueBusy: false,
+      currentTurnId: 'turn-42',
+    })).toBe(false);
+    expect(canSteerQueuedEntry({
+      canSteer: true,
+      prompt: 'Follow up',
+      queueIndex: 0,
+      queueHeadPaused: true,
+      entryState: 'waiting',
+      queueBusy: false,
+      currentTurnId: 'turn-42',
+    })).toBe(false);
+    expect(canSteerQueuedEntry({
+      canSteer: true,
+      prompt: 'Follow up',
+      queueIndex: 0,
+      queueHeadPaused: false,
+      entryState: 'sending',
+      queueBusy: false,
+      currentTurnId: 'turn-42',
+    })).toBe(false);
+    expect(canSteerQueuedEntry({
+      canSteer: true,
+      prompt: 'Follow up',
+      queueIndex: 0,
+      queueHeadPaused: false,
+      entryState: 'waiting',
+      queueBusy: true,
+      currentTurnId: 'turn-42',
+    })).toBe(false);
+    expect(canSteerQueuedEntry({
+      canSteer: true,
+      prompt: 'Follow up',
+      queueIndex: 0,
+      queueHeadPaused: false,
+      entryState: 'waiting',
+      queueBusy: false,
+      currentTurnId: null,
+    })).toBe(false);
+    expect(canSteerQueuedEntry({
+      canSteer: true,
+      prompt: '  /help',
+      queueIndex: 0,
+      queueHeadPaused: false,
+      entryState: 'waiting',
+      queueBusy: false,
+      currentTurnId: 'turn-42',
+    })).toBe(false);
+    expect(canSteerQueuedEntry({
+      canSteer: true,
+      prompt: '  /goal ship v2',
+      queueIndex: 0,
+      queueHeadPaused: false,
+      entryState: 'waiting',
+      queueBusy: false,
+      currentTurnId: 'turn-42',
+    })).toBe(false);
+
+    // 1. Inspecting 2/2 behind a paused failed head: Send Now hidden, steer blocked, pager/Edit/Cancel preserved
+    const pausedProps = createDockProps({
+      session: runningSession,
+      isRemoteRunning: true,
+      canSteer: true,
+      runningSend: 'steer',
+    });
+    pausedProps.queue.items = [
+      { id: 'q-paused-head', state: 'failed', error: 'runner_offline', command: { text: 'Failed head' } },
+      { id: 'q-paused-tail', state: 'waiting', command: { text: 'Waiting tail' } },
+    ];
+    const pausedDock = await mountDockWithHooks(pausedProps);
+    pausedDock.renderDock(pausedProps).composerProps.onQueueIndexChange?.(1);
+    const pausedSecond = pausedDock.renderDock(pausedProps);
+    expect(pausedSecond.composerProps.queueIndex).toBe(1);
+    expect(pausedSecond.composerProps.queueHeadPaused).toBe(true);
+    expect(pausedSecond.composerProps.canFlushQueuedNow).toBe(false);
+    const pausedHtml = renderBannerForComposer(pausedSecond.composerProps);
+    expect(pausedHtml).toContain('Head paused');
+    expect(pausedHtml).toContain('2/2');
+    expect(pausedHtml).toContain('aria-label="Queued message options"');
+    expect(pausedHtml).toContain('aria-label="Remove queued message"');
+    expect(pausedHtml).not.toContain('aria-label="Steer now"');
+    pausedSecond.composerProps.onFlushQueuedNow();
+    expect(pausedProps.queue.steer).not.toHaveBeenCalled();
+
+    // 2. Inspecting 2/2 behind a waiting head: hidden on 2/2, restored when paging back to 1/2
+    const fifoProps = createDockProps({
+      session: runningSession,
+      isRemoteRunning: true,
+      canSteer: true,
+      runningSend: 'queue',
+    });
+    fifoProps.queue.items = [
+      { id: 'q-fifo-1', state: 'waiting', command: { text: 'First waiting' } },
+      { id: 'q-fifo-2', state: 'waiting', command: { text: 'Second waiting' } },
+    ];
+    const fifoDock = await mountDockWithHooks(fifoProps);
+    fifoDock.renderDock(fifoProps).composerProps.onQueueIndexChange?.(1);
+    const fifoSecond = fifoDock.renderDock(fifoProps);
+    expect(fifoSecond.composerProps.canFlushQueuedNow).toBe(false);
+    expect(renderBannerForComposer(fifoSecond.composerProps)).not.toContain('aria-label="Steer now"');
+    fifoSecond.composerProps.onFlushQueuedNow();
+    expect(fifoProps.queue.steer).not.toHaveBeenCalled();
+
+    fifoSecond.composerProps.onQueueIndexChange?.(0);
+    const fifoHead = fifoDock.renderDock(fifoProps);
+    expect(fifoHead.composerProps.canFlushQueuedNow).toBe(true);
+    expect(renderBannerForComposer(fifoHead.composerProps)).toContain('aria-label="Steer now"');
+    fifoHead.composerProps.onFlushQueuedNow();
+    expect(fifoProps.queue.steer).toHaveBeenCalledWith('q-fifo-1', 'turn-42');
+
+    // 3. Disallowed head cases: non-waiting state, queue.busy, missing currentTurnId, trimmed slash & /goal
+    const blockedHeadCases: Array<{ label: string; overrides?: Partial<AgentHubComposerDockProps>; item: RemoteQueueEntry }> = [
+      { label: 'sending state', item: { id: 'q-send', state: 'sending', command: { text: 'In flight' } } },
+      { label: 'failed state', item: { id: 'q-fail', state: 'failed', error: 'runner_offline', command: { text: 'Failed' } } },
+      { label: 'queue busy', overrides: { queue: { ...createDockProps().queue, busy: true } }, item: { id: 'q-busy', state: 'waiting', command: { text: 'Busy head' } } },
+      { label: 'no currentTurnId', overrides: { session: { ...runningSession, currentTurnId: null } }, item: { id: 'q-noturn', state: 'waiting', command: { text: 'No turn id' } } },
+      { label: 'trimmed slash', item: { id: 'q-slash', state: 'waiting', command: { text: '  /help' } } },
+      { label: 'trimmed codex goal', item: { id: 'q-goal-pad', state: 'waiting', command: { text: '  /goal ship v2' } } },
+      { label: 'codex goal', item: { id: 'q-goal', state: 'waiting', command: { text: '/goal ship v2' } } },
+    ];
+    for (const c of blockedHeadCases) {
+      const props = createDockProps({
+        session: runningSession,
+        isRemoteRunning: true,
+        canSteer: true,
+        runningSend: 'steer',
+        ...c.overrides,
+      });
+      props.queue.items = [c.item];
+      const dock = await mountDockWithHooks(props);
+      const view = dock.renderDock(props);
+      expect(view.composerProps.canFlushQueuedNow, c.label).toBe(false);
+      expect(renderBannerForComposer(view.composerProps), c.label).not.toContain('aria-label="Steer now"');
+      view.composerProps.onFlushQueuedNow();
+      expect(props.queue.steer, c.label).not.toHaveBeenCalled();
+    }
+
+    // 4. Valid waiting head item works under both runningSend='queue' and runningSend='steer'
+    for (const mode of ['queue', 'steer'] as const) {
+      const validProps = createDockProps({
+        session: runningSession,
+        isRemoteRunning: true,
+        canSteer: true,
+        runningSend: mode,
+      });
+      validProps.queue.items = [
+        { id: `q-valid-${mode}`, state: 'waiting', command: { text: `Valid head (${mode})` } },
+      ];
+      const dock = await mountDockWithHooks(validProps);
+      const view = dock.renderDock(validProps);
+      expect(view.composerProps.canFlushQueuedNow, mode).toBe(true);
+      expect(renderBannerForComposer(view.composerProps), mode).toContain('aria-label="Steer now"');
+      view.composerProps.onFlushQueuedNow();
+      expect(validProps.queue.steer, mode).toHaveBeenCalledWith(`q-valid-${mode}`, 'turn-42');
+    }
   });
 });

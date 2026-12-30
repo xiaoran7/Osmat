@@ -173,12 +173,34 @@ export async function handleOsmatV2Route(
     const maxToolCalls = typeof body.maxToolCalls === 'number' && Number.isFinite(body.maxToolCalls) ? body.maxToolCalls : undefined;
     const timeoutMs = typeof body.timeoutMs === 'number' && Number.isFinite(body.timeoutMs) ? body.timeoutMs : undefined;
     const simulateCrashReplay = typeof body.simulateCrashReplay === 'boolean' ? body.simulateCrashReplay : undefined;
-    const execution = await executeQuickJsWasiCodemode(body.code, {
-      maxToolCalls,
-      timeoutMs,
-      simulateCrashReplay,
-      workspace: options?.workspace,
-    });
+    const abortController = new AbortController();
+    const abortRequest = (): void => {
+      if (!abortController.signal.aborted) {
+        abortController.abort(new Error('HTTP client disconnected'));
+      }
+    };
+    const onResClose = (): void => {
+      if (!res.writableEnded) abortRequest();
+    };
+    res.on('close', onResClose);
+    req.on('aborted', abortRequest);
+    if (res.destroyed && !res.writableEnded) abortRequest();
+    let execution: Awaited<ReturnType<typeof executeQuickJsWasiCodemode>>;
+    try {
+      execution = await executeQuickJsWasiCodemode(body.code, {
+        maxToolCalls,
+        timeoutMs,
+        simulateCrashReplay,
+        workspace: options?.workspace,
+        signal: abortController.signal,
+      });
+    } finally {
+      res.off('close', onResClose);
+      req.off('aborted', abortRequest);
+    }
+    if (res.writableEnded || res.destroyed || abortController.signal.aborted) {
+      return true;
+    }
     store.publishEvent('codemode.custom_executed', {
       ok: execution.ok,
       engine: execution.engine,
@@ -349,7 +371,7 @@ export async function handleOsmatV2Route(
     const deliveryPreference =
       body.deliveryPreference === 'background_post' || body.deliveryPreference === 'foreground' ? body.deliveryPreference : 'auto';
     const evaluation = evaluateWindowsDesktopAction({
-      targetExe: typeof body.targetExe === 'string' && body.targetExe.trim() ? body.targetExe : 'chrome.exe',
+      targetExe: typeof body.targetExe === 'string' ? body.targetExe : '',
       windowClass,
       action,
       deliveryPreference,

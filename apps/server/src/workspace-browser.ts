@@ -15,7 +15,7 @@ import type {
   WorkspaceDirectoryEntry,
   WorkspaceTreeFileItem,
 } from '@osmat/protocol';
-import { isDirectoryAsync, mapWithConcurrency, pathExists, readFilePrefix, safeRealpath, safeRealpathAsync } from './workspace-fs-helpers.js';
+import { decodeUtf8Prefix, isDirectoryAsync, mapWithConcurrency, pathExists, readFilePrefix, safeRealpath, safeRealpathAsync } from './workspace-fs-helpers.js';
 import {
   canonicalizeSegment, expandHomeDir, FORBIDDEN_PATH_SEGMENTS, hasForbiddenPathSegment, hasInvalidPathChars,
   IGNORED_TREE_DIRS, isAbsoluteWorkspacePath, isPathInsideRoot, isProtectedSystemPath, isSensitivePreviewFile, makeWorkspaceId,
@@ -219,7 +219,6 @@ export class RegisteredWorkspaceBrowser {
   private readonly workspacesFile: string | null;
   private readonly workspaces = new Map<string, WorkspaceDirectoryEntry>();
   private readonly scopedWorkspaces = new Map<string, WorkspaceDirectoryEntry>();
-  private readonly realPathCache = new Map<string, string>();
   private listedAt = 0;
 
   constructor(options: { defaultWorkspaceRoot: string; dataDir?: string | null }) {
@@ -295,14 +294,6 @@ export class RegisteredWorkspaceBrowser {
     };
     this.workspaces.set(id, entry);
     return entry;
-  }
-
-  private getCachedRealPath(absPath: string): string | null {
-    const cached = this.realPathCache.get(absPath);
-    if (cached !== undefined) return cached;
-    const real = safeRealpath(absPath);
-    if (real) this.realPathCache.set(absPath, real);
-    return real;
   }
 
   public getWorkspacesSnapshot(): WorkspaceDirectoryEntry[] {
@@ -482,12 +473,12 @@ export class RegisteredWorkspaceBrowser {
     if (!candidateDir?.trim()) return null;
     const direct = this.resolveRegisteredWorkspacePath(candidateDir);
     if (direct) return direct;
-    const candidateReal = this.getCachedRealPath(resolve(candidateDir.trim()));
+    const candidateReal = safeRealpath(resolve(candidateDir.trim()));
     if (!candidateReal) return null;
     let bestMatch: string | null = null;
     for (const pool of [this.workspaces.values(), this.scopedWorkspaces.values()]) {
       for (const ws of pool) {
-        const wsReal = this.getCachedRealPath(ws.path);
+        const wsReal = safeRealpath(ws.path);
         if (wsReal && isPathInsideRoot(wsReal, candidateReal)) {
           if (!bestMatch || ws.path.length > bestMatch.length) bestMatch = ws.path;
         }
@@ -757,11 +748,10 @@ export class RegisteredWorkspaceBrowser {
       throw err;
     }
     if (!prefix) return missing;
-    const { slice } = prefix;
-    if (slice.includes(0)) {
+    const raw = decodeUtf8Prefix(prefix.slice, prefix.truncated);
+    if (raw === null) {
       return { ok: false, status: 415, error: 'binary_file', path: clean.replace(/\\/g, '/'), content: '暂不支持预览二进制文件', truncated: false };
     }
-    const raw = slice.toString('utf8');
     const truncated = prefix.truncated || raw.length > MAX_PREVIEW_CHARS;
     return {
       ok: true,

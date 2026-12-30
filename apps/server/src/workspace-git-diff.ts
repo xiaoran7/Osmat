@@ -8,7 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import { relative, resolve } from 'node:path';
 import { buildUnifiedDiffPatch } from '@osmat/harness';
-import { mapWithConcurrency, pathExists, readFilePrefix, safeRealpathAsync } from './workspace-fs-helpers.js';
+import { decodeUtf8Prefix, mapWithConcurrency, pathExists, readFilePrefix, safeRealpathAsync } from './workspace-fs-helpers.js';
 import { hasForbiddenPathSegment, isPathInsideRoot, isSensitivePreviewFile } from './workspace-path-guard.js';
 
 export interface WorkspaceGitFileDiff {
@@ -130,11 +130,37 @@ function parseGitStatusZ(stdout: string): GitStatusEntry[] {
   return entries;
 }
 
-function buildBinaryPatch(filePath: string, isAdded: boolean, isDeleted: boolean): string {
+function buildBinaryPatch(filePath: string, isAdded: boolean, isDeleted: boolean, oldFilePath?: string): string {
   const norm = filePath.replace(/\\/g, '/');
-  const oldHdr = isAdded ? '/dev/null' : `a/${norm}`;
+  const oldHdr = isAdded ? '/dev/null' : `a/${(oldFilePath ?? filePath).replace(/\\/g, '/')}`;
   const newHdr = isDeleted ? '/dev/null' : `b/${norm}`;
   return `--- ${oldHdr}\n+++ ${newHdr}\n@@ -0,0 +0,0 @@\n(binary file)`;
+}
+
+function resolveParsedRenameDiff(
+  parsed: Map<string, ParsedDiffEntry>,
+  gitPath: string,
+  oldGitPath?: string,
+): ParsedDiffEntry | undefined {
+  const newEntry = parsed.get(gitPath);
+  const oldEntry = oldGitPath && oldGitPath !== gitPath ? parsed.get(oldGitPath) : undefined;
+  if (!newEntry || !oldEntry) return newEntry ?? oldEntry;
+  const isBinary = (e: ParsedDiffEntry) => e.added === 0 && e.removed === 0 && e.patch.endsWith('\n(binary file)');
+  if (isBinary(oldEntry) && isBinary(newEntry)) {
+    return { added: 0, removed: 0, patch: buildBinaryPatch(gitPath, false, false, oldGitPath), truncated: false };
+  }
+  const trimMarker = (patch: string) =>
+    patch.split('\n').filter((line, idx, arr) => !(idx === arr.length - 1 && line === '... (diff patch truncated)'));
+  const lines = [...trimMarker(oldEntry.patch), ...trimMarker(newEntry.patch)];
+  const truncated = oldEntry.truncated || newEntry.truncated || lines.length > MAX_PATCH_LINES_PER_FILE;
+  if (lines.length > MAX_PATCH_LINES_PER_FILE) lines.length = MAX_PATCH_LINES_PER_FILE;
+  if (truncated) lines.push('... (diff patch truncated)');
+  return {
+    added: oldEntry.added + newEntry.added,
+    removed: oldEntry.removed + newEntry.removed,
+    patch: lines.join('\n'),
+    truncated,
+  };
 }
 
 function firstStderrLine(...stderrs: Array<string | undefined>): string | undefined {
@@ -354,7 +380,7 @@ async function collectSingleFileFallbackDiff(
   const refRes = await execGit(gitRoot, refDiffArgs);
   if (refRes.ok) {
     const parsed = splitMultiFileGitDiff(refRes.stdout);
-    return parsed.get(gitRelPath) ?? (oldGitRelPath ? parsed.get(oldGitRelPath) : undefined) ?? parsed.values().next().value ?? null;
+    return resolveParsedRenameDiff(parsed, gitRelPath, oldGitRelPath) ?? parsed.values().next().value ?? null;
   }
   if (refRes.maxBufferExceeded) {
     overflowed = true;
@@ -402,11 +428,11 @@ async function collectSingleFileFallbackDiff(
     if (stats.isBinary) isBinary = true;
   }
   if (isBinary) {
-    return { added: 0, removed: 0, patch: buildBinaryPatch(gitRelPath, false, false), truncated: false };
+    return { added: 0, removed: 0, patch: buildBinaryPatch(gitRelPath, false, false, oldGitRelPath), truncated: false };
   }
 
   const parsedSnippet = splitMultiFileGitDiff(snippet);
-  const hit = parsedSnippet.get(gitRelPath) ?? (oldGitRelPath ? parsedSnippet.get(oldGitRelPath) : undefined) ?? parsedSnippet.values().next().value;
+  const hit = resolveParsedRenameDiff(parsedSnippet, gitRelPath, oldGitRelPath) ?? parsedSnippet.values().next().value;
   if (hit) {
     const boundedLines = hit.patch
       .split('\n')
@@ -443,7 +469,8 @@ async function readUntrackedFileDiff(
   if (!prefix) return null;
   const { slice, truncated } = prefix;
   const normRel = relPath.replace(/\\/g, '/');
-  if (slice.includes(0)) {
+  const text = decodeUtf8Prefix(slice, truncated);
+  if (text === null) {
     return {
       filePath: normRel,
       status: 'untracked',
@@ -452,7 +479,6 @@ async function readUntrackedFileDiff(
       patch: buildBinaryPatch(normRel, true, false),
     };
   }
-  const text = slice.toString('utf8');
   const built = buildUnifiedDiffPatch(normRel, '', text, false, {
     maxPatchLines: MAX_PATCH_LINES_PER_FILE,
   });
@@ -482,7 +508,8 @@ async function readRecreatedFileDiff(
   if (!prefix) return null;
   const headRes = hasHead ? await execGit(gitRoot, ['show', `HEAD:${gitRelPath}`]) : { ok: false, stdout: '' };
   const normRel = wsRelPath.replace(/\\/g, '/');
-  if (prefix.slice.includes(0) || (headRes.ok && headRes.stdout.includes('\0'))) {
+  const text = decodeUtf8Prefix(prefix.slice, prefix.truncated);
+  if (text === null || (headRes.ok && headRes.stdout.includes('\0'))) {
     return {
       filePath: normRel,
       status: 'modified',
@@ -501,7 +528,7 @@ async function readRecreatedFileDiff(
       truncated: true,
     };
   }
-  const built = buildUnifiedDiffPatch(normRel, headRes.ok ? headRes.stdout : '', prefix.slice.toString('utf8'), headRes.ok, {
+  const built = buildUnifiedDiffPatch(normRel, headRes.ok ? headRes.stdout : '', text, headRes.ok, {
     maxPatchLines: MAX_PATCH_LINES_PER_FILE,
   });
   const isTruncated = prefix.truncated || built.patch.endsWith('\n... (diff patch truncated)');
@@ -634,7 +661,11 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
     recreated?: boolean;
   }> = [];
   for (const entry of statusEntries) {
-    if (isSensitiveRelPath(entry.path) || (entry.oldPath && isSensitiveRelPath(entry.oldPath))) continue;
+    if (isSensitiveRelPath(entry.path) || (entry.oldPath && isSensitiveRelPath(entry.oldPath))) {
+      consumedDiffPaths.add(entry.path);
+      if (entry.oldPath) consumedDiffPaths.add(entry.oldPath);
+      continue;
+    }
     const wsRelPath = toWorkspaceRelPath(entry.path);
     if (!wsRelPath) continue;
     const existingIdx = pendingIndexByGitPath.get(entry.path);
@@ -645,7 +676,7 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
       continue;
     }
     pendingIndexByGitPath.set(entry.path, pending.length);
-    if (entry.xy.includes('R') && entry.xy.includes('D') && entry.oldPath) {
+    if (entry.xy.includes('R') && entry.oldPath) {
       consumedDiffPaths.add(entry.oldPath);
     }
     const wsOldPath = entry.oldPath ? toWorkspaceRelPath(entry.oldPath) ?? undefined : undefined;
@@ -681,10 +712,10 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
     if (bulkMaxBufferExceeded) {
       await mapWithConcurrency(slice, FALLBACK_DIFF_CONCURRENCY, async (item, i) => {
         if (item.xy === '??' || item.recreated) return;
-        const isRenameDelete = item.xy.includes('R') && item.xy.includes('D') && Boolean(item.oldGitPath);
-        const hasParsed = parsedDiffs.has(item.gitPath) || (isRenameDelete && parsedDiffs.has(item.oldGitPath!));
+        const mergeOldPath = item.xy.includes('R') && item.oldGitPath && !pendingIndexByGitPath.has(item.oldGitPath) ? item.oldGitPath : undefined;
+        const hasParsed = parsedDiffs.has(item.gitPath) || (Boolean(mergeOldPath) && parsedDiffs.has(mergeOldPath!));
         if (forcePerFileFallback || !hasParsed) {
-          fallbackResults[i] = await collectSingleFileFallbackDiff(gitRoot, headCheck.ok, item.gitPath, item.oldGitPath);
+          fallbackResults[i] = await collectSingleFileFallbackDiff(gitRoot, headCheck.ok, item.gitPath, mergeOldPath);
         }
       });
     }
@@ -695,8 +726,8 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
         if (localDiff) files.push(localDiff);
         continue;
       }
-      const isRenameDelete = item.xy.includes('R') && item.xy.includes('D') && Boolean(item.oldGitPath);
-      const parsedHit = parsedDiffs.get(item.gitPath) ?? (isRenameDelete ? parsedDiffs.get(item.oldGitPath!) : undefined);
+      const mergeOldPath = item.xy.includes('R') && item.oldGitPath && !pendingIndexByGitPath.has(item.oldGitPath) ? item.oldGitPath : undefined;
+      const parsedHit = resolveParsedRenameDiff(parsedDiffs, item.gitPath, mergeOldPath);
       const hit = (forcePerFileFallback ? fallbackResults[i] : undefined) ?? parsedHit ?? fallbackResults[i] ?? undefined;
       const status: WorkspaceGitFileDiff['status'] =
         item.xy.includes('D')

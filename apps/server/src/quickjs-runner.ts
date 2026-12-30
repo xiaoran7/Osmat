@@ -21,6 +21,12 @@ import {
   MAX_CHECKPOINT_CACHE_CHARS, buildUnifiedDiffPatch, getDefaultCodemodeTools,
   normalizeWorkspacePath, parseSpecWeightGrams, stableJson,
 } from '@osmat/harness';
+import {
+  buildCodemodeTelemetry,
+  describeInterruptError,
+  formatCaughtInterruptError,
+  waitForHost,
+} from './quickjs-interrupt.js';
 
 export interface QuickJsCodemodeOptions {
   maxToolCalls?: number;
@@ -510,35 +516,12 @@ function buildHostTools(options: HostOptions): { toolsMap: Map<string, HostToolE
   return { toolsMap: map, toolNamesJson: JSON.stringify([...map.keys()]), checkpoints: prod.checkpoints };
 }
 
-function buildTelemetry(code: string, finalOutput: string, journalCount: number, totalDurationMs: number): CodemodeExecutionResult['telemetry'] {
-  const classicReactTurns = Math.max(2, journalCount * 2 + 1);
-  const classicContextTokens = Math.max(2200, journalCount * 2800 + 2200);
-  const classicEstimatedLatencyMs = Math.max(2800, journalCount * 1750 + 1800);
-  const codemodeContextTokens = Math.max(24, Math.ceil((code.length + finalOutput.length) / 4));
-  const contextSavedPct = Number(Math.max(0, Math.min(99.5, ((classicContextTokens - codemodeContextTokens) / classicContextTokens) * 100)).toFixed(1));
-  const latencySavedPct = Number(Math.max(0, Math.min(99.5, ((classicEstimatedLatencyMs - (950 + totalDurationMs)) / classicEstimatedLatencyMs) * 100)).toFixed(1));
-  return { classicReactTurns, classicContextTokens, classicEstimatedLatencyMs, codemodeTurns: 1, codemodeContextTokens, contextSavedPct, latencySavedPct };
-}
-
-async function waitForHost<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
-  let onAbort: () => void;
-  const cancelled = new Promise<never>((_, reject) => {
-    onAbort = () => reject(signal.reason);
-    if (signal.aborted) onAbort();
-    else signal.addEventListener('abort', onAbort, { once: true });
-  });
-  try {
-    return await Promise.race([work, cancelled]);
-  } finally {
-    signal.removeEventListener('abort', onAbort!);
-  }
-}
-
 interface ReplayEntry { name: string; args: string; result: unknown }
 
 interface WasmPassParams {
   tmpl: QuickJsSnapshotTemplate; code: string; toolsMap: Map<string, HostToolEntry>; toolNamesJson: string;
-  maxToolCalls: number; timeoutMs: number; initialStoreJson: string; signal: AbortSignal; deadlineMs: number;
+  maxToolCalls: number; timeoutMs: number; initialStoreJson: string; signal: AbortSignal; callerSignal?: AbortSignal;
+  deadlineMs: number;
   tokens: Map<string, string>;
   priorJournal?: ReadonlyMap<number, ReplayEntry>;
   dryJournal?: Map<number, ReplayEntry>;
@@ -552,7 +535,7 @@ interface WasmPassOutcome {
 
 async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcome> {
   const { tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson,
-    signal, deadlineMs, tokens, priorJournal, dryJournal } = params;
+    signal, callerSignal, deadlineMs, tokens, priorJournal, dryJournal } = params;
   let polls = 0, interrupted = false, seqCounter = 0;
   const shouldInterrupt = (): boolean => {
     if (signal.aborted || ++polls >= MAX_INSTRUCTION_POLLS || ((polls & 0x3f) === 0 && performance.now() >= deadlineMs)) {
@@ -561,10 +544,13 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     return interrupted;
   };
   const checkDeadline = () => {
-    signal.throwIfAborted();
+    if (signal.aborted) {
+      interrupted = true;
+      throw new Error(describeInterruptError(callerSignal, timeoutMs, 'QuickJS execution interrupted'));
+    }
     if (interrupted || performance.now() >= deadlineMs) {
       interrupted = true;
-      throw new Error(`TimeoutError: QuickJS execution exceeded ${timeoutMs}ms`);
+      throw new Error(describeInterruptError(callerSignal, timeoutMs, 'QuickJS execution exceeded'));
     }
   };
 
@@ -592,10 +578,14 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     while (exports.qjs_is_job_pending()) {
       if (exports.qjs_execute_pending_job() < 0) {
         if (shouldInterrupt()) interrupted = true;
-        throw new Error(interrupted ? `TimeoutError: QuickJS interrupted after ${timeoutMs}ms` : 'QuickJS promise job failed');
+        throw new Error(
+          interrupted
+            ? describeInterruptError(callerSignal, timeoutMs, 'QuickJS interrupted')
+            : 'QuickJS promise job failed',
+        );
       }
       if (++jobs % JOBS_PER_POLL === 0 && shouldInterrupt()) {
-        throw new Error(`TimeoutError: QuickJS microtask loop interrupted after ${jobs} jobs (${timeoutMs}ms budget)`);
+        throw new Error(describeInterruptError(callerSignal, timeoutMs, `QuickJS microtask loop interrupted after ${jobs} jobs`));
       }
     }
   };
@@ -727,7 +717,9 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     if (!finalDone || !finalDone.ok || interrupted) {
       const rawErr = finalDone?.payload ?? 'Unknown QuickJS execution failure';
       if (rawErr.includes('interrupted')) interrupted = true;
-      return failOut(rawErr);
+      return failOut(
+        interrupted ? describeInterruptError(callerSignal, timeoutMs, 'QuickJS execution interrupted') : rawErr,
+      );
     }
 
     let formatted = '';
@@ -738,7 +730,17 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     return { ok: true, interrupted: false, wasmFingerprint, consoleLogs, journal, finalOutput: formatted, ...memoryTaintFields() };
   } catch (err) {
     if (signal.aborted) interrupted = true;
-    if (err instanceof JSException) { const msg = `${err.name}: ${err.message}`; if (msg.includes('interrupted')) interrupted = true; err.dispose(); return failOut(msg); }
+    if (err instanceof JSException) {
+      const msg = `${err.name}: ${err.message}`;
+      if (msg.includes('interrupted')) interrupted = true;
+      err.dispose();
+      return failOut(
+        interrupted ? describeInterruptError(callerSignal, timeoutMs, 'QuickJS execution interrupted') : msg,
+      );
+    }
+    if (interrupted) {
+      return failOut(formatCaughtInterruptError(err, callerSignal, timeoutMs));
+    }
     return failOut(err instanceof Error ? `${err.name}: ${err.message}` : String(err));
   } finally {
     stalledH?.dispose(); runH?.dispose(); settleH?.dispose(); apiH?.dispose(); bridgeH?.dispose();
@@ -760,13 +762,19 @@ export async function executeQuickJsWasiCodemode(
   const { toolsMap, toolNamesJson, checkpoints } = buildHostTools({ ...options, readTokensByPath: tokens });
   const startedAt = performance.now();
   const timeout = AbortSignal.timeout(timeoutMs);
-  const signal = options?.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
-  const params = { tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson, signal, deadlineMs: startedAt + timeoutMs, tokens };
+  const callerSignal = options?.signal;
+  const signal = callerSignal ? AbortSignal.any([callerSignal, timeout]) : timeout;
+  const params = {
+    tmpl, code, toolsMap, toolNamesJson, maxToolCalls, timeoutMs, initialStoreJson,
+    signal, callerSignal, deadlineMs: startedAt + timeoutMs, tokens,
+  };
   let pass: WasmPassOutcome;
   if (options?.simulateCrashReplay) {
     const dryJournal = new Map<number, ReplayEntry>();
     const dry = await runSingleWasmPass({ ...params, dryJournal });
-    pass = dry.interrupted ? dry : await runSingleWasmPass({ ...params, priorJournal: dryJournal });
+    pass = !dry.ok || dry.interrupted || signal.aborted
+      ? dry
+      : await runSingleWasmPass({ ...params, priorJournal: dryJournal });
   } else {
     pass = await runSingleWasmPass(params);
   }
@@ -782,6 +790,6 @@ export async function executeQuickJsWasiCodemode(
     ...(pass.memoryTainted ? { memoryTainted: true } : {}),
     ...(pass.memoryTargets?.length ? { memoryTargets: pass.memoryTargets } : {}),
     ...(checkpoints.length > 0 ? { checkpoints } : {}),
-    telemetry: buildTelemetry(code, pass.finalOutput, pass.journal.length, totalDurationMs),
+    telemetry: buildCodemodeTelemetry(code, pass.finalOutput, pass.journal.length, totalDurationMs),
   };
 }

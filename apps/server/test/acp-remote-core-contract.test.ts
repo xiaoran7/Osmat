@@ -392,50 +392,47 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect(res2.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
       expect(res3.result).toMatchObject({ stopReason: 'cancelled', sessionId: fullSid });
       expect(streamCalls).toBe(1);
+
+      // 2) Pre-run workspace failure must not pollute session.history
+      const session = acp.getSession(rawSid)!;
+      const historyLenBeforeFail = session.history.length;
+      const origCwd = session.cwd;
+      session.cwd = join(tmpdir(), 'osmat-nonexistent-cwd-acp-test-9999');
+      const [wsFailLine] = await acp.handleRpcLine(
+        JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: rawSid, prompt: 'Should not pollute' } }),
+      );
+      expect((JSON.parse(wsFailLine!) as { error?: { code?: number } }).error?.code).toBe(-32602);
+      expect(session.history).toHaveLength(historyLenBeforeFail);
+      session.cwd = origCwd;
+
+      // 3) _meta.model / _meta.effort applied + mid-run error syncs partial entries to session.history
+      const midErrLines = await acp.handleRpcLine(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 6,
+          method: 'session/prompt',
+          params: {
+            sessionId: rawSid,
+            prompt: 'Run with meta and fail turn 2',
+            _meta: { model: 'anthropic/claude-opus-4-6', effort: 'high' },
+          },
+        }),
+      );
+      expect(capturedCalls[1]).toEqual({ modelId: 'anthropic/claude-opus-4-6', effort: 'high' });
+      expect((JSON.parse(midErrLines.at(-1)!) as { error?: { code?: number; message?: string } }).error).toMatchObject({
+        code: -32010,
+        message: 'Mid-run upstream timeout',
+      });
+      const [histAfterErr] = await acp.handleRpcLine(
+        JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'agenthub/history', params: { sessionId: rawSid } }),
+      );
+      expect(histAfterErr).toContain('Run with meta and fail turn 2');
+      expect(histAfterErr).toContain('Step 1 before error');
+      expect(histAfterErr).toContain('list_dir');
     } finally {
       rl.close();
       input.end();
     }
-    const newMsg = emitted.find((m) => m.id === 1)!;
-    const fullSid = (newMsg.result as { sessionId: string }).sessionId;
-    const rawSid = fullSid.slice('osmat_'.length);
-
-    // 2) Pre-run workspace failure must not pollute session.history
-    const session = acp.getSession(rawSid)!;
-    const historyLenBeforeFail = session.history.length;
-    const origCwd = session.cwd;
-    session.cwd = join(tmpdir(), 'osmat-nonexistent-cwd-acp-test-9999');
-    const [wsFailLine] = await acp.handleRpcLine(
-      JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'session/prompt', params: { sessionId: rawSid, prompt: 'Should not pollute' } }),
-    );
-    expect((JSON.parse(wsFailLine!) as { error?: { code?: number } }).error?.code).toBe(-32602);
-    expect(session.history).toHaveLength(historyLenBeforeFail);
-    session.cwd = origCwd;
-
-    // 3) _meta.model / _meta.effort applied + mid-run error syncs partial entries to session.history
-    const midErrLines = await acp.handleRpcLine(
-      JSON.stringify({
-        jsonrpc: '2.0',
-        id: 6,
-        method: 'session/prompt',
-        params: {
-          sessionId: rawSid,
-          prompt: 'Run with meta and fail turn 2',
-          _meta: { model: 'anthropic/claude-opus-4-6', effort: 'high' },
-        },
-      }),
-    );
-    expect(capturedCalls[1]).toEqual({ modelId: 'anthropic/claude-opus-4-6', effort: 'high' });
-    expect((JSON.parse(midErrLines.at(-1)!) as { error?: { code?: number; message?: string } }).error).toMatchObject({
-      code: -32010,
-      message: 'Mid-run upstream timeout',
-    });
-    const [histAfterErr] = await acp.handleRpcLine(
-      JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'agenthub/history', params: { sessionId: rawSid } }),
-    );
-    expect(histAfterErr).toContain('Run with meta and fail turn 2');
-    expect(histAfterErr).toContain('Step 1 before error');
-    expect(histAfterErr).toContain('list_dir');
   });
 
   it('plugin bridge echoes wire sessionId, folds history through remote-core, aborts owned stalled pre-header runs, flushes EOF SSE, and errors on messageless run_error', async () => {
@@ -710,14 +707,15 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect((received.find((m) => m.id === 12)?.error as { message?: string })?.message).toContain('HTTP 503');
       expect(abortRequests.length).toBe(abortsBeforeFail);
 
-      // 3) Late cancel after request failed / no owned active run must not abort foreign run
+      // 3) Cancel with no owned active run queries /v1/runs/active for the session and aborts external Hub runs (404 tolerated)
       send({ jsonrpc: '2.0', id: 13, method: 'session/cancel', params: { sessionId: 'sess_shared_1' } });
       await waitFor(() => received.some((m) => m.id === 13));
       expect(received.find((m) => m.id === 13)?.result).toMatchObject({ cancelled: true, stopReason: 'cancelled' });
-      expect(abortRequests.length).toBe(abortsBeforeFail);
-      expect(abortRequests).not.toContain(foreignRunId);
+      expect(activeQueryCount).toBe(1);
+      expect(abortRequests).toContain(foreignRunId);
 
       // 4) Pre-header cancel followed by late x-osmat-run-id header aborts only that owned run and prevents queued prompt from resurrecting
+      const foreignAbortsBeforeCase4 = abortRequests.filter((id) => id === foreignRunId).length;
       send({ jsonrpc: '2.0', id: 14, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'late-header' } });
       await lateHeaderReceived;
       send({ jsonrpc: '2.0', id: 16, method: 'session/prompt', params: { sessionId: 'sess_shared_1', prompt: 'queued-must-not-run' } });
@@ -728,9 +726,9 @@ describe('Osmat ACP reverse contract against @xiaoran7/agenthub-remote-core/acp'
       expect(received.find((m) => m.id === 14)?.result).toMatchObject({ stopReason: 'cancelled' });
       expect(received.find((m) => m.id === 16)?.result).toMatchObject({ stopReason: 'cancelled' });
       expect(abortRequests).toContain('run_server_owned_late');
-      expect(abortRequests).not.toContain(foreignRunId);
+      expect(abortRequests.filter((id) => id === foreignRunId).length).toBe(foreignAbortsBeforeCase4);
       expect(streamCount).toBe(3);
-      expect(activeQueryCount).toBe(0);
+      expect(activeQueryCount).toBe(1);
     } finally {
       if (!child.killed) child.kill();
       await new Promise<void>((r) => mockHub.close(() => r()));

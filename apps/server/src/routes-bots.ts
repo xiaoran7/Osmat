@@ -29,17 +29,20 @@ export function createBotService(options: OsmatProductRouteOptions, schedules: S
       productStore.promptCache.invalidate(sessionId);
       invalidatePreviewPromptCache(productStore.promptCache);
     },
+    purgeDreamSession: (sessionId) => {
+      productStore.dreams.purgeSession(sessionId);
+    },
   }, dataDir);
 }
 
 /** Start instruction and memory for a run of `sessionId`; the shared ones unless the conversation belongs to an assistant. */
 export function botRunContext(
   options: OsmatProductRouteOptions, sessionId: string, startInstruction: string,
-): { startInstruction: string; memoryStore: DeclarativeMemoryStorePort } {
+): { startInstruction: string; memoryStore: DeclarativeMemoryStorePort; isBot: boolean } {
   const own = options.bots?.forSession(sessionId);
-  if (!own) return { startInstruction, memoryStore: options.productStore.memoryStore };
+  if (!own) return { startInstruction, memoryStore: options.productStore.memoryStore, isBot: false };
   const profile = `[Assistant profile] In this conversation you are "${own.bot.name}", a standing assistant the user set up. Your MEMORY.md is yours alone and lasts across conversations; keep what you will need later there. USER.md is shared with the user's other conversations.\n\n${own.bot.persona}`;
-  return { startInstruction: [profile, startInstruction].filter(Boolean).join('\n\n'), memoryStore: own.memory };
+  return { startInstruction: [profile, startInstruction].filter(Boolean).join('\n\n'), memoryStore: own.memory, isBot: true };
 }
 
 export async function handleBotRoute(

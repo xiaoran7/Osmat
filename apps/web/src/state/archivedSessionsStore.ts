@@ -1,6 +1,8 @@
 /** Account-scoped archive keys. The original session files stay on the workstation. */
 import { computeDeterministicPrefixHash } from '@osmat/harness/prefix-hash';
+import { resolveActiveLocale } from '../i18n/storeToastMessages';
 import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
+import type { DocumentLocale } from '../utils/useDocumentMetadata';
 import { readLocalJson, writeLocalJson } from './productAndroidBridge';
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { Conversation } from '../lib/conversationList';
@@ -145,7 +147,15 @@ export function isUnsupportedArchiveGatewayError(error: unknown): boolean {
   return codes.some((code) => UNSUPPORTED_CODE_RE.test(code));
 }
 
-export function formatArchiveSyncFailureToast(kind?: ArchiveFailureKind): string {
+export function formatArchiveSyncFailureToast(
+  kind?: ArchiveFailureKind,
+  locale: DocumentLocale = resolveActiveLocale(),
+): string {
+  if (locale === 'en') {
+    return kind === 'unsupported'
+      ? 'This gateway does not support cross-device archive sync; archives are saved locally.'
+      : 'Archive saved locally; sync will retry later.';
+  }
   return kind === 'unsupported'
     ? '当前网关不支持跨设备归档同步，归档仅保存在本机'
     : '归档已保存在本机，稍后重试同步';

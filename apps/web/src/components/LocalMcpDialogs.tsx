@@ -110,10 +110,16 @@ export function LocalMcpAddDialog({
         {isHttp
           ? area('pairs', isEn ? 'Request headers, one per line (optional)' : '请求头，每行一个（可选）', 'Authorization: Bearer …')
           : area('pairs', isEn ? 'Environment variables, one per line (optional)' : '环境变量，每行一个（可选）', 'API_KEY=…')}
-        <p className="muted-text">
+        <p className="muted-text" data-testid="local-mcp-add-warning">
           {isHttp
             ? (isEn ? 'Headers are stored unencrypted in mcp.json.' : '请求头会以明文写入 mcp.json。')
-            : (isEn ? 'Saving runs this command on the computer running Osmat. Variables are stored unencrypted in mcp.json.' : '保存后会在运行 Osmat 的电脑上执行这条命令。环境变量会以明文写入 mcp.json。')}
+            : scope === 'workspace'
+              ? (isEn
+                  ? 'Saving writes this command to .Osmat/mcp.json. Workspace servers require explicit SHA-256 trust approval before execution, and variables are stored unencrypted.'
+                  : '保存后会写入工作区 .Osmat/mcp.json。工作区服务需先通过 SHA-256 信任授权才会执行，且环境变量以明文保存。')
+              : (isEn
+                  ? 'Saving runs this command on the computer running Osmat. Variables are stored unencrypted in mcp.json.'
+                  : '保存后会在运行 Osmat 的电脑上执行这条命令。环境变量会以明文写入 mcp.json。')}
         </p>
         {error ? (
           <div className="local-mcp-error-box" role="alert">
@@ -165,9 +171,13 @@ function buildDefaultImportState(
 ): { selected: Record<string, boolean>; conflictActions: Record<string, LocalMcpConflictAction> } {
   const selected: Record<string, boolean> = {};
   const conflictActions: Record<string, LocalMcpConflictAction> = {};
+  const seenNames = new Set<string>();
   for (const item of candidates) {
     const key = candidateKey(item);
-    selected[key] = !item.conflict[targetScope];
+    const trimmedName = item.name.trim();
+    const shouldSelect = !item.conflict[targetScope] && Boolean(trimmedName) && !seenNames.has(trimmedName);
+    if (shouldSelect) seenNames.add(trimmedName);
+    selected[key] = shouldSelect;
     conflictActions[key] = 'skip';
   }
   return { selected, conflictActions };
@@ -242,6 +252,16 @@ export function LocalMcpImportDialog({
     };
   }, [runScan]);
 
+  const duplicateNames = new Set<string>();
+  const nameCounts = new Map<string, number>();
+  for (const item of candidates) {
+    const trimmed = item.name.trim();
+    if (!trimmed) continue;
+    const nextCount = (nameCounts.get(trimmed) ?? 0) + 1;
+    nameCounts.set(trimmed, nextCount);
+    if (nextCount > 1) duplicateNames.add(trimmed);
+  }
+
   const selectedCandidates = candidates.filter((c) => selected[candidateKey(c)] === true);
   const actionableCount = selectedCandidates.filter(
     (c) => !c.conflict[scope] || (conflictActions[candidateKey(c)] ?? 'skip') === 'overwrite',
@@ -315,8 +335,10 @@ export function LocalMcpImportDialog({
           <div className="local-mcp-import-list" data-testid="local-mcp-import-list">
             {candidates.map((item) => {
               const key = candidateKey(item);
+              const trimmedName = item.name.trim();
               const checked = selected[key] === true;
               const isConflict = item.conflict[scope];
+              const isDuplicateName = duplicateNames.has(trimmedName);
               const action = conflictActions[key] ?? 'skip';
               const targetSummary =
                 item.transport === 'http'
@@ -338,7 +360,19 @@ export function LocalMcpImportDialog({
                       checked={checked}
                       disabled={busy}
                       onChange={(e) => {
-                        setSelected((prev) => ({ ...prev, [key]: e.target.checked }));
+                        const nextChecked = e.target.checked;
+                        setSelected((prev) => {
+                          const next: Record<string, boolean> = { ...prev, [key]: nextChecked };
+                          if (nextChecked && trimmedName) {
+                            for (const other of candidates) {
+                              const otherKey = candidateKey(other);
+                              if (otherKey !== key && other.name.trim() === trimmedName) {
+                                next[otherKey] = false;
+                              }
+                            }
+                          }
+                          return next;
+                        });
                         setError('');
                       }}
                     />
@@ -348,6 +382,9 @@ export function LocalMcpImportDialog({
                         <span className="pill pill-muted">{item.sourceLabel}</span>
                         <span className="pill pill-muted">{item.transport}</span>
                         {secretLabel ? <span className="pill pill-muted tabular">{secretLabel}</span> : null}
+                        {isDuplicateName ? (
+                          <span className="pill pill-warn">{isEn ? 'Same name' : '同名来源'}</span>
+                        ) : null}
                         {isConflict ? (
                           <span className="pill pill-warn">{isEn ? 'Exists' : '已存在'}</span>
                         ) : null}

@@ -3,6 +3,7 @@ export {
   PI_CORE_TOOLS,
   PLUGIN_RELAY_TOOLS,
   analyzeTaskPrompt,
+  reconcileDecisionForModel,
   resolveEffectiveModelTier,
   resolveEscalatedEffort,
   routeTaskAndModel,
@@ -122,6 +123,7 @@ export {
 export type { ToolDispatchOutcome } from './production-tools.js';
 export type { UnifiedDiffOptions, UnifiedDiffResult } from './unified-diff.js';
 
+export { stripLeadingSlashWindowsDrivePath } from './workspace-path.js';
 export {
   MAX_CHECKPOINT_CACHE_CHARS,
   buildHarnessToolSchemas,

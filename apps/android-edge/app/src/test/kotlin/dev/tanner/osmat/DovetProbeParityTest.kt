@@ -10,9 +10,12 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -122,6 +125,95 @@ class DovetProbeParityTest {
             }
         } finally {
             server.stop(0)
+        }
+    }
+
+    @Test
+    fun `disabled probe rejects omitted or blank serverUrl with 403 and zero requests while preserving same-origin and cross-origin draft probes`() {
+        val savedHits = AtomicInteger(0)
+        val savedAuthHeaders = Collections.synchronizedList(mutableListOf<String?>())
+        val otherHits = AtomicInteger(0)
+        val otherAuthHeaders = Collections.synchronizedList(mutableListOf<String?>())
+
+        val savedRelay = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val otherRelay = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            savedRelay.createContext("/server") { ex ->
+                savedHits.incrementAndGet()
+                val body = """{"auth":true,"protocolVersion":2,"capabilities":["rooms"]}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            savedRelay.createContext("/rooms") { ex ->
+                savedHits.incrementAndGet()
+                val auth = ex.requestHeaders.getFirst("Authorization")
+                savedAuthHeaders.add(auth)
+                if (auth == "Bearer disabled-secret-333") {
+                    val body = """{"code":200,"result":{"rooms":["osmat"]}}""".toByteArray(StandardCharsets.UTF_8)
+                    ex.responseHeaders.add("Content-Type", "application/json")
+                    ex.sendResponseHeaders(200, body.size.toLong())
+                    ex.responseBody.use { it.write(body) }
+                } else {
+                    ex.sendResponseHeaders(401, -1)
+                    ex.close()
+                }
+            }
+            otherRelay.createContext("/server") { ex ->
+                otherHits.incrementAndGet()
+                otherAuthHeaders.add(ex.requestHeaders.getFirst("Authorization"))
+                val body = """{"auth":false,"protocolVersion":2,"capabilities":["rooms"]}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            otherRelay.createContext("/rooms") { ex ->
+                otherHits.incrementAndGet()
+                otherAuthHeaders.add(ex.requestHeaders.getFirst("Authorization"))
+                val body = """{"code":200,"result":{"rooms":[]}}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, body.size.toLong())
+                ex.responseBody.use { it.write(body) }
+            }
+            savedRelay.start()
+            otherRelay.start()
+
+            val savedBaseUrl = "http://127.0.0.1:${savedRelay.address.port}"
+            val otherBaseUrl = "http://127.0.0.1:${otherRelay.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
+            val client = DovetGatewayClient(store, json)
+            client.saveConfig(enabled = false, serverUrl = savedBaseUrl, authCode = "disabled-secret-333")
+
+            // 1. Omitted and whitespace-only serverUrl while disabled -> 403 DOVET_PLUGIN_DISABLED, zero outbound requests
+            for (draftUrl in listOf(null, "", "   \t  ")) {
+                val res = client.probe(serverUrlOverride = draftUrl)
+                assertFalse("Expected disabled probe ($draftUrl) to fail", res.ok)
+                assertEquals(403, res.status)
+                val obj = json.parseToJsonElement(res.bodyJson).jsonObject
+                assertEquals(false, obj["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals("DOVET_PLUGIN_DISABLED", obj["code"]?.jsonPrimitive?.contentOrNull)
+                assertEquals("DOVET_PLUGIN_DISABLED", obj["error"]?.jsonPrimitive?.contentOrNull)
+                assertEquals(false, obj["enabled"]?.jsonPrimitive?.booleanOrNull)
+                assertTrue(obj["message"]?.jsonPrimitive?.contentOrNull?.isNotBlank() == true)
+            }
+            assertEquals(0, savedHits.get())
+            assertEquals(0, otherHits.get())
+
+            // 2. Explicit same-origin draft serverUrl while disabled -> 200 using saved authCode
+            val sameOriginRes = client.probe(serverUrlOverride = savedBaseUrl)
+            assertTrue("Expected same-origin draft probe to succeed: ${sameOriginRes.bodyJson}", sameOriginRes.ok)
+            assertEquals(200, sameOriginRes.status)
+            assertTrue(savedAuthHeaders.contains("Bearer disabled-secret-333"))
+
+            // 3. Explicit cross-origin draft serverUrl while disabled -> 200 without leaking saved authCode
+            val crossOriginRes = client.probe(serverUrlOverride = otherBaseUrl)
+            assertTrue("Expected cross-origin draft probe to succeed: ${crossOriginRes.bodyJson}", crossOriginRes.ok)
+            assertEquals(200, crossOriginRes.status)
+            assertTrue(otherHits.get() > 0)
+            assertTrue("Cross-origin draft probe must not leak saved authCode: $otherAuthHeaders", otherAuthHeaders.all { it == null })
+        } finally {
+            savedRelay.stop(0)
+            otherRelay.stop(0)
         }
     }
 }
