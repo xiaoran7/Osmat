@@ -2,17 +2,23 @@ package dev.tanner.osmat
 
 import com.sun.net.httpserver.HttpServer
 import dev.tanner.osmat.keepalive.LoopbackControlServer
+import dev.tanner.osmat.keepalive.OnDeviceAgentEventSupport
 import dev.tanner.osmat.keepalive.OnDeviceAgentRunner
+import dev.tanner.osmat.keepalive.OnDevicePluginToolDispatch
+import dev.tanner.osmat.keepalive.OnDeviceToolCatalog
 import dev.tanner.osmat.keepalive.PhoneDirectWireClient
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.magpie.MagpieModelProbeSupport
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
+import dev.tanner.osmat.security.MagpieOriginChangedException
 import dev.tanner.osmat.security.ModelProfilePatch
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -39,7 +45,7 @@ import java.util.concurrent.atomic.AtomicReference
 class AndroidMagpieOriginIsolationTest {
 
     @Test
-    fun `profile switch and legacy saveGatewayConfig detach reusePrimaryEndpoint, clear pinnedAccount, and preserve prevPrimaryBase`() {
+    fun `profile switch and legacy saveGatewayConfig keep reusePrimaryEndpoint, preserve boundOrigin, clear secrets, and leave baseUrl untouched`() {
         val dir = Files.createTempDirectory("osmat-magpie-origin-switch").toFile()
         try {
             val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = dir)
@@ -72,12 +78,14 @@ class AndroidMagpieOriginIsolationTest {
                 cfClientSecret = "cf-secret-a",
                 pinnedAccount = "acct-magpie-a",
             )
+            assertEquals("https://magpie-a.example.test", store.getMagpiePluginConfig().boundOrigin)
 
-            // 1. Profile switch away from Magpie detaches reusePrimaryEndpoint, clears all origin-bound secrets, and preserves Magpie URL
+            // 1. Profile switch away from Magpie keeps reusePrimaryEndpoint, preserves boundOrigin, clears secrets, and does not overwrite baseUrl
             store.saveGatewayConfig(activeModelProfileId = "prof_openai")
             val afterProfileSwitch = store.getMagpiePluginConfig()
-            assertFalse(afterProfileSwitch.reusePrimaryEndpoint)
-            assertEquals("https://magpie-a.example.test/v1", afterProfileSwitch.baseUrl)
+            assertTrue(afterProfileSwitch.reusePrimaryEndpoint)
+            assertEquals("", afterProfileSwitch.baseUrl)
+            assertEquals("https://magpie-a.example.test", afterProfileSwitch.boundOrigin)
             assertEquals("", afterProfileSwitch.apiKey)
             assertEquals("", afterProfileSwitch.cfClientId)
             assertEquals("", afterProfileSwitch.cfClientSecret)
@@ -86,11 +94,12 @@ class AndroidMagpieOriginIsolationTest {
 
             val client = MagpieCloudGatewayClient(store)
             val effAfterProfile = client.resolveEffectiveConnection()
-            assertEquals("https://magpie-a.example.test/v1", effAfterProfile.baseUrl)
+            assertEquals("https://api.openai.example.test/v1", effAfterProfile.baseUrl)
+            assertFalse(effAfterProfile.originBound)
             assertEquals("", effAfterProfile.pinnedAccount)
             assertEquals("", client.publicConfigJson()["pinnedAccount"]?.jsonPrimitive?.content)
 
-            // 2. Legacy saveGatewayConfig with reusePrimaryEndpoint = true and blank baseUrl also detaches and preserves prevPrimaryBase
+            // 2. Legacy saveGatewayConfig with reusePrimaryEndpoint = true also keeps reusePrimaryEndpoint and preserves boundOrigin
             val legacyStore = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(dir, "legacy"))
             legacyStore.saveGatewayConfig(
                 apiBaseUrl = "https://magpie-legacy.example.test/v1",
@@ -110,13 +119,15 @@ class AndroidMagpieOriginIsolationTest {
                 defaultModel = "gpt-5.4",
             )
             val afterLegacySwitch = legacyStore.getMagpiePluginConfig()
-            assertFalse(afterLegacySwitch.reusePrimaryEndpoint)
-            assertEquals("https://magpie-legacy.example.test/v1", afterLegacySwitch.baseUrl)
+            assertTrue(afterLegacySwitch.reusePrimaryEndpoint)
+            assertEquals("", afterLegacySwitch.baseUrl)
+            assertEquals("https://magpie-legacy.example.test", afterLegacySwitch.boundOrigin)
             assertEquals("", afterLegacySwitch.apiKey)
             assertEquals("", afterLegacySwitch.cfClientId)
             assertEquals("", afterLegacySwitch.cfClientSecret)
             assertEquals("", afterLegacySwitch.pinnedAccount)
             assertEquals("", afterLegacySwitch.credentialOrigin)
+            assertFalse(MagpieCloudGatewayClient(legacyStore).resolveEffectiveConnection().originBound)
         } finally {
             dir.deleteRecursively()
         }
@@ -470,6 +481,180 @@ class AndroidMagpieOriginIsolationTest {
         } finally {
             primaryServer.stop(0)
             draftServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `unbound switched primary returns 409 MAGPIE_ORIGIN_CHANGED across proxy, MCP, and config patches, gates on-device MCP, and recovers`() {
+        val dir = Files.createTempDirectory("osmat-magpie-origin-409").toFile()
+        val switchedHits = AtomicInteger(0)
+        val switchedProbeHeaders = AtomicReference<Map<String, String>>(emptyMap())
+        val magpieServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val switchedServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            fun respondJson(ex: com.sun.net.httpserver.HttpExchange, payload: String) {
+                val bytes = payload.toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+            magpieServer.createContext("/") { ex ->
+                respondJson(ex, if (ex.requestURI.path.endsWith("/models")) """{"data":[{"id":"gpt-5"}]}""" else """{"ok":true}""")
+            }
+            switchedServer.createContext("/") { ex ->
+                if (ex.requestURI.path.endsWith("/models")) {
+                    switchedProbeHeaders.set(ex.requestHeaders.entries.associate { (k, v) -> k.lowercase() to v.firstOrNull().orEmpty() })
+                    respondJson(ex, """{"data":[{"id":"gpt-4.1"}]}""")
+                } else {
+                    switchedHits.incrementAndGet()
+                    respondJson(ex, """{"ok":true}""")
+                }
+            }
+            magpieServer.start()
+            switchedServer.start()
+
+            val magpieUrl = "http://127.0.0.1:${magpieServer.address.port}"
+            val switchedUrl = "http://127.0.0.1:${switchedServer.address.port}"
+            val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = dir)
+            store.saveGatewayConfig(
+                modelProfiles = listOf(
+                    ModelProfilePatch(id = "prof_mp", name = "Magpie", presetId = "custom", baseUrl = "$magpieUrl/v1", apiKey = "sk-mp", defaultModelId = "gpt-5"),
+                    ModelProfilePatch(id = "prof_sw", name = "Other", presetId = "openai", baseUrl = "$switchedUrl/v1", apiKey = "sk-sw", defaultModelId = "gpt-4.1"),
+                ),
+                activeModelProfileId = "prof_mp",
+            )
+            store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, enabledMcpServers = listOf("docs"), pinnedAccount = "acct-mp")
+            val client = MagpieCloudGatewayClient(store)
+            assertTrue(client.resolveEffectiveConnection().originBound)
+            assertTrue(OnDeviceToolCatalog.buildRegisteredToolSpecs(store, client, null, null).any { it.name == "magpie_mcp" })
+
+            // Switch primary away from bound Magpie origin
+            store.saveGatewayConfig(activeModelProfileId = "prof_sw")
+            assertFalse(client.resolveEffectiveConnection().originBound)
+
+            // Direct client calls fail closed with 409 MAGPIE_ORIGIN_CHANGED and zero upstream hits
+            assertEquals(409, client.dashboard().status)
+            assertEquals("MAGPIE_ORIGIN_CHANGED", client.proxyJson("GET", "/v1/magpie/limit").errorCode)
+            assertEquals(409, client.listMcpTools("docs").status)
+            assertEquals(409, client.callMcpTool("docs", "search").status)
+            assertEquals(0, switchedHits.get())
+
+            // Direct store credential-only patch throws MagpieOriginChangedException
+            var threwOriginChanged = false
+            try {
+                store.saveMagpiePluginConfig(pinnedAccount = "acct-bad")
+            } catch (_: MagpieOriginChangedException) {
+                threwOriginChanged = true
+            }
+            assertTrue(threwOriginChanged)
+
+            // On-device magpie_mcp registration, headers, and dispatch fail closed with zero outbound hits
+            assertFalse(OnDeviceToolCatalog.buildRegisteredToolSpecs(store, client, null, null).any { it.name == "magpie_mcp" })
+            val wireHeaders = LinkedHashMap<String, String>()
+            assertEquals(emptyList<String>(), OnDeviceAgentEventSupport.resolveMagpieHeadersAndMcp(store, client, "$switchedUrl/v1", wireHeaders, "sess-1"))
+            assertTrue(wireHeaders.isEmpty())
+            val (mcpOk, mcpBody) = OnDevicePluginToolDispatch.executeMagpieMcpTool(
+                store, client, buildJsonObject { put("server", "docs"); put("action", "list_tools") },
+            )
+            assertFalse(mcpOk)
+            assertTrue(mcpBody.contains("MAGPIE_ORIGIN_CHANGED"))
+            assertEquals(0, switchedHits.get())
+
+            LoopbackControlServer(requestedPort = 0, configStore = store).use { loopback ->
+                val port = loopback.start()
+                val http = HttpClient.newHttpClient()
+                fun send(method: String, path: String, body: String? = null): HttpResponse<String> {
+                    val b = HttpRequest.newBuilder(URI("http://127.0.0.1:$port$path"))
+                    if (body != null) {
+                        b.header("Content-Type", "application/json; charset=utf-8")
+                        b.method(method, HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8))
+                    } else {
+                        b.method(method, HttpRequest.BodyPublishers.noBody())
+                    }
+                    return http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+                }
+
+                // Proxy & MCP routes return 409 MAGPIE_ORIGIN_CHANGED
+                for (path in listOf("/v1/plugins/magpie/dashboard", "/v1/plugins/magpie/models", "/v1/plugins/magpie/mcp")) {
+                    val res = send("GET", path)
+                    assertEquals(path, 409, res.statusCode())
+                    assertTrue(path, res.body().contains("MAGPIE_ORIGIN_CHANGED"))
+                }
+                assertEquals(409, send("POST", "/v1/plugins/magpie/mcp/tools", """{"server":"docs"}""").statusCode())
+                assertEquals(409, send("POST", "/v1/plugins/magpie/mcp/call", """{"server":"docs","tool":"search"}""").statusCode())
+
+                // Credential-only PATCH/PUT/POST config updates on unbound origin return 409 MAGPIE_ORIGIN_CHANGED
+                assertEquals(409, send("PATCH", "/v1/plugins/magpie/config", """{"cfClientId":"cf-new"}""").statusCode())
+                assertEquals(409, send("PUT", "/v1/plugins/magpie/config", """{"pinnedAccount":"acct-new"}""").statusCode())
+                assertEquals(409, send("POST", "/v1/plugins/magpie/config", """{"apiKey":"sk-new"}""").statusCode())
+                assertEquals(0, switchedHits.get())
+
+                // Plain model discovery still succeeds without Magpie headers
+                val plainProbe = send("GET", "/v1/models/probe")
+                assertEquals(200, plainProbe.statusCode())
+                assertNull(switchedProbeHeaders.get()["x-magpie-prices"])
+                assertNull(switchedProbeHeaders.get()["x-magpie-drawers"])
+
+                // Recovery 1: switching back to original bound primary restores access
+                store.saveGatewayConfig(activeModelProfileId = "prof_mp")
+                assertEquals(200, send("GET", "/v1/plugins/magpie/models").statusCode())
+                assertTrue(OnDeviceToolCatalog.buildRegisteredToolSpecs(store, client, null, null).any { it.name == "magpie_mcp" })
+
+                // Recovery 2: switching to new primary then explicitly confirming endpoint rebinds boundOrigin
+                store.saveGatewayConfig(activeModelProfileId = "prof_sw")
+                assertEquals(409, send("GET", "/v1/plugins/magpie/models").statusCode())
+                assertEquals(200, send("PATCH", "/v1/plugins/magpie/config", """{"reusePrimaryEndpoint":true}""").statusCode())
+                assertEquals(switchedUrl, store.getMagpiePluginConfig().boundOrigin)
+                assertTrue(client.resolveEffectiveConnection().originBound)
+                assertEquals(200, send("GET", "/v1/plugins/magpie/models").statusCode())
+
+                // Disabled plugin still returns 403 MAGPIE_PLUGIN_DISABLED even when unbound
+                store.saveGatewayConfig(activeModelProfileId = "prof_mp")
+                assertEquals(200, send("PATCH", "/v1/plugins/magpie/config", """{"enabled":false}""").statusCode())
+                val disabledRes = send("GET", "/v1/plugins/magpie/models")
+                assertEquals(403, disabledRes.statusCode())
+                assertTrue(disabledRes.body().contains("MAGPIE_PLUGIN_DISABLED"))
+            }
+        } finally {
+            magpieServer.stop(0)
+            switchedServer.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `blank-to-new primary stays unbound until explicit save and legacy configs derive boundOrigin on read`() {
+        val dir = Files.createTempDirectory("osmat-magpie-blank-legacy").toFile()
+        try {
+            // 1. Blank-to-new primary stays unbound until explicitly confirmed
+            val blankStore = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(dir, "blank"))
+            blankStore.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, enabledMcpServers = listOf("docs"))
+            blankStore.saveGatewayConfig(apiBaseUrl = "https://new-primary.example.test/v1", apiKey = "sk-new")
+            val blankClient = MagpieCloudGatewayClient(blankStore)
+            assertEquals("", blankStore.getMagpiePluginConfig().boundOrigin)
+            assertFalse(blankClient.resolveEffectiveConnection().originBound)
+            assertEquals(409, blankClient.dashboard().status)
+            assertFalse(OnDeviceToolCatalog.buildRegisteredToolSpecs(blankStore, blankClient, null, null).any { it.name == "magpie_mcp" })
+            blankStore.saveMagpiePluginConfig(reusePrimaryEndpoint = true)
+            assertEquals("https://new-primary.example.test", blankStore.getMagpiePluginConfig().boundOrigin)
+            assertTrue(blankClient.resolveEffectiveConnection().originBound)
+
+            // 2. Legacy config without magpie_plugin_bound_origin derives boundOrigin from active origin when enabled
+            val legacyStore = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(dir, "legacy"))
+            legacyStore.saveGatewayConfig(apiBaseUrl = "https://legacy-mp.example.test/v1", apiKey = "sk-legacy")
+            legacyStore.putSecret("magpie_plugin_enabled", "true")
+            legacyStore.removeSecret("magpie_plugin_bound_origin")
+            val legacyCfg = legacyStore.getMagpiePluginConfig()
+            assertEquals("https://legacy-mp.example.test", legacyCfg.boundOrigin)
+            assertTrue(MagpieCloudGatewayClient(legacyStore).resolveEffectiveConnection().originBound)
+
+            // 3. Legacy config with credentialOrigin derives boundOrigin from credentialOrigin even if disabled
+            legacyStore.putSecret("magpie_plugin_enabled", "false")
+            legacyStore.putSecret("magpie_plugin_credential_origin", "https://cred-origin.example.test")
+            legacyStore.removeSecret("magpie_plugin_bound_origin")
+            assertEquals("https://cred-origin.example.test", legacyStore.getMagpiePluginConfig().boundOrigin)
+        } finally {
             dir.deleteRecursively()
         }
     }

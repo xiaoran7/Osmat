@@ -129,7 +129,12 @@ class LoopbackToolsCatalogTest {
                 assertFalse(sessDeferred.contains("web_fetch"))
 
                 // 4. Enable Magpie MCP (+1), Dovet (+4), and PC control (+2) -> 28 total tools
-                store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, enabledMcpServers = listOf("github"))
+                store.saveMagpiePluginConfig(
+                    enabled = true,
+                    reusePrimaryEndpoint = false,
+                    baseUrl = "https://magpie.example.test",
+                    enabledMcpServers = listOf("github"),
+                )
                 server.dovetClient.saveConfig(enabled = true, enableAgentTools = true)
                 server.crossDeviceBridge.updateConfig(buildJsonObject { put("enablePcControlTools", true) })
 

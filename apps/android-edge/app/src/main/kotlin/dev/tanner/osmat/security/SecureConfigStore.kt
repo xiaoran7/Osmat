@@ -139,6 +139,7 @@ class SecureConfigStore private constructor(
         val pinnedAccount: String = "",
         val enabledMcpServers: List<String> = emptyList(),
         val credentialOrigin: String = "",
+        val boundOrigin: String = "",
     ) {
         fun toPublicJson(
             effectiveBaseUrl: String,
@@ -363,6 +364,7 @@ class SecureConfigStore private constructor(
         pinnedAccount = KEY_MAGPIE_PINNED_ACCOUNT,
         mcpServers = KEY_MAGPIE_MCP_SERVERS,
         credentialOrigin = KEY_MAGPIE_CREDENTIAL_ORIGIN,
+        boundOrigin = KEY_MAGPIE_BOUND_ORIGIN,
     )
 
     fun getMagpiePluginConfig(): MagpiePluginConfig = synchronized(configLock) {
@@ -402,7 +404,7 @@ class SecureConfigStore private constructor(
     ): StandaloneGatewayConfig = synchronized(configLock) {
         secrets.requireReadable(
             KEY_MODEL_PROFILES, KEY_ACTIVE_MODEL_PROFILE_ID, KEY_API_BASE_URL, KEY_API_KEY, KEY_DEFAULT_MODEL,
-            KEY_MAGPIE_REUSE_PRIMARY, KEY_MAGPIE_BASE_URL, KEY_MAGPIE_API_KEY, KEY_MAGPIE_CF_ID, KEY_MAGPIE_CF_SECRET, KEY_MAGPIE_PINNED_ACCOUNT, KEY_MAGPIE_CREDENTIAL_ORIGIN,
+            *magpieKeys.allKeys(),
         )
         secrets.commitBatch { batch ->
             val current = readGatewayConfigUnlocked(batch::get)
@@ -757,6 +759,7 @@ class SecureConfigStore private constructor(
         private const val KEY_MAGPIE_PINNED_ACCOUNT = "magpie_plugin_pinned_account"
         private const val KEY_MAGPIE_MCP_SERVERS = "magpie_plugin_mcp_servers"
         private const val KEY_MAGPIE_CREDENTIAL_ORIGIN = "magpie_plugin_credential_origin"
+        private const val KEY_MAGPIE_BOUND_ORIGIN = "magpie_plugin_bound_origin"
 
         private fun applyMapBatch(backingMap: MutableMap<String, String>, entries: Map<String, String?>) {
             for ((k, v) in entries) if (v == null) backingMap.remove(k) else backingMap[k] = v

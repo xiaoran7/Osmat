@@ -151,7 +151,12 @@ internal object OnDeviceToolCatalog {
                 emptyList()
             } else {
                 val mpCfg = configStore.getMagpiePluginConfig()
-                if (mpCfg.enabled) mpCfg.enabledMcpServers else emptyList()
+                val eff = magpieClient.resolveEffectiveConnection()
+                if (mpCfg.enabled && eff.originBound && eff.baseUrl.isNotBlank()) {
+                    mpCfg.enabledMcpServers
+                } else {
+                    emptyList()
+                }
             }
         }
         val dovetEnabled = dovetClient?.getConfig()?.let { it.enabled && it.enableAgentTools } == true

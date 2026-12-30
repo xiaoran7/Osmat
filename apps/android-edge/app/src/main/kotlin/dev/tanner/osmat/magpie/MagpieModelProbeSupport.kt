@@ -27,6 +27,24 @@ internal object MagpieModelProbeSupport {
     internal const val DEFAULT_MODEL_PROBE_TIMEOUT_MS = 8_000L
     internal const val GEMINI_PAGE_SIZE = 100
     internal const val GEMINI_MAX_PAGES = 10
+    internal const val ORIGIN_CHANGED_MESSAGE = "Confirm the new gateway in Magpie settings."
+    internal const val ORIGIN_CHANGED_BODY =
+        """{"ok":false,"code":"MAGPIE_ORIGIN_CHANGED","error":"MAGPIE_ORIGIN_CHANGED","message":"Confirm the new gateway in Magpie settings."}"""
+
+    internal fun originChangedBody(message: String = ORIGIN_CHANGED_MESSAGE): String = buildJsonObject {
+        put("ok", false)
+        put("code", "MAGPIE_ORIGIN_CHANGED")
+        put("error", "MAGPIE_ORIGIN_CHANGED")
+        put("message", message)
+    }.toString()
+
+    internal fun originChangedResult(message: String = ORIGIN_CHANGED_MESSAGE): MagpieCloudGatewayClient.GatewayCallResult =
+        MagpieCloudGatewayClient.GatewayCallResult(
+            ok = false,
+            status = 409,
+            bodyJson = if (message == ORIGIN_CHANGED_MESSAGE) ORIGIN_CHANGED_BODY else originChangedBody(message),
+            errorCode = "MAGPIE_ORIGIN_CHANGED",
+        )
 
     private val MODELS_PREFIX_REGEX = Regex("^models/", RegexOption.IGNORE_CASE)
     private val GEMINI_GENERATE_PATH_REGEX =

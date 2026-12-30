@@ -50,6 +50,7 @@ class MagpieCloudGatewayClient(
         val cfClientId: String,
         val cfClientSecret: String,
         val pinnedAccount: String,
+        val originBound: Boolean = true,
     )
 
     data class ValidatedEndpoint(
@@ -94,6 +95,8 @@ class MagpieCloudGatewayClient(
         val effectiveReusePrimary = reusePrimaryEndpointOverride ?: pluginCfg.reusePrimaryEndpoint
         val baseUrl = if (effectiveReusePrimary) primaryBase else pluginCfg.baseUrl.trim()
         val currentOrigin = HttpOriginGuard.extractNormalizedOrigin(baseUrl)
+        val originBound = currentOrigin.isNotEmpty() &&
+            (!effectiveReusePrimary || (pluginCfg.boundOrigin.isNotEmpty() && pluginCfg.boundOrigin == currentOrigin))
         val storedCredsMatchOrigin = currentOrigin.isNotEmpty() &&
             pluginCfg.credentialOrigin.isNotEmpty() &&
             pluginCfg.credentialOrigin == currentOrigin
@@ -112,6 +115,7 @@ class MagpieCloudGatewayClient(
             cfClientId = if (storedCredsMatchOrigin) pluginCfg.cfClientId.trim() else "",
             cfClientSecret = if (storedCredsMatchOrigin) pluginCfg.cfClientSecret.trim() else "",
             pinnedAccount = if (storedCredsMatchOrigin) pluginCfg.pinnedAccount.trim() else "",
+            originBound = originBound,
         )
     }
 
@@ -148,7 +152,7 @@ class MagpieCloudGatewayClient(
         }
         val sameOriginWithPrimary = primaryBase.isNotEmpty() &&
             (rawOverride.isEmpty() || HttpOriginGuard.isSameOrigin(targetBase, primaryBase))
-        val sameOriginWithPlugin = effPlugin != null && effPlugin.baseUrl.isNotBlank() &&
+        val sameOriginWithPlugin = effPlugin != null && effPlugin.originBound && effPlugin.baseUrl.isNotBlank() &&
             HttpOriginGuard.isSameOrigin(targetBase, effPlugin.baseUrl)
         val canUsePluginCf = plugin.enabled &&
             sameOriginWithPlugin &&
@@ -384,6 +388,7 @@ class MagpieCloudGatewayClient(
         val pluginCfg = configStore.getMagpiePluginConfig()
         if (!pluginCfg.enabled) return disabledPluginResult()
         val eff = resolveEffectiveConnection()
+        if (eff.baseUrl.isNotBlank() && !eff.originBound) return MagpieModelProbeSupport.originChangedResult()
         if (eff.baseUrl.isBlank()) {
             val empty = buildJsonObject {
                 put("ok", false); put("configured", false); put("enabled", pluginCfg.enabled)
@@ -451,6 +456,7 @@ class MagpieCloudGatewayClient(
             return GatewayCallResult(false, 400, """{"ok":false,"server":"","tools":[],"error":"invalid_mcp_server"}""")
         }
         val eff = resolveEffectiveConnection()
+        if (eff.baseUrl.isNotBlank() && !eff.originBound) return MagpieModelProbeSupport.originChangedResult()
         val validated = validateEndpoint(eff.baseUrl, eff.cfClientId.isNotBlank() || eff.cfClientSecret.isNotBlank())
             ?: return invalidEndpointResult(eff.baseUrl)
         val requestId = "osmat_list_${System.currentTimeMillis()}"
@@ -493,6 +499,7 @@ class MagpieCloudGatewayClient(
             return GatewayCallResult(false, 400, """{"ok":false,"server":"","tool":"","contentText":"","error":"invalid_mcp_call"}""")
         }
         val eff = resolveEffectiveConnection()
+        if (eff.baseUrl.isNotBlank() && !eff.originBound) return MagpieModelProbeSupport.originChangedResult()
         val validated = validateEndpoint(eff.baseUrl, eff.cfClientId.isNotBlank() || eff.cfClientSecret.isNotBlank())
             ?: return invalidEndpointResult(eff.baseUrl)
         val secrets = listOf(eff.apiKey, eff.cfClientSecret)
@@ -547,6 +554,7 @@ class MagpieCloudGatewayClient(
         onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
     ): GatewayCallResult {
         val eff = resolveEffectiveConnection()
+        if (eff.baseUrl.isNotBlank() && !eff.originBound) return MagpieModelProbeSupport.originChangedResult()
         val validated = validateEndpoint(eff.baseUrl, eff.cfClientId.isNotBlank() || eff.cfClientSecret.isNotBlank())
             ?: return invalidEndpointResult(eff.baseUrl)
         return executeRaw(
