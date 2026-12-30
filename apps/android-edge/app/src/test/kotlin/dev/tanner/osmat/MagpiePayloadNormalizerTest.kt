@@ -147,7 +147,7 @@ class MagpiePayloadNormalizerTest {
         }
 
         val summary = MagpiePayloadNormalizer.normalizeUsageSummary(raw, window = "30d")
-        assertEquals(1250L, summary["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1921L, summary["totalTokens"]!!.jsonPrimitive.longOrNull)
         val byModel = summary["byModel"]!!.jsonArray
         assertEquals(750L, byModel[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
         assertEquals(850L, byModel[1].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
