@@ -7,6 +7,11 @@
 import { useEffect, useState } from 'react';
 import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import type { RemoteRunnerInfo } from '../lib/agenthubRemoteClient';
+import {
+  extractRemoteCommandReceipt,
+  hasTerminalCommandReceipt,
+  type RemoteCommandReceiptCarrier,
+} from '../lib/remoteCommandReconcile';
 
 export interface QuestionDraft {
   picked: string[];
@@ -20,6 +25,7 @@ export interface QuestionCommandMeta {
   clientCmdId: string;
   answerDigest: string;
   terminalFailure: boolean;
+  pendingAttempt?: boolean;
 }
 
 interface QuestionDispatchSettlement {
@@ -218,20 +224,23 @@ export function getOrCreateQuestionCmdId(
 ): string {
   const answerDigest = JSON.stringify(answer);
   const existing = cmdMeta.get(attemptKey);
-  if (existing && existing.answerDigest === answerDigest) {
-    if (existing.terminalFailure) {
-      cmdMeta.set(attemptKey, { ...existing, terminalFailure: false });
-    }
+  if (existing && existing.answerDigest === answerDigest && !existing.terminalFailure) {
     return existing.clientCmdId;
   }
   const clientCmdId = createId();
-  cmdMeta.set(attemptKey, { clientCmdId, answerDigest, terminalFailure: false });
+  cmdMeta.set(attemptKey, { clientCmdId, answerDigest, terminalFailure: false, pendingAttempt: false });
   return clientCmdId;
 }
 
 export function settleQuestionDispatch(
   attemptKey: string,
-  res: { ok: boolean; errorCode?: string; errorMessage?: string },
+  res: {
+    ok: boolean;
+    errorCode?: string;
+    errorMessage?: string;
+    data?: RemoteCommandReceiptCarrier['data'];
+    errorPayload?: RemoteCommandReceiptCarrier['errorPayload'];
+  },
 ): QuestionDispatchSettlement {
   if (res.ok) {
     deleteQuestionDraft(attemptKey);
@@ -261,8 +270,8 @@ export function settleQuestionDispatch(
     res.errorCode === 'question_unconfirmed'
   ) {
     const existing = cmdMeta.get(attemptKey);
-    if (existing && existing.terminalFailure) {
-      cmdMeta.set(attemptKey, { ...existing, terminalFailure: false });
+    if (existing) {
+      cmdMeta.set(attemptKey, { ...existing, terminalFailure: false, pendingAttempt: true });
     }
     return {
       outcome: 'pending',
@@ -274,7 +283,12 @@ export function settleQuestionDispatch(
   }
   const existing = cmdMeta.get(attemptKey);
   if (existing) {
-    cmdMeta.set(attemptKey, { ...existing, terminalFailure: true });
+    const receipt = extractRemoteCommandReceipt(res);
+    const hasMismatchedReceipt = Boolean(receipt?.client_cmd_id && receipt.client_cmd_id !== existing.clientCmdId);
+    const hasPendingAttempt = Boolean(existing.pendingAttempt);
+    if (!hasMismatchedReceipt && (!hasPendingAttempt || hasTerminalCommandReceipt(res, existing.clientCmdId))) {
+      cmdMeta.set(attemptKey, { ...existing, terminalFailure: true, pendingAttempt: false });
+    }
   }
   return {
     outcome: 'failed',

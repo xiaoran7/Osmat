@@ -458,7 +458,7 @@ describe('ComposerModelList model search, IME guard, and profile reset', () => {
     while (harnesses.length > 0) unmountHarness(harnesses.pop()!);
   });
 
-  const renderPopover = (h: HookHarness, store: OsmatProductStore, onBack = vi.fn()) =>
+  const renderPopover = (h: HookHarness, store: OsmatProductStore, onClose = vi.fn()) =>
     renderWithHarness(h, () =>
       ComposerModelList({
         store,
@@ -466,8 +466,7 @@ describe('ComposerModelList model search, IME guard, and profile reset', () => {
         onAdvOpenChange: vi.fn(),
         strengthItems: [{ value: 'auto', label: 'Auto', desc: 'Auto' }],
         onSelectAgent: vi.fn(),
-        onBack,
-        onClose: vi.fn(),
+        onClose,
       }),
     );
 
@@ -529,11 +528,11 @@ describe('ComposerModelList model search, IME guard, and profile reset', () => {
     const h = createHookHarness();
     harnesses.push(h);
     const store = makeStore();
-    const onBack = vi.fn();
+    const onClose = vi.fn();
 
-    let tree = renderPopover(h, store, onBack);
+    let tree = renderPopover(h, store, onClose);
     (getSearchInput(tree)!.props.onChange as (e: { target: { value: string } }) => void)({ target: { value: 'claude' } });
-    tree = renderPopover(h, store, onBack);
+    tree = renderPopover(h, store, onClose);
 
     // Attach mock listRef for ArrowDown focus handoff
     const scrollEl = collectElements(tree, (el) => el.props.className === 'composer-model-scroll')[0];
@@ -565,13 +564,12 @@ describe('ComposerModelList model search, IME guard, and profile reset', () => {
     onKeyDown({ key: 'Enter', preventDefault: preventIme, timeStamp: 230 });
     expect(preventIme).not.toHaveBeenCalled();
     expect(store.setSelectedModelId).not.toHaveBeenCalled();
-    expect(onBack).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
 
-    // Confirmed Enter after IME window selects first matching model and calls onBack
     const preventConfirm = vi.fn();
     onKeyDown({ key: 'Enter', preventDefault: preventConfirm, timeStamp: 500 });
     expect(preventConfirm).toHaveBeenCalledTimes(1);
     expect(store.setSelectedModelId).toHaveBeenCalledWith('anthropic/claude-sonnet-4');
-    expect(onBack).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

@@ -39,6 +39,7 @@ import { parseGenerationParamsFromBody, validateProfilePatchesGenerationParams }
 import { handleModelProbeRoute } from './routes-product-models.js';
 import { handleWorkspaceDreams } from './routes-workspace-dreams.js';
 import { handleSidechat } from './isolated-model-turn.js';
+import { handleTranslateRoute } from './routes-translate.js';
 import { handleProductSkillsRoute } from './routes-skills.js';
 import { handleProductCommandsRoute } from './routes-commands.js';
 import { handleProductRulesRoute } from './routes-rules.js';
@@ -762,6 +763,7 @@ export async function handleOsmatProductRoute(
     return true;
   }
 
+  if (await handleTranslateRoute(req, res, pathname, method, store, options)) return true;
   if (await handleAutomationRoute(req, res, pathname, method, options)) return true;
   if (await handleConfigBackupRoute(req, res, reqUrl, store, options)) return true;
   if (await handleDiagnosticsRoute(req, res, reqUrl, store, options)) return true;

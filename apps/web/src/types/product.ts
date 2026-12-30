@@ -433,7 +433,7 @@ export interface OsmatProductStore {
   patchSkill: (id: string, patch: Partial<SkillDocument>) => Promise<{ ok: boolean; error?: string }>;
   deleteSkill: (id: string) => Promise<{ ok: boolean; error?: string }>;
   commands?: SlashCommandDocument[];
-  refreshCommands?: () => Promise<void>;
+  refreshCommands?: () => Promise<{ ok: boolean } | void>;
   createCommand?: (input: { id: string; description?: string; body: string }) => Promise<{ ok: boolean; error?: string }>;
   patchCommand?: (id: string, patch: { description?: string; body?: string }) => Promise<{ ok: boolean; error?: string }>;
   deleteCommand?: (id: string) => Promise<{ ok: boolean; error?: string }>;

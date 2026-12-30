@@ -443,7 +443,7 @@ internal object OnDeviceAgentHelpers {
         var chars = systemPrompt.length
         for (m in messages) {
             when (m) {
-                is PhoneDirectWireClient.AgentMessage.User -> chars += m.content.length + 16 + m.images.size * 4096
+                is PhoneDirectWireClient.AgentMessage.User -> chars += m.content.length + 16 + m.images.size * 4096 + m.documents.sumOf { (it.extractedText?.length ?: 0) + 4096 }
                 is PhoneDirectWireClient.AgentMessage.Assistant -> {
                     chars += m.content.length + 16
                     if (protocol == null || protocol == PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS) {

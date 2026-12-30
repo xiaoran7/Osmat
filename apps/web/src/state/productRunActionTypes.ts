@@ -58,6 +58,7 @@ export interface ProductRunActionsDeps {
   submittingApprovalIdsRef?: MutableRefObject<Set<string>>;
   setActivePageState: Dispatch<SetStateAction<MainPageId>>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
+  markSessionHistoryComplete?: (sessionId: string, entryCount: number) => void;
   setStreamingRun: Dispatch<SetStateAction<ActiveStreamingRun | null>>;
   setLastRunAborted: Dispatch<SetStateAction<boolean>>;
   setLastRunOutcome?: Dispatch<SetStateAction<LastRunOutcome | undefined>>;

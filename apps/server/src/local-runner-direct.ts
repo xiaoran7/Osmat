@@ -589,7 +589,7 @@ export class LocalOsmatRunnerDirectClient {
     }
     const live = await this.fetchLiveSnapshot(status);
     if (isStale()) return accountSwitchedEnrichmentResult();
-    if (!live) return { status: cloudStatus, body: cloudBody };
+    if (!live || live.runnerId.trim() !== cleanRunnerId) return { status: cloudStatus, body: cloudBody };
 
     return buildEnrichedRunnerHelloResponse({
       cloudStatus, cloudBody, live,

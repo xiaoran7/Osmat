@@ -73,7 +73,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     strengthProfile, selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams,
     quotesByScopeRef, imagesByScopeRef, documentsByScopeRef, clearQuotes, clearImageAttachments, clearDocumentAttachments,
     pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
-    setSessions, setStreamingRun, setLastRunAborted, setLastRunOutcome, setQueuedBySession, setCheckpoints,
+    setSessions, markSessionHistoryComplete, setStreamingRun, setLastRunAborted, setLastRunOutcome, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, onOpenModelSettings, refreshAgentHub,
     refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, gatewayScopeSeqRef, activeRunSettledRef,
@@ -201,7 +201,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     let fallbackMode: ResolvedHarnessMode = 'pi-sovereign';
     let userEntry!: SessionTreeEntry;
     let preRunEntryIds = new Set<string>();
-    let preRunActiveLeafId: string | null | undefined;
+    let preRunActiveLeafId: string | null = null;
     let abortCtrl!: AbortController;
     let resolveRunSettled!: () => void;
     let runSettledPromise!: Promise<void>;
@@ -285,7 +285,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const curSession = retryBranch ?? sessionsRef.current.find((s) => s.sessionId === sid);
       const baseEntries = curSession?.entries ?? [];
       preRunEntryIds = new Set(baseEntries.map((e) => e.id));
-      preRunActiveLeafId = curSession?.activeLeafId;
+      preRunActiveLeafId = curSession?.activeLeafId ?? baseEntries.at(-1)?.id ?? null;
       const rawBranch = curSession ? getSessionActiveBranchEntries(baseEntries, curSession.activeLeafId) : [];
       const activeBranchEntries = (() => {
         if (!truncateBefore) return rawBranch;
@@ -419,32 +419,26 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     } catch (err) {
       streamError = err;
     } finally {
-      const {
-        effectiveRunId, sawRunError: processorSawRunError, adoptedUserEntryId: preReconcileUserEntryId,
-      } = processor.getState();
-      const {
-        keepActiveState, abortedAfterProbe, canonicalSnapshot, snapshotOutcome, resolvedSawRunError,
-      } = await reconcileDetachedRunDisconnect({
+      const { effectiveRunId, sawRunError: processorSawRunError, adoptedUserEntryId: preReconcileUserEntryId } = processor.getState();
+      const { keepActiveState, abortedAfterProbe, canonicalSession, snapshotStatus, sawRunError: reconciledSawRunError } = await reconcileDetachedRunDisconnect({
         connectionMode, captureRunPage,
         resolveBaseUrl: () => getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, ''),
         sessionId: sid, runIds: [effectiveRunId, runId],
         myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
         sawTerminal, sawRunError: processorSawRunError, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
         setLastRunAborted, setLastRunOutcome, approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
-        preRunEntryIds, userEntry, adoptedUserEntryId: preReconcileUserEntryId, activeLeafId: preRunActiveLeafId,
+        snapshotCheck: { preRunEntryIds, preRunActiveLeafId, userEntry, adoptedUserEntryId: preReconcileUserEntryId },
       });
-      if (snapshotOutcome === 'completed' && opts?.queuedId && myEpoch === runEpochRef.current) {
-        removeQueuedPrompt(opts.queuedId);
-      }
-      const { liveEntries, accTodos, mutatedStateTools, sawRunError: postReconcileSawRunError, adoptedUserEntryId } = processor.getState();
-      const effectiveSawRunError = resolvedSawRunError || postReconcileSawRunError;
+      if (opts?.queuedId && snapshotStatus === 'completed') removeQueuedPrompt(opts.queuedId);
+      const { liveEntries, accTodos, mutatedStateTools, sawRunError, adoptedUserEntryId } = processor.getState();
+      const effectiveSawRunError = reconciledSawRunError || sawRunError;
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(sid)) {
           await settlePostRunSession({
             connectionMode, sessionId: sid, myEpoch, runEpochRef, deletedSessionIdsRef, captureRunPage,
             liveEntries, accTodos, autoTitle, mutatedStateTools, sawRunError: effectiveSawRunError, userEntry,
-            adoptedUserEntryId, preRunEntryIds, runAgentId, setSessions, refreshAgentHub, refreshBootstrap,
-            prefetchedCanonical: canonicalSnapshot,
+            adoptedUserEntryId, preRunEntryIds, runAgentId, prefetchedCanonical: canonicalSession,
+            setSessions, markSessionHistoryComplete, refreshAgentHub, refreshBootstrap,
           });
         }
       } finally {
@@ -452,7 +446,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
       if (myEpoch === runEpochRef.current) {
-        const paused = keepActiveState || abortedAfterProbe || effectiveSawRunError || !!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId;
+        const paused = keepActiveState || abortedAfterProbe || effectiveSawRunError || (!!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId);
         await dequeueAndSendNext(sid, paused, myEpoch);
       }
     }
@@ -461,7 +455,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     quotesByScopeRef, imagesByScopeRef, documentsByScopeRef, clearQuotes, clearImageAttachments, clearDocumentAttachments,
     dequeueAndSendNext, enqueuePrompt, pushToast, selectedWorkspacePath, selectedAgentId, strengthProfile,
     selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams, connectionMode, settings, hostCapabilities, models,
-    setActiveSessionId, setActivePageState, setSessions, setStreamingRun, setLastRunAborted, setLastRunOutcome,
+    setActiveSessionId, setActivePageState, setSessions, markSessionHistoryComplete, setStreamingRun, setLastRunAborted, setLastRunOutcome,
     clearRunApproval, upsertApproval, refreshAgentHub, refreshBootstrap, createStreamEventProcessor,
     activeSessionIdRef, sessionsRef, streamingRunRef, runAbortRef, manualAbortedRef, startingRunRef, runEpochRef,
     fetchPromptSuggestion, activeRunSettledRef, deletedSessionIdsRef, approvalSnapshotRef, captureRunPage,
@@ -537,8 +531,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     activeRunSettledRef.current = runSettledPromise;
 
     const curSession = sessionsRef.current.find((s) => s.sessionId === cleanId);
-    const preRunEntryIds = new Set((curSession?.entries ?? []).map((e) => e.id));
-    const preRunActiveLeafId = curSession?.activeLeafId;
+    const preReattachEntryIds = new Set((curSession?.entries ?? []).map((e) => e.id));
+    const preReattachActiveLeafId = curSession?.activeLeafId ?? curSession?.entries.at(-1)?.id ?? null;
     const initRun: ActiveStreamingRun = {
       runId: live.runId,
       sessionId: cleanId,
@@ -598,23 +592,20 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         },
       });
       if (reachedTerminal) sawTerminal = true;
-      else if (!sawTerminal && !abortCtrl.signal.aborted) streamError = new Error('SSE stream ended before completion');
     } catch (err) {
       streamError = err;
     } finally {
       const { sawRunError: processorSawRunError, adoptedUserEntryId } = processor.getState();
-      const {
-        keepActiveState, abortedAfterProbe, canonicalSnapshot, resolvedSawRunError,
-      } = await reconcileDetachedRunDisconnect({
+      const { keepActiveState, abortedAfterProbe, canonicalSession, sawRunError: reconciledSawRunError } = await reconcileDetachedRunDisconnect({
         connectionMode, baseUrl: base, sessionId: cleanId, runIds: [live.runId], captureRunPage,
         myEpoch, runEpochRef, manualAbortedRef, deletedSessionIdsRef, signal: abortCtrl.signal,
         sawTerminal, sawRunError: processorSawRunError, streamError, processor, streamingRunRef, runAbortRef, setStreamingRun,
         setLastRunAborted, setLastRunOutcome, approvalSnapshotRef, upsertApproval, clearRunApproval, pushToast,
-        preRunEntryIds, adoptedUserEntryId, activeLeafId: preRunActiveLeafId,
+        snapshotCheck: { preRunEntryIds: preReattachEntryIds, preRunActiveLeafId: preReattachActiveLeafId, adoptedUserEntryId },
       });
       try {
         if (myEpoch === runEpochRef.current && !keepActiveState && !deletedSessionIdsRef.current.has(cleanId)) {
-          const canonical = canonicalSnapshot ?? await fetchRunSnapshot({
+          const canonical = canonicalSession !== undefined ? canonicalSession : await fetchRunSnapshot({
             sessionId: cleanId, myEpoch, runEpochRef, deletedSessionIdsRef, captureRunPage,
           });
           if (myEpoch === runEpochRef.current) {
@@ -623,6 +614,9 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
               setSessions((prev) => sortSessionsList(
                 prev.some((s) => s.sessionId === cleanId) ? prev.map((s) => (s.sessionId === cleanId ? canonical : s)) : [canonical, ...prev],
               ));
+              if (!captureRunPage && !canonical.entries[0]?.parentId) {
+                markSessionHistoryComplete?.(cleanId, canonical.entries.length);
+              }
             }
             if (processor.getState().mutatedStateTools) void refreshBootstrap();
           }
@@ -632,14 +626,14 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         if (activeRunSettledRef.current === runSettledPromise) activeRunSettledRef.current = null;
       }
       if (myEpoch === runEpochRef.current) {
-        const effectiveSawRunError = resolvedSawRunError || processor.getState().sawRunError;
+        const effectiveSawRunError = reconciledSawRunError || processor.getState().sawRunError;
         await dequeueAndSendNext(cleanId, keepActiveState || abortedAfterProbe || effectiveSawRunError, myEpoch);
       }
     }
     return true;
   }, [
     activeSessionIdRef, approvalSnapshotRef, clearRunApproval, clearSessionApproval, connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, executionPlane, harnessMode, pushToast,
-    fetchPromptSuggestion, refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, selectedWorkspacePath, sessionsRef, setLastRunAborted, setLastRunOutcome, setPendingApprovals, setSessions,
+    fetchPromptSuggestion, refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, selectedWorkspacePath, sessionsRef, setLastRunAborted, setLastRunOutcome, setPendingApprovals, setSessions, markSessionHistoryComplete,
     queuedBySessionRef, setQueuedBySession, setStreamingRun, startingRunRef, streamingRunRef, strengthProfile, upsertApproval, activeRunSettledRef, manualAbortedRef, captureRunPage,
   ]);
 

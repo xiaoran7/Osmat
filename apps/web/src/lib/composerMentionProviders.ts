@@ -188,36 +188,137 @@ export function parseTypedMentionPrefix(query: string): {
   return { provider, argument };
 }
 
-export function parseModelMentionsFromPrompt(
-  text: string,
+const MODEL_MENTION_TOKEN_RE = /(^|\s)@model:([^\s]+)/gi;
+const MODEL_MENTION_TRAILING_PUNCT_RE = /^(.*?)([,.;:!?)\]}，。；：！？]+)$/;
+
+function buildModelMentionLookup(
   models: ReadonlyArray<Pick<ModelDescriptor, 'id' | 'displayName'>>,
-): { mentionedModelIds: string[]; cleanedPrompt: string } {
-  if (!text.includes('@model:') && !text.includes('@MODEL:')) {
-    return { mentionedModelIds: [], cleanedPrompt: text };
-  }
+): { byId: Map<string, string>; byName: Map<string, string> } {
   const byId = new Map<string, string>();
   const byName = new Map<string, string>();
   for (const m of models) {
     byId.set(m.id.toLowerCase(), m.id);
     if (m.displayName) byName.set(m.displayName.toLowerCase(), m.id);
   }
+  return { byId, byName };
+}
+
+function resolveModelMentionToken(
+  rawToken: string,
+  byId: ReadonlyMap<string, string>,
+  byName: ReadonlyMap<string, string>,
+  allowCatalogFallback: boolean,
+): { resolved: string; trailing: string } | null {
+  const token = rawToken.trim();
+  if (!token) return null;
+  const lower = token.toLowerCase();
+  const exact = byId.get(lower) ?? byName.get(lower);
+  if (exact) return { resolved: exact, trailing: '' };
+  const punctMatch = MODEL_MENTION_TRAILING_PUNCT_RE.exec(token);
+  if (punctMatch?.[1]) {
+    const core = punctMatch[1];
+    const coreLower = core.toLowerCase();
+    const resolved = byId.get(coreLower) ?? byName.get(coreLower) ?? (allowCatalogFallback ? core : undefined);
+    if (resolved) return { resolved, trailing: punctMatch[2] ?? '' };
+  }
+  if (allowCatalogFallback) return { resolved: token, trailing: '' };
+  return null;
+}
+
+interface MatchedModelMention {
+  start: number;
+  end: number;
+  modelId: string;
+}
+
+function collectModelMentionSpans(
+  text: string,
+  models: ReadonlyArray<Pick<ModelDescriptor, 'id' | 'displayName'>>,
+): MatchedModelMention[] {
+  if (!/@model:/i.test(text)) return [];
+  const { byId, byName } = buildModelMentionLookup(models);
+  const allowCatalogFallback = models.length === 0;
+  const matches: MatchedModelMention[] = [];
+  for (const m of text.matchAll(MODEL_MENTION_TOKEN_RE)) {
+    const prefix = m[1] ?? '';
+    const rawToken = m[2] ?? '';
+    const resolved = resolveModelMentionToken(rawToken, byId, byName, allowCatalogFallback);
+    if (!resolved) continue;
+    const matchIndex = m.index ?? 0;
+    const start = matchIndex + prefix.length;
+    const end = matchIndex + m[0].length - resolved.trailing.length;
+    matches.push({ start, end, modelId: resolved.resolved });
+  }
+  return matches;
+}
+
+function removeMentionSpan(text: string, start: number, end: number): string {
+  const before = text.slice(0, start);
+  const after = text.slice(end);
+  const leftSpaces = /[ \t]+$/.exec(before)?.[0] ?? '';
+  const rightSpaces = /^[ \t]+/.exec(after)?.[0] ?? '';
+  const beforeNoSpaces = before.slice(0, before.length - leftSpaces.length);
+  const afterNoSpaces = after.slice(rightSpaces.length);
+  const atLineStart = beforeNoSpaces.length === 0 || beforeNoSpaces.endsWith('\n');
+  const atLineEnd = afterNoSpaces.length === 0 || afterNoSpaces.startsWith('\n') || afterNoSpaces.startsWith('\r\n');
+
+  if (atLineStart && atLineEnd) {
+    if (afterNoSpaces.startsWith('\r\n')) return beforeNoSpaces + afterNoSpaces.slice(2);
+    if (afterNoSpaces.startsWith('\n')) return beforeNoSpaces + afterNoSpaces.slice(1);
+    if (beforeNoSpaces.endsWith('\r\n')) return beforeNoSpaces.slice(0, -2);
+    if (beforeNoSpaces.endsWith('\n')) return beforeNoSpaces.slice(0, -1);
+    return '';
+  }
+  if (atLineStart) {
+    return before + afterNoSpaces;
+  }
+  if (atLineEnd) {
+    return beforeNoSpaces + afterNoSpaces;
+  }
+  return beforeNoSpaces + after;
+}
+
+function removeMentionSpans(text: string, spans: readonly MatchedModelMention[]): string {
+  let cleaned = text;
+  for (let i = spans.length - 1; i >= 0; i -= 1) {
+    const { start, end } = spans[i]!;
+    cleaned = removeMentionSpan(cleaned, start, end);
+  }
+  return cleaned;
+}
+
+export function parseModelMentionsFromPrompt(
+  text: string,
+  models: ReadonlyArray<Pick<ModelDescriptor, 'id' | 'displayName'>>,
+): { mentionedModelIds: string[]; cleanedPrompt: string } {
+  const matches = collectModelMentionSpans(text, models);
+  if (matches.length === 0) {
+    return { mentionedModelIds: [], cleanedPrompt: text };
+  }
   const seen = new Set<string>();
   const mentionedModelIds: string[] = [];
-  const cleaned = text.replace(/(^|\s)@model:([^\s]+)/gi, (full, prefix: string, rawToken: string) => {
-    const token = rawToken.trim();
-    const lower = token.toLowerCase();
-    const resolved = byId.get(lower) ?? byName.get(lower) ?? (models.length === 0 ? token : undefined);
-    if (!resolved) return full;
-    if (!seen.has(resolved) && mentionedModelIds.length < 4) {
-      seen.add(resolved);
-      mentionedModelIds.push(resolved);
+  for (const match of matches) {
+    if (!seen.has(match.modelId) && mentionedModelIds.length < 4) {
+      seen.add(match.modelId);
+      mentionedModelIds.push(match.modelId);
     }
-    return prefix;
-  });
-  return {
-    mentionedModelIds,
-    cleanedPrompt: mentionedModelIds.length > 0 ? cleaned.replace(/[ \t]{2,}/g, ' ').trim() : text,
-  };
+  }
+  return { mentionedModelIds, cleanedPrompt: removeMentionSpans(text, matches) };
+}
+
+export function stripModelMentionsFromPrompt(
+  text: string,
+  models: ReadonlyArray<Pick<ModelDescriptor, 'id' | 'displayName'>>,
+  targetModelId?: string,
+): string {
+  const matches = collectModelMentionSpans(text, models);
+  if (matches.length === 0) return text;
+  const targetLower = targetModelId?.trim().toLowerCase();
+  const toRemove = targetLower === undefined
+    ? matches
+    : matches.filter((m) => m.modelId.toLowerCase() === targetLower);
+  if (toRemove.length === 0) return text;
+  return removeMentionSpans(text, toRemove);
 }
 
 export function buildTypedArgumentMentionItem(

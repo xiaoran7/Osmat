@@ -392,7 +392,7 @@ describe('per-session native approval counts and combineConversations', () => {
     expect(byUndef[0]?.pendingCount).toBe(0);
   });
 
-  it('renders the exact numeric .ah-tree-pending-dot badge on local SidebarSessionRow when pendingCount > 0', () => {
+  it('keeps the approval status without a red count or border on the session row', () => {
     const sessA = makeSession('sess_a', 'Session A');
     const sessB = makeSession('sess_b', 'Session B');
     const counts = new Map([['sess_a', 3]]);
@@ -435,11 +435,13 @@ describe('per-session native approval counts and combineConversations', () => {
       );
 
     const htmlA = renderRow(rowA);
-    expect(htmlA).toContain('has-pending');
-    expect(htmlA).toContain('<span class="ah-tree-pending-dot tabular" title="Needs attention">3</span>');
+    expect(rowA.pendingCount).toBe(3);
+    expect(htmlA).toContain('ah-tree-badge is-waiting');
+    expect(htmlA).not.toContain('has-pending');
+    expect(htmlA).not.toContain('ah-tree-pending-dot');
 
     const htmlB = renderRow(rowB);
-    expect(htmlB).not.toContain('ah-tree-pending-dot');
+    expect(htmlB).not.toContain('ah-tree-badge is-waiting');
   });
 });
 

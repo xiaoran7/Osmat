@@ -135,7 +135,6 @@ export const CORE_MESSAGES_EN = {
   tierOmo: 'Guarded OMO',
   tierOmoDesc: 'Stepwise checks & read-before-write safety',
   defaultModel: 'Default model',
-  switchModel: 'Switch model',
   effortLabel: 'Thinking effort',
   effortMissing: 'No effort levels available yet. Try switching models.',
   effortFixed: 'This model doesn’t support adjustable thinking effort.',

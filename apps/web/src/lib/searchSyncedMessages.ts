@@ -45,16 +45,55 @@ export function currentHistory(session: RemoteSessionInfo) {
   return cached;
 }
 
-export async function readSyncedTranscript(hub: AgentHubGlobalStore, session: RemoteSessionInfo, signal: AbortSignal) {
+type TranscriptReadOutcome =
+  | { kind: 'ok'; items: RemoteTranscriptItem[] }
+  | { kind: 'skip' }
+  | { kind: 'pause' };
+
+async function readSyncedTranscriptOutcome(
+  hub: AgentHubGlobalStore,
+  session: RemoteSessionInfo,
+  signal: AbortSignal,
+): Promise<TranscriptReadOutcome> {
+  if (signal.aborted) return { kind: 'pause' };
+  let paused = false;
+  let failureStatus: number | undefined;
   const source = () => ({ sessions: hub.sessions, runners: hub.runners, alreadyPreviewed: new Set<string>() });
-  const result = await readRemoteHistory(session, currentHistory(session) ?? null, signal, source, undefined, false, true, true);
-  if (!result || signal.aborted) return;
+  const result = await readRemoteHistory(
+    session,
+    currentHistory(session) ?? null,
+    signal,
+    source,
+    undefined,
+    false,
+    true,
+    true,
+    {
+      onAuthError: () => { paused = true; },
+      onRateLimited: () => { paused = true; },
+      onHeaderlessRateLimited: () => { paused = true; },
+      onReadFailure: (status) => { failureStatus = status; },
+    },
+  );
+  if (signal.aborted || paused) return { kind: 'pause' };
+  if (!result) {
+    return failureStatus === 0 || (failureStatus !== undefined && failureStatus >= 500)
+      ? { kind: 'pause' }
+      : { kind: 'skip' };
+  }
   const binding = result.detail?.binding;
   if ((binding?.hub_session_id && binding.hub_session_id !== session.hubSessionId) ||
       (binding?.host_generation && binding.host_generation !== session.hostGeneration) ||
-      (binding?.provider_session_id && session.providerSessionId && !sameProviderSessionId(binding.provider_session_id, session.providerSessionId))) return;
+      (binding?.provider_session_id && session.providerSessionId && !sameProviderSessionId(binding.provider_session_id, session.providerSessionId))) {
+    return { kind: 'skip' };
+  }
   const events = result.events.filter(event => event.runner_id === session.runnerId);
-  return foldRemoteEvents(events, session.hubSessionId, result.commands).items;
+  return { kind: 'ok', items: foldRemoteEvents(events, session.hubSessionId, result.commands).items };
+}
+
+export async function readSyncedTranscript(hub: AgentHubGlobalStore, session: RemoteSessionInfo, signal: AbortSignal) {
+  const outcome = await readSyncedTranscriptOutcome(hub, session, signal);
+  return outcome.kind === 'ok' ? outcome.items : undefined;
 }
 
 function messageMatcher(query: string, signal: AbortSignal) {
@@ -108,22 +147,27 @@ export async function searchWorkstationBatch(
 ) {
   const hits: MessageHit[] = [];
   const match = messageMatcher(query, signal);
-  const current = (target: RemoteSessionInfo) => {
-    const live = latest();
-    if (!live || live.fromCache || !live.browserOnline || live.endpointKey !== hub.endpointKey ||
-        live.draftScope?.account !== hub.draftScope?.account || !live.runners.some(runner =>
+  const isLiveScope = (live: AgentHubGlobalStore | undefined): live is AgentHubGlobalStore => Boolean(
+    live && !live.fromCache && live.browserOnline &&
+    live.endpointKey === hub.endpointKey &&
+    live.draftScope?.account === hub.draftScope?.account,
+  );
+  const current = (target: RemoteSessionInfo, live = latest()) => {
+    if (!isLiveScope(live) || !live.runners.some(runner =>
           runner.id === target.runnerId && runner.online && (!runner.hostGeneration || runner.hostGeneration === target.hostGeneration))) return;
     return live.sessions.find(item => item.runnerId === target.runnerId && item.hubSessionId === target.hubSessionId &&
       item.hostGeneration === target.hostGeneration && sameProviderSessionId(item.providerSessionId, target.providerSessionId));
   };
   let checked = 0;
   for (const target of targets.slice(0, 5)) {
-    if (signal.aborted || hub.fromCache || !hub.browserOnline) break;
-    const session = current(target);
+    const live = latest();
+    if (signal.aborted || !isLiveScope(live)) break;
+    const session = current(target, live);
     if (!session) { checked++; continue; }
-    const items = await readSyncedTranscript(hub, session, signal);
-    if (!items) break;
-    const snippet = await match(items);
+    const outcome = await readSyncedTranscriptOutcome(live, session, signal);
+    if (outcome.kind === 'pause') break;
+    if (outcome.kind === 'skip') { checked++; continue; }
+    const snippet = await match(outcome.items);
     if (signal.aborted) break;
     if (snippet) hits.push({ session, snippet });
     checked++;

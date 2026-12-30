@@ -343,4 +343,46 @@ describe('Approval retry clientCmdId preservation across transient errors', () =
     settleApprovalDispatch(cmdIds, key, true, { ok: false, data: null, errorCode: 'runner_offline' });
     expect(cmdIds.has(`${key}:allow`)).toBe(false);
   });
+
+  it('clears pending clientCmdId on accepted receipt with response_sent:false only when client_cmd_id matches', () => {
+    const cmdIds = new Map<string, string>();
+    let seq = 0;
+    const makeId = () => `cmd-ap-rs-${++seq}`;
+
+    // 1. Matching client_cmd_id with status: accepted and response_sent: false clears pending ID
+    const key1 = 'r1:hub-1:g1:t1:ap-rs-match';
+    const id1 = getOrCreateApprovalCmdId(cmdIds, key1, true, makeId);
+    settleApprovalDispatch(cmdIds, key1, true, { ok: false, data: null, errorCode: 'command_outcome_unknown' });
+    const settledMatch = settleApprovalDispatch(cmdIds, key1, true, {
+      ok: false,
+      data: {
+        receipt: {
+          status: 'accepted',
+          client_cmd_id: id1,
+          result: { approval_id: 'ap-rs-match', response_sent: false },
+        },
+      } as unknown as null,
+      errorCode: 'command_rejected',
+    });
+    expect(settledMatch.outcome).toBe(false);
+    expect(getOrCreateApprovalCmdId(cmdIds, key1, true, makeId)).not.toBe(id1);
+
+    // 2. Mismatched client_cmd_id with status: accepted and response_sent: false keeps pending ID pinned
+    const key2 = 'r1:hub-1:g1:t1:ap-rs-mismatch';
+    const id2 = getOrCreateApprovalCmdId(cmdIds, key2, false, makeId);
+    settleApprovalDispatch(cmdIds, key2, false, { ok: false, data: null, errorCode: 'indeterminate' });
+    const settledMismatch = settleApprovalDispatch(cmdIds, key2, false, {
+      ok: false,
+      data: {
+        receipt: {
+          status: 'accepted',
+          client_cmd_id: 'other-cmd-id',
+          result: { approval_id: 'ap-rs-mismatch', response_sent: false },
+        },
+      } as unknown as null,
+      errorCode: 'command_rejected',
+    });
+    expect(settledMismatch.outcome).toBe(false);
+    expect(getOrCreateApprovalCmdId(cmdIds, key2, false, makeId)).toBe(id2);
+  });
 });

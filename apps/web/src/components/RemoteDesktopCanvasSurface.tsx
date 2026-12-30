@@ -581,6 +581,15 @@ export function RemoteDesktopCanvasSurface({
           onSendInput({ kind: 'mouseup', x: pt.x, y: pt.y, button: btn });
         }}
         onPointerCancel={releaseAllInputs}
+        onLostPointerCapture={(e) => {
+          if (e.pointerType === 'touch') return;
+          if (activePointerIdRef.current !== e.pointerId) return;
+          if (pressedButtonsRef.current.size > 0) {
+            releaseAllInputs();
+            return;
+          }
+          activePointerIdRef.current = null;
+        }}
         onKeyDown={(e) => {
           const keyEvent = {
             key: e.key,

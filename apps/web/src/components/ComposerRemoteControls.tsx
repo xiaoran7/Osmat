@@ -15,7 +15,6 @@ import type { RemoteDraft } from '../state/useRemotePromptQueue';
 import type { RemoteAttachmentPayload } from '../lib/agentHubAttachmentIntake';
 import type { QuotedSnippet } from '../types/product';
 import {
-  findRemoteModel,
   formatRemoteModelTriggerLabel,
   type RemoteAgentModelChoice,
 } from '../lib/agenthubWorkspaceFormat';
@@ -69,7 +68,7 @@ function RemoteModelList({
 
   return (
     <>
-      <div className="composer-ws-search" style={{ margin: '0 2px 6px' }}>
+      <div className="composer-ws-search">
         <IconSearch size={13} className="composer-ws-search-icon" />
         <input
           type="search"
@@ -198,10 +197,10 @@ export function RemoteModelControl({
   return (
     <ComposerModelControl value={effort} supported={supportedEfforts} onSelect={onSelectEffort} modelLabel={modelLabel}
       isEn={isEn} isMobile={isMobile} composerCardRef={composerCardRef} open={open} onToggle={onToggle}>
-      {onPicked => <RemoteModelList options={modelOptions} selectedModelId={selectedModelId || sessionModel || ''}
+      {onClose => <RemoteModelList options={modelOptions} selectedModelId={selectedModelId || sessionModel || ''}
         agentLabel={agentLabel} isEn={isEn} onSelectModel={modelId => {
           onSelectModel(modelId);
-          onPicked(Boolean(findRemoteModel(modelOptions, modelId || sessionModel)?.reasoningEfforts?.length));
+          onClose();
         }} />}
     </ComposerModelControl>
   );

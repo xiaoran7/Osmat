@@ -193,12 +193,15 @@ import {
   setQuestionDraft,
 } from '../src/state/questionDraftStore';
 import {
+  getPendingPreferenceCount,
   getRemoteComposerSyncStatus,
   rememberRemoteSession,
   resetRemotePreferenceStateForTest,
   setRemotePreferenceScope,
+  syncPendingChoices,
   syncSessionChoice,
 } from '../src/state/remoteSessionPreferences';
+import type { RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import {
   buildDraftStorageKey,
   createSharedDraftSync,
@@ -672,5 +675,54 @@ describe('Platform gateway tenant cache isolation', () => {
     await reconcilePromise;
     expect(getDraftEndpointCapability(endpoint)).toBe('unknown');
     eng.stop();
+  });
+
+  it('blocks pre-dispatch composer preference HTTP POSTs and preserves old pending entries on stale scope completion', async () => {
+    const scopeA = { endpoint: 'https://gw-a.example.test', account: 'acct-a', explicitAccount: true };
+    const scopeB = { endpoint: 'https://gw-b.example.test', account: 'acct-b', explicitAccount: true };
+    const choiceA = { model: 'o3', custom: false, effort: 'high', permissionMode: 'auto' as const };
+    const sessionA = {
+      runnerId: 'pc',
+      hubSessionId: 'hub-stale-dispatch',
+      composer: { revision: 1, model: 'o3', effort: 'low', permissionMode: 'auto' as const },
+    } as RemoteSessionInfo;
+    const legacySessionA = {
+      runnerId: 'pc',
+      hubSessionId: 'hub-stale-dispatch',
+      composer: undefined,
+    } as RemoteSessionInfo;
+
+    const fetchMock = vi.fn(async () => Response.json({
+      composer: { revision: 2, model: 'o3', effort: 'high', permissionMode: 'auto' },
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Queue pending composer preference under Account A, then switch active scope to Account B.
+    setRemotePreferenceScope(scopeA);
+    rememberRemoteSession('pc', 'hub-stale-dispatch', choiceA, { effort: 'high' });
+    expect(getPendingPreferenceCount(scopeA)).toBe(1);
+
+    setRemotePreferenceScope(scopeB);
+
+    // 2. Stale snapshot completion for Account A must neither dispatch HTTP POSTs nor mutate capability/pending state.
+    const onFailure = vi.fn();
+    syncPendingChoices([sessionA], scopeA);
+    syncPendingChoices([legacySessionA], scopeA);
+    await syncSessionChoice(sessionA, onFailure, scopeA);
+    await syncSessionChoice(legacySessionA, onFailure, scopeA);
+    await Promise.resolve();
+
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+    expect(onFailure).not.toHaveBeenCalled();
+    expect(getRemoteComposerSyncStatus(scopeA)).toBe('unknown');
+    expect(getRemoteComposerSyncStatus(scopeB)).toBe('unknown');
+    expect(getPendingPreferenceCount(scopeA)).toBe(1);
+
+    // 3. Switching back to Account A flushes the preserved pending preference cleanly.
+    setRemotePreferenceScope(scopeA);
+    syncPendingChoices([sessionA], scopeA);
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(getPendingPreferenceCount(scopeA)).toBe(0));
+    expect(getRemoteComposerSyncStatus(scopeA)).toBe('supported');
   });
 });

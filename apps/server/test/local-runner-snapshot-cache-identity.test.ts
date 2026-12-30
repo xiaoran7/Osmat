@@ -359,4 +359,129 @@ describe('LocalOsmatRunnerDirectClient snapshot cache identity enforcement', () 
     expect(gen2LiveCached?.hostGeneration).toBe('gen-2');
     expect(gen2LiveCached?.cursor).toBe(99);
   });
+
+  it('falls back to unmerged cloud hello when runner finishes binding mid-fetch during enrichRemoteRunnerHelloResponse', async () => {
+    const createMidFetchBindingClient = () => {
+      let bound = false;
+      return new LocalOsmatRunnerDirectClient({
+        runnerSidecar: {
+          getStatus: async (force?: boolean) => {
+            if (force) bound = true;
+            return {
+              running: true,
+              port: 4200,
+              deviceId: bound ? 'dev_bound_1' : '',
+              deviceName: bound ? 'Bound Workstation' : 'Unbound Workstation',
+              hostGeneration: bound ? 'gen-2' : 'gen-1',
+            };
+          },
+          getCandidateLocalWebTokens: () => [],
+        } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['runnerSidecar'],
+        productStore: {
+          getSettings: () => ({ defaultModelId: '' }),
+          listSessionSummaries: () => [],
+        } as unknown as ConstructorParameters<typeof LocalOsmatRunnerDirectClient>[0]['productStore'],
+        fetchImpl: async (input) => {
+          const path = new URL(String(input)).pathname;
+          if (path === '/api/status') {
+            // Report gen-2 while initial status was gen-1 so reconcileLocalLiveCatalogMismatch refreshes sidecar status.
+            return jsonReply({
+              result: {
+                host_generation: 'gen-2',
+                workspaces: ['/bound-local-ws'],
+              },
+            });
+          }
+          if (path === '/api/snapshot') {
+            return jsonReply({ cursor: 55, sessions: [], pending_approvals: [], pending_questions: [] });
+          }
+          if (path === '/api/discover') {
+            return jsonReply({
+              result: {
+                candidates: [{ provider: 'codex', provider_session_id: 'bound_cand_1', workspace_path: '/bound-local-ws' }],
+                available_agents: [{ id: 'codex', label: 'Codex', available: true }],
+              },
+            });
+          }
+          if (path === '/api/models') {
+            return jsonReply({ result: { codex: [{ id: 'gpt-5.4' }] } });
+          }
+          return jsonReply({ result: {} });
+        },
+      });
+    };
+
+    // 1. 200 cloud hello must not overwrite body.runner_id with dev_bound_1 or mix bound local workspaces/candidates.
+    const cloudOkBody = {
+      ok: true,
+      runner_id: LOCAL_UNBOUND_RUNNER_ID,
+      hello: {
+        device_name: 'Cloud Unbound',
+        workspaces: ['/cloud-unbound-ws'],
+      },
+    };
+    const okRes = await createMidFetchBindingClient().enrichRemoteRunnerHelloResponse(
+      LOCAL_UNBOUND_RUNNER_ID,
+      200,
+      cloudOkBody,
+      [],
+    );
+    expect(okRes).toEqual({ status: 200, body: cloudOkBody });
+    expect(okRes.body.runner_id).toBe(LOCAL_UNBOUND_RUNNER_ID);
+    expect(okRes.body.local_direct).toBeUndefined();
+
+    // 2. Non-2xx cloud error must not fabricate status 200 / ok: true under dev_bound_1.
+    const cloudErrBody = { ok: false, error: 'runner_offline' };
+    const errRes = await createMidFetchBindingClient().enrichRemoteRunnerHelloResponse(
+      LOCAL_UNBOUND_RUNNER_ID,
+      503,
+      cloudErrBody,
+      [],
+    );
+    expect(errRes).toEqual({ status: 503, body: cloudErrBody });
+    expect(errRes.body.ok).toBe(false);
+    expect(errRes.body.runner_id).toBeUndefined();
+  });
+
+  it('enriches remote runner hello normally when live.runnerId stays aligned with requested runnerId', async () => {
+    const status = createMutableStatus({ deviceId: 'dev_bound_1', hostGeneration: 'gen-1', port: 4200 });
+    const client = createClient(status, async (input) => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/api/status') {
+        return jsonReply({ result: { host_generation: 'gen-1', workspaces: ['/local-ws'] } });
+      }
+      if (path === '/api/snapshot') {
+        return jsonReply({ cursor: 12, sessions: [], pending_approvals: [], pending_questions: [] });
+      }
+      if (path === '/api/discover') {
+        return jsonReply({
+          result: {
+            candidates: [{ provider: 'codex', provider_session_id: 'cand_stable_1', workspace_path: '/local-ws' }],
+            available_agents: [{ id: 'codex', label: 'Codex', available: true }],
+          },
+        });
+      }
+      if (path === '/api/models') {
+        return jsonReply({ result: { codex: [{ id: 'gpt-5.4' }] } });
+      }
+      return jsonReply({ result: {} });
+    });
+
+    const enriched = await client.enrichRemoteRunnerHelloResponse(
+      'dev_bound_1',
+      200,
+      { ok: true, runner_id: 'dev_bound_1', hello: { host_generation: 'gen-1', workspaces: [] } },
+      [],
+    );
+    expect(enriched.status).toBe(200);
+    expect(enriched.body.ok).toBe(true);
+    expect(enriched.body.local_direct).toBe(true);
+    expect(enriched.body.runner_id).toBe('dev_bound_1');
+    const hello = enriched.body.hello as Record<string, unknown>;
+    expect(Object.values((hello.workspace_labels as Record<string, string>) ?? {})).toContain('/local-ws');
+    const discovery = hello.discovery as Record<string, unknown>;
+    expect(discovery.candidates).toEqual([
+      expect.objectContaining({ provider_session_id: 'cand_stable_1' }),
+    ]);
+  });
 });

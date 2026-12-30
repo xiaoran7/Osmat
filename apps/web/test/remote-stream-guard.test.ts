@@ -557,7 +557,7 @@ describe('createGuardedStreamFetch', () => {
       onAuthStatus,
     });
     const pausedAttempt = authGuarded('/v3/remote/stream');
-    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.advanceTimersByTimeAsync(40_000);
     expect(baseFetch).toHaveBeenCalledTimes(0);
 
     // Token-ready wakes the wait, clears auth status, and rejects with AbortError without invoking baseFetch

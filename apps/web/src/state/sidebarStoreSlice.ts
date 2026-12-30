@@ -28,6 +28,7 @@ const ASYNC_FALSE = async () => false;
 const ZERO_PENDING = () => 0;
 
 export interface SidebarProductSlice {
+  getPreviewContext?: () => Pick<OsmatProductStore, 'workspaces' | 'streamingRun'>;
   sessions: readonly PersistentChatSession[];
   sessionGroups: readonly SessionGroup[];
   sessionsUnavailable?: boolean;
@@ -91,6 +92,7 @@ export interface SidebarAgentHubSlice {
 
 export function extractSidebarProductSlice(store: OsmatProductStore): SidebarProductSlice {
   return {
+    getPreviewContext: () => ({ workspaces: store.workspaces, streamingRun: store.streamingRun }),
     sessions: store.sessions ?? EMPTY_SESSIONS,
     sessionGroups: store.settings?.sessionGroups ?? EMPTY_SESSION_GROUPS,
     sessionsUnavailable: store.sessionsUnavailable,
@@ -166,6 +168,7 @@ export function useSidebarStoreSlice(
 
   const productActions = useMemo(
     () => ({
+      getPreviewContext: () => ({ workspaces: storeRef.current.workspaces, streamingRun: storeRef.current.streamingRun }),
       setSessionSearchQuery: (query: string) => storeRef.current.setSessionSearchQuery?.(query),
       setSessionFilter: (filter: SessionFilterKind) => storeRef.current.setSessionFilter?.(filter),
       selectSession: (id: string) => storeRef.current.selectSession?.(id),

@@ -54,6 +54,7 @@ internal object QuestionNotificationReconciler {
         questionId: String,
         entries: List<AgentHubFcmPayloadHandler.ActiveNotificationEntry>,
         cancelNotification: (Context, Int) -> Boolean,
+        onResolvedRemoteCancel: (String, String?, String) -> Unit = InterventionNotificationReconciler.QUESTION.onRemoteCancelled,
     ) {
         InterventionNotificationReconciler.reconcileAsync(
             config = InterventionNotificationReconciler.QUESTION,
@@ -61,6 +62,7 @@ internal object QuestionNotificationReconciler {
             targetId = questionId,
             entries = entries,
             cancelNotification = cancelNotification,
+            onRemoteCancelled = onResolvedRemoteCancel,
         )
     }
 }

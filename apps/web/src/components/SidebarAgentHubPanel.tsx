@@ -1,10 +1,7 @@
 import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../i18n/messages';
 import { buildRunnerDeviceLabelMap } from '../lib/agenthubRunnerLabels';
-import {
-  buildAgentHubSidebarModel,
-  type AgentHubSidebarItem,
-} from '../lib/agenthubSessionTree';
+import { buildAgentHubSidebarModel, type AgentHubSidebarItem } from '../lib/agenthubSessionTree';
 import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import {
   combineConversations,
@@ -42,10 +39,7 @@ import { useSidebarBatchState } from '../state/useSidebarBatchState';
 import { useRemoteSessionPins } from '../state/useRemoteSessionPins';
 import { useStreamingReply } from '../state/ephemeralStores';
 import { registerOverlayBackHandler } from '../utils/overlayBackStack';
-import {
-  openSidebarConversation,
-  type SidebarOpenSessionDeps,
-} from '../state/sidebarSessionOpen';
+import { openSidebarConversation, type SidebarOpenSessionDeps } from '../state/sidebarSessionOpen';
 import { countNativeApprovalsBySession, getNativeApprovalsList } from '../state/nativeApprovalStore';
 import {
   extractSidebarAgentHubSlice,
@@ -56,20 +50,16 @@ import {
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
 import type { OsmatProductStore } from '../types/product';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
-import { preloadAgentHubMain } from '../utils/viewPreloader';
+import { intentPreloadHandlers, preloadAgentHubMain, preloadCommandPalette } from '../utils/viewPreloader';
 import { AgentHubBrandIcon } from './AgentHubBrandIcon';
 import { CdsSelect, type CdsSelectOption } from './CdsSelect';
 import { IconClose, IconMonitor, IconSearch } from './Icons';
-import {
-  supportsCrossSessionSearch,
-  type SessionSearchHit,
-} from '../state/sessionSearchClient';
+import { supportsCrossSessionSearch, type SessionSearchHit } from '../state/sessionSearchClient';
 import { SidebarAttentionStrip } from './SidebarAttentionStrip';
 import { SidebarBatchBar } from './SidebarBatchBar';
 import { SidebarGroupDialog } from './SidebarGroupDialog';
 import { SidebarGroupHeaderRow, SidebarTabActionBar } from './SidebarGroupSection';
 import { SidebarSearchHits } from './SidebarSearchHits';
-import { intentPreloadHandlers, preloadCommandPalette } from '../utils/viewPreloader';
 import { SidebarClusterRow, SidebarSessionRow } from './SidebarSessionRow';
 import { SidebarStatusBanner } from './SidebarStatusBanner';
 import { SidebarVirtualList } from './SidebarVirtualList';
@@ -453,11 +443,20 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
   const handleStartRename = useCallback((sessionId: string) => setRenamingId(sessionId), []);
   const handleCloseRename = useCallback(() => setRenamingId(null), []);
 
-  const exportDepsRef = useRef({ hub, pushToast: product.pushToast, isEn });
-  exportDepsRef.current = { hub, pushToast: product.pushToast, isEn };
+  const rowDeps = { hub, product, localRunnerId: localRunner?.id, isEn };
+  const rowDepsRef = useRef(rowDeps);
+  rowDepsRef.current = rowDeps;
+  const readPreview = useCallback(() => {
+    const current = rowDepsRef.current;
+    return {
+      local: current.product.getPreviewContext?.(),
+      localRunnerId: current.localRunnerId,
+      active: current.hub.getActiveRemoteExportContext?.(),
+    };
+  }, []);
 
   const handleExportRemote = useCallback((item: AgentHubSidebarItem, action: SessionExportAction) => {
-    const { hub: curHub, pushToast, isEn: curIsEn } = exportDepsRef.current;
+    const { hub: curHub, product: { pushToast }, isEn: curIsEn } = rowDepsRef.current;
     const activeCtx = curHub.getActiveRemoteExportContext?.();
     const bound = item.boundSession ?? (item.hubSessionId ? curHub.sessions.find(s => s.runnerId === item.runnerId && s.hubSessionId === item.hubSessionId) : undefined);
     return runRemoteSessionExport(action, {
@@ -693,6 +692,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
                     onOpen={handleOpenItem}
                     onWarm={scheduleWarm}
                     onCancelWarm={cancelWarm}
+                    readPreview={hidden || isMobile ? undefined : readPreview}
                     onForkSession={onForkSession}
                     onToggleArchive={handleToggleSingleArchive} onExportRemote={handleExportRemote}
                     groups={sessionGroups}

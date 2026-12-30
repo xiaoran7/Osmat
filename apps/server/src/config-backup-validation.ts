@@ -32,7 +32,7 @@ import {
   validateBackupSessionGroups,
 } from './config-backup-settings-merge.js';
 import { isMaskedApiKeyPlaceholder } from './magpie-model-discovery.js';
-import { MAX_PROFILES, type StoredModelProviderProfile } from './model-provider-profiles.js';
+import { MAX_PROFILES, MAX_PROVIDER_API_KEYS, type StoredModelProviderProfile } from './model-provider-profiles.js';
 import { validateConfigBaseUrl, type OsmatConfigDiagnostic } from './osmat-home.js';
 import {
   buildDefaultProductSettings,
@@ -483,6 +483,44 @@ export function validateConfigBackupBundle(
             seenIds.add(id);
           }
           if (item.baseUrl !== undefined) pushUrlDiagnostics(`${basePath}.baseUrl`, item.baseUrl, issues);
+          if (item.apiKeys !== undefined) {
+            if (!Array.isArray(item.apiKeys)) {
+              issues.push({
+                code: 'INVALID_PROFILE_API_KEYS',
+                path: `${basePath}.apiKeys`,
+                message: `${basePath}.apiKeys must be an array.`,
+                messageZh: `${basePath}.apiKeys 必须是数组。`,
+              });
+            } else {
+              if (item.apiKeys.length > MAX_PROVIDER_API_KEYS) {
+                issues.push({
+                  code: 'TOO_MANY_PROFILE_API_KEYS',
+                  path: `${basePath}.apiKeys`,
+                  message: `At most ${MAX_PROVIDER_API_KEYS} API keys per model profile are allowed.`,
+                  messageZh: `单个模型配置最多允许 ${MAX_PROVIDER_API_KEYS} 个 API Key。`,
+                });
+              }
+              const seenKeyIds = new Set<string>();
+              item.apiKeys.forEach((kItem, kIdx) => {
+                const keyPath = `${basePath}.apiKeys[${kIdx}]`;
+                if (!isPlainRecord(kItem)) {
+                  issues.push({ code: 'INVALID_PROFILE_API_KEY_ENTRY', path: keyPath, message: `${keyPath} must be an object.`, messageZh: `${keyPath} 必须是对象。` });
+                  return;
+                }
+                const kid = typeof kItem.id === 'string' ? stripCredentialCrLf(kItem.id) : '';
+                if (!kid) {
+                  issues.push({ code: 'INVALID_PROFILE_API_KEY_ID', path: `${keyPath}.id`, message: `${keyPath}.id must be a non-empty string.`, messageZh: `${keyPath}.id 必须是非空字符串。` });
+                } else if (seenKeyIds.has(kid)) {
+                  issues.push({ code: 'DUPLICATE_PROFILE_API_KEY_ID', path: `${keyPath}.id`, message: `Duplicate API key id "${kid}".`, messageZh: `存在重复的密钥 ID "${kid}"。` });
+                } else {
+                  seenKeyIds.add(kid);
+                }
+                if (kItem.enabled !== undefined && typeof kItem.enabled !== 'boolean') {
+                  issues.push({ code: 'INVALID_BOOLEAN', path: `${keyPath}.enabled`, message: `${keyPath}.enabled must be a boolean.`, messageZh: `${keyPath}.enabled 必须是布尔值。` });
+                }
+              });
+            }
+          }
         });
       }
     }
@@ -564,15 +602,26 @@ export function validateConfigBackupBundle(
     }
   }
   const normalizedProfiles: StoredModelProviderProfile[] = Array.isArray(s.modelProfiles)
-    ? (s.modelProfiles as Array<Record<string, unknown>>).map((p) => ({
-        id: stripCredentialCrLf(String(p.id ?? '')),
-        name: typeof p.name === 'string' ? stripCredentialCrLf(p.name) : '',
-        presetId: typeof p.presetId === 'string' ? stripCredentialCrLf(p.presetId) : 'custom',
-        baseUrl: typeof p.baseUrl === 'string' ? stripCredentialCrLf(p.baseUrl) : '',
-        apiKey: typeof p.apiKey === 'string' ? stripCredentialCrLf(p.apiKey) : '',
-        defaultModelId: typeof p.defaultModelId === 'string' ? stripCredentialCrLf(p.defaultModelId) : '',
-        ...(typeof p.updatedAt === 'string' && p.updatedAt.trim() ? { updatedAt: p.updatedAt.trim() } : {}),
-      }))
+    ? (s.modelProfiles as Array<Record<string, unknown>>).map((p) => {
+        const apiKeys = Array.isArray(p.apiKeys)
+          ? (p.apiKeys as Array<Record<string, unknown>>).map((k) => ({
+              id: stripCredentialCrLf(String(k.id ?? '')),
+              label: typeof k.label === 'string' ? stripCredentialCrLf(k.label) : '',
+              key: typeof k.key === 'string' ? stripCredentialCrLf(k.key) : '',
+              enabled: k.enabled !== false,
+            }))
+          : undefined;
+        return {
+          id: stripCredentialCrLf(String(p.id ?? '')),
+          name: typeof p.name === 'string' ? stripCredentialCrLf(p.name) : '',
+          presetId: typeof p.presetId === 'string' ? stripCredentialCrLf(p.presetId) : 'custom',
+          baseUrl: typeof p.baseUrl === 'string' ? stripCredentialCrLf(p.baseUrl) : '',
+          apiKey: typeof p.apiKey === 'string' ? stripCredentialCrLf(p.apiKey) : '',
+          ...(apiKeys && apiKeys.length > 0 ? { apiKeys } : {}),
+          defaultModelId: typeof p.defaultModelId === 'string' ? stripCredentialCrLf(p.defaultModelId) : '',
+          ...(typeof p.updatedAt === 'string' && p.updatedAt.trim() ? { updatedAt: p.updatedAt.trim() } : {}),
+        };
+      })
     : [];
 
   return {

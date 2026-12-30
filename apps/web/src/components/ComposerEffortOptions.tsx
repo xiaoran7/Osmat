@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { ChevronDown, ChevronUp, Infinity as InfinityIcon } from 'lucide-react';
+import { Infinity as InfinityIcon } from 'lucide-react';
 import { formatShortcutLabel } from '../constants/keyboardShortcuts';
 import { MESSAGES } from '../i18n/messages';
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
@@ -26,56 +26,58 @@ interface EffortProps<Level extends string> {
   value: Level | '';
   supported: readonly Level[] | undefined;
   isEn: boolean;
-  modelLabel: string;
   onSelect: (effort: Level | '') => void;
 }
 
 export function ComposerModelControl<Level extends string>({
-  open, onToggle, isMobile, composerCardRef, keybindings, children, ...options
+  open, onToggle, isMobile, composerCardRef, keybindings, modelLabel, children, ...options
 }: EffortProps<Level> & {
+  modelLabel: string;
   open: boolean;
   onToggle: () => void;
   isMobile: boolean;
   composerCardRef: RefObject<HTMLElement | null>;
   keybindings?: ShortcutKeybindingsMap;
-  children: (onPicked: (adjustable: boolean) => void) => ReactNode;
+  children: (onClose: () => void) => ReactNode;
 }) {
-  const anchorRef = useRef<HTMLButtonElement>(null);
+  const modelRef = useRef<HTMLButtonElement>(null);
   const effortRef = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  const [models, setModels] = useState(true);
+  const [picker, setPicker] = useState<'model' | 'effort'>('model');
   const [storedKeybindings, setStoredKeybindings] = useState<ShortcutKeybindingsMap>(getShortcutKeybindingsSnapshot);
   useEffect(() => subscribeShortcutKeybindings(() => setStoredKeybindings(getShortcutKeybindingsSnapshot())), []);
   const modelShortcut = resolveShortcutEntry('composer-model-effort', keybindings ?? storedKeybindings);
   const modelShortcutCombo = modelShortcut?.enabled ? modelShortcut.bindings[0] : undefined;
   const modelShortcutTitle = modelShortcutCombo ? formatShortcutLabel(modelShortcutCombo) : undefined;
   const modelShortcutAria = modelShortcutCombo ? formatAriaKeyshortcuts(modelShortcutCombo) : undefined;
-  const { isEn, modelLabel, value, supported } = options;
+  const { isEn, value, supported } = options;
   const text = MESSAGES[isEn ? 'en' : 'zh'];
   const { name, label } = composerEffortCopy(value, isEn);
-  const title = `${text.selectModel} · ${name}`;
   const adjustable = Boolean(supported?.length);
-  const showModels = models || !adjustable;
+  const anchorRef = picker === 'model' ? modelRef : effortRef;
+  const visible = open && (picker === 'model' || adjustable);
+  useEffect(() => {
+    if (open && !visible) onToggle();
+  }, [open, visible, onToggle]);
   const style = useComposerPopoverStyle({
-    open, anchorRef, composerCardRef,
+    open: visible, anchorRef, composerCardRef,
     isMobile, desiredDesktopWidth: 292, align: isMobile ? 'center' : 'start',
   });
-  const toggle = (showList: boolean) => {
-    if (!open || showModels === showList) onToggle();
-    setModels(showList);
+  const toggle = (next: typeof picker) => {
+    if (!open || picker === next) onToggle();
+    setPicker(next);
   };
-  const onPicked = (canAdjust: boolean) => {
-    if (canAdjust) return setModels(false);
-    anchorRef.current?.focus({ preventScroll: true });
+  const closeModel = () => {
+    modelRef.current?.focus({ preventScroll: true });
     onToggle();
   };
 
   useComposerPopoverFocus({
-    open,
+    open: visible,
     ready: Boolean(style),
     containerRef: panel,
-    triggerRef: showModels ? anchorRef : effortRef,
-    focusKey: showModels ? 'models' : 'effort',
+    triggerRef: anchorRef,
+    focusKey: picker,
     onEscape: onToggle,
   });
 
@@ -84,7 +86,7 @@ export function ComposerModelControl<Level extends string>({
     const shortcut = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.repeat || event.isComposing) return;
       if (!modelShortcut.bindings.some((combo) => matchesShortcutCombo(event, combo))) return;
-      const trigger = anchorRef.current;
+      const trigger = modelRef.current;
       if (!trigger?.getClientRects().length || trigger.closest('[inert], [aria-hidden="true"]') || document.querySelector('dialog:modal')) return;
       event.preventDefault();
       trigger.click();
@@ -94,29 +96,25 @@ export function ComposerModelControl<Level extends string>({
   }, [modelShortcut]);
 
   return (
-    <div className="composer-tier-wrap is-model-wrap" data-composer-popover="model-trigger" role="group" aria-label={title}>
-      <button ref={anchorRef} type="button" className="composer-tool-btn is-model" aria-expanded={open && showModels}
+    <div className="composer-tier-wrap is-model-wrap" data-composer-popover="model-trigger">
+      <button ref={modelRef} type="button" className="composer-tool-btn is-model" aria-expanded={open && picker === 'model'}
         aria-haspopup="dialog" aria-label={`${text.selectModel} · ${modelLabel}`}
-        title={modelShortcutTitle} aria-keyshortcuts={modelShortcutAria} onClick={() => toggle(true)}>
+        title={modelShortcutTitle} aria-keyshortcuts={modelShortcutAria} onClick={() => toggle('model')}>
         <span className="composer-model-label">{modelLabel}</span>
       </button>
       {adjustable && (
-        <button ref={effortRef} type="button" className="composer-tool-btn is-effort" aria-expanded={open && !showModels}
-          aria-haspopup="dialog" aria-label={`${name} · ${label}`} onClick={() => toggle(false)}>
+        <button ref={effortRef} type="button" className="composer-tool-btn is-effort" aria-expanded={open && picker === 'effort'}
+          aria-haspopup="dialog" aria-label={`${name} · ${label}`} onClick={() => toggle('effort')}>
           <span className="composer-effort-label" data-level={value}>{label}</span>
         </button>
       )}
-      {style && open && createPortal(
-        <div ref={panel} data-composer-popover={showModels ? 'model' : 'effort'}
-          className="composer-model-popover ah-effort-bar is-portaled" role="dialog" aria-label={title} style={style}>
-          {showModels && (
-            <div className="ah-model-list">
-              {children(onPicked)}
-            </div>
-          )}
-          {adjustable && (
-            <ComposerEffortOptions key={`${modelLabel}:${supported?.join()}`} {...options}
-              modelListOpen={showModels} onOpenModel={() => setModels(!showModels)} />
+      {style && visible && createPortal(
+        <div ref={panel} data-composer-popover={picker}
+          className="composer-model-popover ah-picker is-portaled" role="dialog" aria-label={picker === 'model' ? text.selectModel : name} style={style}>
+          {picker === 'model' ? (
+            <div className="ah-model-list">{children(closeModel)}</div>
+          ) : (
+            <ComposerEffortOptions key={`${modelLabel}:${supported?.join()}`} {...options} />
           )}
         </div>,
         document.body,
@@ -152,8 +150,8 @@ function EffortBurst() {
 }
 
 export function ComposerEffortOptions<Level extends string>({
-  value, supported, isEn, modelLabel, onOpenModel, onSelect, modelListOpen = false,
-}: EffortProps<Level> & { onOpenModel: () => void; modelListOpen?: boolean }) {
+  value, supported, isEn, onSelect,
+}: EffortProps<Level>) {
   const text = MESSAGES[isEn ? 'en' : 'zh'];
   const persistent = supported?.find(level => level === 'persistent');
   const levels: (Level | '')[] = ['', ...(supported ?? []).filter(level => level !== persistent)];
@@ -168,8 +166,6 @@ export function ComposerEffortOptions<Level extends string>({
   const { name, label, hint } = composerEffortCopy(levels[Math.round(position)]!, isEn);
   const [persistentLabel, persistentHint] = text.effortLevels.persistent;
   const persistentTip = useHoverTooltip({ disabled: !persistent });
-  const switchModel = `${text.switchModel} · ${modelLabel}`;
-  const Chevron = modelListOpen ? ChevronDown : ChevronUp;
   const commit = (level: Level | '') => {
     setDrag(null);
     if (level === value) return;
@@ -179,12 +175,11 @@ export function ComposerEffortOptions<Level extends string>({
 
   return (
     <div className="ah-effort-picker" style={style} data-level={current} data-persistent={Boolean(persistent)}>
-      <button type="button" className="ah-effort-model" onClick={onOpenModel} aria-expanded={modelListOpen}
-        aria-label={`${switchModel} · ${continuous ? persistentLabel : label}`}
-        aria-description={continuous ? persistentHint : undefined}>
-        <strong className="ah-effort-level" key={current}>{continuous ? `${persistentLabel} · ${persistentHint}` : label}</strong>
-        <span><span>{modelLabel}</span><Chevron size={14} aria-hidden="true" /></span>
-      </button>
+      <div className="ah-effort-summary">
+        <span>{name}</span>
+        <strong className="ah-effort-level" key={current}>{continuous ? persistentLabel : label}</strong>
+      </div>
+      {continuous && <div className="ah-effort-hint">{persistentHint}</div>}
       {last > 0 || persistent ? (
         <div className="ah-effort-strip" data-dragging={drag !== null}>
           <div className="ah-effort-track" aria-hidden="true">
@@ -229,7 +224,7 @@ export function ComposerEffortOptions<Level extends string>({
             </>
           )}
         </div>
-      ) : <div className="ah-effort-fixed">{supported ? text.effortFixed : text.effortMissing}</div>}
+      ) : <div className="ah-effort-hint">{supported ? text.effortFixed : text.effortMissing}</div>}
     </div>
   );
 }

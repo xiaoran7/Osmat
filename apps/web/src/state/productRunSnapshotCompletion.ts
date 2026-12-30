@@ -1,113 +1,94 @@
 /**
- * Osmat — Pure Structural Snapshot Completion Inspector (`productRunSnapshotCompletion.ts`).
- * Compares a canonical session snapshot against pre-run tree state without relying on client/server clocks.
+ * Osmat — Pure Structural Snapshot Completion Classifier for Disconnected Runs (`productRunSnapshotCompletion.ts`).
+ * Compares a canonical server session snapshot against pre-run tree state without relying on cross-clock timestamps.
  * Author: Tanner
  */
 import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
 import { getSessionActiveBranchEntries } from './productSessionTree';
 
-export type SnapshotRunCompletionStatus = 'none' | 'completed' | 'error';
+export type SnapshotRunCompletionStatus = 'completed' | 'error' | 'incomplete';
 
-export interface SnapshotCompletionBaseline {
-  preRunEntryIds?: ReadonlySet<string>;
+export interface SnapshotRunCompletionContext {
+  preRunEntryIds: ReadonlySet<string>;
+  preRunActiveLeafId?: string | null;
   userEntry?: SessionTreeEntry;
   adoptedUserEntryId?: string;
-  activeLeafId?: string | null;
 }
 
-export interface SnapshotCompletionCheckParams extends SnapshotCompletionBaseline {
-  canonical: PersistentChatSession;
-}
-
-export interface SnapshotCompletionResult {
+export interface SnapshotRunCompletionResult {
   status: SnapshotRunCompletionStatus;
   assistantEntry?: SessionTreeEntry;
 }
 
-export function hasSnapshotCompletionBaseline(baseline: SnapshotCompletionBaseline): boolean {
-  return (
-    baseline.preRunEntryIds !== undefined
-    || baseline.userEntry !== undefined
-    || Boolean(baseline.adoptedUserEntryId)
-    || baseline.activeLeafId !== undefined
+/**
+ * Finds the canonical server-persisted user entry corresponding to a submitted run,
+ * preferring the adopted `run_start.userEntryId` and falling back to structural matching
+ * beyond `preRunEntryIds` for older gateways that do not emit `userEntryId`.
+ */
+export function findCanonicalPersistedUserEntry(params: {
+  entries: readonly SessionTreeEntry[];
+  userEntry: SessionTreeEntry;
+  adoptedUserEntryId?: string;
+  preRunEntryIds: ReadonlySet<string>;
+}): SessionTreeEntry | undefined {
+  const { entries, userEntry, adoptedUserEntryId, preRunEntryIds } = params;
+  if (adoptedUserEntryId) {
+    const byAdopted = entries.find((e) => e.id === adoptedUserEntryId);
+    if (byAdopted) return byAdopted;
+  }
+  const byClientId = entries.find((e) => e.id === userEntry.id);
+  if (byClientId) return byClientId;
+  const expectedParentId = userEntry.parentId ?? null;
+  const expectedContent = userEntry.content ?? '';
+  return entries.find(
+    (e) =>
+      !preRunEntryIds.has(e.id) &&
+      e.kind === 'user' &&
+      (e.parentId ?? null) === expectedParentId &&
+      (e.content ?? '') === expectedContent,
   );
 }
 
-function findUserAnchorIndex(
-  activeBranch: readonly SessionTreeEntry[],
-  userEntry: SessionTreeEntry | undefined,
-  adoptedUserEntryId: string | undefined,
-  preRunEntryIds: ReadonlySet<string> | undefined,
-): number {
-  if (adoptedUserEntryId) {
-    return activeBranch.findIndex((e) => e.id === adoptedUserEntryId);
-  }
-  if (!userEntry) return -1;
-  const directIdx = activeBranch.findIndex((e) => e.id === userEntry.id);
-  if (directIdx >= 0) return directIdx;
-  const expectedParentId = userEntry.parentId ?? null;
-  const expectedContent = userEntry.content ?? '';
-  for (let i = activeBranch.length - 1; i >= 0; i -= 1) {
-    const entry = activeBranch[i]!;
-    if (
-      (!preRunEntryIds || !preRunEntryIds.has(entry.id))
-      && entry.kind === 'user'
-      && (entry.parentId ?? null) === expectedParentId
-      && (entry.content ?? '') === expectedContent
-    ) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function resolveTailStartIndex(
-  activeBranch: readonly SessionTreeEntry[],
-  params: SnapshotCompletionBaseline,
-): number {
-  const { preRunEntryIds, userEntry, adoptedUserEntryId, activeLeafId } = params;
-  if (adoptedUserEntryId || userEntry) {
-    const userIdx = findUserAnchorIndex(activeBranch, userEntry, adoptedUserEntryId, preRunEntryIds);
-    return userIdx >= 0 ? userIdx + 1 : -1;
-  }
-  if (activeLeafId) {
-    const leafIdx = activeBranch.findIndex((e) => e.id === activeLeafId);
-    if (leafIdx >= 0) return leafIdx + 1;
-  }
-  if (preRunEntryIds) {
-    if (preRunEntryIds.size === 0) return 0;
-    for (let i = activeBranch.length - 1; i >= 0; i -= 1) {
-      if (preRunEntryIds.has(activeBranch[i]!.id)) return i + 1;
-    }
-    return activeLeafId ? -1 : 0;
-  }
-  return -1;
-}
-
 /**
- * Verifies structurally whether the canonical session snapshot contains a newly completed
- * assistant reply on the active branch after the pre-run baseline.
+ * Inspects a canonical session snapshot after a non-terminal SSE disconnect to determine
+ * whether the server already persisted a terminal assistant reply on the active branch.
  */
-export function inspectCanonicalSnapshotCompletion(
-  params: SnapshotCompletionCheckParams,
-): SnapshotCompletionResult {
-  if (!hasSnapshotCompletionBaseline(params)) return { status: 'none' };
-  const activeBranch = getSessionActiveBranchEntries(params.canonical.entries, params.canonical.activeLeafId);
-  if (activeBranch.length === 0) return { status: 'none' };
-
-  const startIdx = resolveTailStartIndex(activeBranch, params);
-  if (startIdx < 0 || startIdx >= activeBranch.length) return { status: 'none' };
-  const tail = activeBranch.slice(startIdx);
-  if ((params.adoptedUserEntryId || params.userEntry) && tail.some(entry => entry.kind === 'user')) {
-    return { status: 'none' };
+export function inspectCanonicalSnapshotRunCompletion(
+  canonical: PersistentChatSession | null | undefined,
+  ctx?: SnapshotRunCompletionContext,
+): SnapshotRunCompletionResult {
+  if (!canonical || canonical.entries.length === 0 || !ctx) {
+    return { status: 'incomplete' };
   }
-
-  const newEntries = params.preRunEntryIds
-    ? tail.filter((entry) => !params.preRunEntryIds!.has(entry.id))
-    : tail;
-  const lastNew = newEntries.at(-1);
-  if (!lastNew || lastNew.kind !== 'assistant') return { status: 'none' };
-  if (lastNew.isError) return { status: 'error', assistantEntry: lastNew };
-  if (Array.isArray(lastNew.toolCalls) && lastNew.toolCalls.length > 0) return { status: 'none' };
-  return { status: 'completed', assistantEntry: lastNew };
+  const activeBranch = getSessionActiveBranchEntries(canonical.entries, canonical.activeLeafId);
+  if (activeBranch.length === 0) {
+    return { status: 'incomplete' };
+  }
+  const leaf = activeBranch[activeBranch.length - 1]!;
+  if (leaf.kind !== 'assistant') {
+    return { status: 'incomplete' };
+  }
+  if (ctx.preRunEntryIds.has(leaf.id)) {
+    return { status: 'incomplete' };
+  }
+  if (ctx.preRunActiveLeafId && leaf.id === ctx.preRunActiveLeafId) {
+    return { status: 'incomplete' };
+  }
+  if (!leaf.isError && leaf.toolCalls && leaf.toolCalls.length > 0) {
+    return { status: 'incomplete' };
+  }
+  if (ctx.adoptedUserEntryId || ctx.userEntry) {
+    const expectedUserId = ctx.adoptedUserEntryId || (ctx.userEntry && findCanonicalPersistedUserEntry({
+      entries: activeBranch,
+      userEntry: ctx.userEntry,
+      preRunEntryIds: ctx.preRunEntryIds,
+    })?.id);
+    if (!expectedUserId || activeBranch.findLast(entry => entry.kind === 'user')?.id !== expectedUserId) {
+      return { status: 'incomplete' };
+    }
+  }
+  if (leaf.isError) {
+    return { status: 'error', assistantEntry: leaf };
+  }
+  return { status: 'completed', assistantEntry: leaf };
 }

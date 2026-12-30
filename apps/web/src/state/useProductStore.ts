@@ -197,7 +197,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
 
   const {
     selectSessionAbortRef, hydratedSessionLruRef, paginationBySession,
-    loadHistory, loadFullHistory, loadOlderHistory, resetPagination, captureRunPage,
+    loadHistory, loadFullHistory, loadOlderHistory, markSessionHistoryComplete, resetPagination, captureRunPage,
   } = useProductSessionPagination({
     sessionsRef, setSessions, activeSessionIdRef, selectSessionSeqRef, gatewayScopeSeqRef,
     deletedSessionIdsRef, streamingRunRef, getLiveEntries: () => liveEntriesRef.current, setHistory,
@@ -608,14 +608,17 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     onOpenModelSettings: openModelSettings,
     refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, gatewayScopeSeqRef, activeRunSettledRef,
-    deletedSessionIdsRef, sendPromptRef, commandsRef, suggestedReplies: options?.suggestedReplies,
+    deletedSessionIdsRef, sendPromptRef, commandsRef, markSessionHistoryComplete, suggestedReplies: options?.suggestedReplies,
   });
 
-  const { resetCompareRun, ...compareActions } = useCompareRunActions({
+  const { resetCompareRun, reconcileCompareModels, ...compareActions } = useCompareRunActions({
     connectionMode, models, selectedWorkspacePath, selectedAgentId, strengthProfile, selectedModelId, harnessMode, executionPlane, effortLevel,
     quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments, setActivePageState, setSessions, setActiveSessionId, pushToast,
     activeSessionIdRef, sessionsRef, streamingRunRef, startingRunRef, runEpochRef, deletedSessionIdsRef, commandsRef,
   });
+  useEffect(() => {
+    if (models.length > 0) reconcileCompareModels(models);
+  }, [models, reconcileCompareModels]);
 
   const applyGatewaySwitch = useCallback((url: string, persistStorage: boolean) => {
     gatewayScopeSeqRef.current += 1;

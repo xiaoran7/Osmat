@@ -157,6 +157,7 @@ const DOTNET_IO_MUTATION_RE =
 
 const DOTNET_IO_WRITER_TYPE_RE = /^(?:system\.)?io\.(?:streamwriter|filestream|fileinfo|directoryinfo)$/i;
 const CMD_SWITCH_RE = /^\/(?:[a-z](?::[^\s]*)?|-[a-z])$/i;
+const ROBOCOPY_SWITCH_RE = /^\/[a-z0-9][a-z0-9+-]*(?::[^\s]*)?$/i;
 const WINDOWS_ENV_VAR_RE = /%[^%\s]+%/;
 
 function makeWinMutation(rule: string, targets: ShellToken[], unparseable?: string): MutationExtraction {
@@ -231,7 +232,11 @@ interface ParsedPsArgs {
   hasVariableFlag: boolean;
 }
 
-function parsePowerShellArgs(args: readonly ShellToken[]): ParsedPsArgs {
+function matchesPsParamPrefix(rawKey: string, full: string, minLen: number): boolean {
+  return rawKey.length >= minLen && full.startsWith(rawKey);
+}
+
+function parsePowerShellArgs(args: readonly ShellToken[], allowShortFilePath = false): ParsedPsArgs {
   const pos: ShellToken[] = [];
   const paths: ShellToken[] = [];
   let destination: ShellToken | undefined;
@@ -265,16 +270,20 @@ function parsePowerShellArgs(args: readonly ShellToken[]): ParsedPsArgs {
         return i + 1 < args.length ? args[++i]! : undefined;
       };
 
-      if (rawKey === '-path' || rawKey === '-literalpath' || rawKey === '-filepath') {
+      if (
+        rawKey === '-path' ||
+        matchesPsParamPrefix(rawKey, '-literalpath', 4) ||
+        matchesPsParamPrefix(rawKey, '-filepath', allowShortFilePath ? 2 : 5)
+      ) {
         const val = takeVal();
         if (val) paths.push(val);
         continue;
       }
-      if (rawKey === '-destination' || rawKey === '-destinationpath') {
+      if (matchesPsParamPrefix(rawKey, '-destinationpath', 5)) {
         destination = takeVal();
         continue;
       }
-      if (rawKey === '-newname') {
+      if (matchesPsParamPrefix(rawKey, '-newname', 4)) {
         newName = takeVal();
         continue;
       }
@@ -282,12 +291,12 @@ function parsePowerShellArgs(args: readonly ShellToken[]): ParsedPsArgs {
         name = takeVal();
         continue;
       }
-      if (rawKey === '-outfile') {
+      if (matchesPsParamPrefix(rawKey, '-outfile', 5)) {
         hasOutFileFlag = true;
         outFile = takeVal();
         continue;
       }
-      if (rawKey === '-variable') {
+      if (matchesPsParamPrefix(rawKey, '-variable', 4)) {
         hasVariableFlag = true;
         takeVal();
         continue;
@@ -333,17 +342,15 @@ export function extractWindowsCdTarget(cmd: string, args: readonly ShellToken[])
 
 export function hasPowerShellNamedPathParam(args: readonly ShellToken[]): boolean {
   return args.some((t) => {
-    if (t.quoted) return false;
-    const low = t.value.toLowerCase();
+    if (t.quoted || !t.value.startsWith('-') || t.value.length <= 1) return false;
+    const sepIdx = t.value.search(/[:=]/);
+    const rawKey = (sepIdx >= 0 ? t.value.slice(0, sepIdx) : t.value).toLowerCase();
     return (
-      low === '-path' ||
-      low.startsWith('-path:') ||
-      low === '-literalpath' ||
-      low.startsWith('-literalpath:') ||
-      low === '-destination' ||
-      low.startsWith('-destination:') ||
-      low === '-name' ||
-      low.startsWith('-name:')
+      rawKey === '-path' ||
+      rawKey === '-name' ||
+      matchesPsParamPrefix(rawKey, '-literalpath', 4) ||
+      matchesPsParamPrefix(rawKey, '-filepath', 5) ||
+      matchesPsParamPrefix(rawKey, '-destinationpath', 5)
     );
   });
 }
@@ -451,16 +458,31 @@ function inspectPowerShellInterpreter(cmd: string, args: readonly ShellToken[]):
 
 function inspectCmdInterpreter(args: readonly ShellToken[]): MutationExtraction {
   for (let i = 0; i < args.length; i += 1) {
-    const low = args[i]!.value.toLowerCase();
-    if (!args[i]!.quoted && (low === '/c' || low === '/k' || low === '/r')) {
-      const rest = args.slice(i + 1);
-      if (rest.length === 0) return makeWinMutation('inline_cmd', [], 'cmd /c missing command argument.');
+    const tok = args[i]!;
+    const low = tok.value.toLowerCase();
+    if (low.startsWith('/c') || low.startsWith('/k') || low.startsWith('/r')) {
+      const suffix = tok.value.slice(2);
+      const trailing = args.slice(i + 1);
+      const rest: ShellToken[] =
+        suffix.length > 0
+          ? [
+              {
+                value: suffix,
+                quoted: tok.quoted,
+                dynamic: tok.dynamic || WINDOWS_ENV_VAR_RE.test(suffix),
+                hasGlob: tok.hasGlob || /[*?[]/.test(suffix),
+              },
+              ...trailing,
+            ]
+          : trailing;
+      if (rest.length === 0 || (rest.length === 1 && !rest[0]!.value.trim())) {
+        return makeWinMutation('inline_cmd', [], 'cmd /c missing command argument.');
+      }
+      if (isDynamicScriptToken(rest[0]!)) {
+        return makeWinMutation('inline_cmd', [], 'cmd /c uses dynamic command expansion.');
+      }
       if (rest.length === 1) {
-        const scriptTok = rest[0]!;
-        if (isDynamicScriptToken(scriptTok)) {
-          return makeWinMutation('inline_cmd', [], 'cmd /c uses dynamic command expansion.');
-        }
-        return { mutating: false, rule: 'inline_cmd', targets: [], nestedScript: scriptTok.value };
+        return { mutating: false, rule: 'inline_cmd', targets: [], nestedScript: rest[0]!.value };
       }
       return { mutating: false, rule: 'inline_cmd', targets: [], nestedScript: joinTokensAsScript(rest) };
     }
@@ -492,7 +514,7 @@ export function inspectWindowsCommandMutation(
   }
 
   if (cmd === 'tee-object') {
-    const parsed = parsePowerShellArgs(args);
+    const parsed = parsePowerShellArgs(args, true);
     const rawTargets = parsed.paths.length > 0 ? parsed.paths : parsed.pos.length > 0 ? [parsed.pos[0]!] : [];
     if (rawTargets.length === 0 && parsed.hasVariableFlag && !viaXargs) return NO_MUTATION;
     const targets = splitCommaTargets(rawTargets).filter((t) => {
@@ -601,13 +623,36 @@ export function inspectWindowsCommandMutation(
     return makeWinMutation(`cmd_${cmd}`, pos, pos.length === 0 || viaXargs ? `${cmd} has dynamic or missing target paths.` : undefined);
   }
 
-  if (cmd === 'copy' || cmd === 'xcopy' || cmd === 'robocopy') {
+  if (cmd === 'copy' || cmd === 'xcopy') {
     const pos = parseCmdArgs(args);
-    const dest = pos.length >= 2 ? [pos[cmd === 'robocopy' ? 1 : pos.length - 1]!] : [];
+    const dest = pos.length >= 2 ? [pos[pos.length - 1]!] : [];
     return makeWinMutation(
       `cmd_${cmd}`,
       dest,
       dest.length === 0 || viaXargs ? `${cmd} has dynamic or incomplete destination path.` : undefined,
+    );
+  }
+
+  if (cmd === 'robocopy') {
+    const pos: ShellToken[] = [];
+    let movesSource = false;
+    for (const tok of args) {
+      if (!tok.quoted && ROBOCOPY_SWITCH_RE.test(tok.value)) {
+        const low = tok.value.toLowerCase();
+        if (low === '/mov' || low === '/move') movesSource = true;
+        continue;
+      }
+      pos.push(tok);
+    }
+    const targets = pos.length >= 2 ? (movesSource ? [pos[0]!, pos[1]!] : [pos[1]!]) : [];
+    return makeWinMutation(
+      'cmd_robocopy',
+      targets,
+      targets.length === 0 || viaXargs
+        ? movesSource
+          ? 'robocopy has dynamic or incomplete source/destination paths.'
+          : 'robocopy has dynamic or incomplete destination path.'
+        : undefined,
     );
   }
 

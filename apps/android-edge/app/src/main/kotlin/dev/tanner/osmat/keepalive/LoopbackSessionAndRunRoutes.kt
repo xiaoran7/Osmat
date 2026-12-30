@@ -92,6 +92,7 @@ internal class LoopbackSessionAndRunRoutes(
                     ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
                     ?.distinct()
                     .orEmpty()
+                val parsedGen = PhoneWireGenerationParams.parseOrRespond(body, respond) ?: return true
                 val saved = try {
                     configStore.createSessionIfAbsent(
                         SecureConfigStore.StoredSessionRecord(
@@ -103,7 +104,7 @@ internal class LoopbackSessionAndRunRoutes(
                             executionPlane = body["executionPlane"].strOrNull()?.trim()?.ifEmpty { "phone-direct-api" } ?: "phone-direct-api",
                             strengthProfile = body["strengthProfile"].strOrNull()?.trim().orEmpty(),
                             effort = body["effort"].strOrNull()?.trim().orEmpty(),
-                            allowedTools = allowedToolsList,
+                            allowedTools = allowedToolsList, generationParams = parsedGen.value,
                         ),
                     )
                 } catch (err: SessionCapacityExceededException) {
@@ -267,6 +268,7 @@ internal class LoopbackSessionAndRunRoutes(
                     val allowedToolsList = body["allowedTools"].arrOrNull()
                         ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
                         ?.distinct()
+                    val parsedGen = PhoneWireGenerationParams.parseOrRespond(body, respond) ?: return true
                     val groupIdPatch = when {
                         !body.containsKey("groupId") -> null
                         body["groupId"] is JsonNull -> ""
@@ -286,6 +288,8 @@ internal class LoopbackSessionAndRunRoutes(
                             effort = body["effort"].strOrNull()?.trim(),
                             todos = todosList,
                             allowedTools = allowedToolsList,
+                            generationParams = parsedGen.value,
+                            updateGenerationParams = parsedGen.hasField,
                         )
                     } catch (err: SessionCapacityExceededException) {
                         respondSessionCapacityExceeded(respond, err)
@@ -463,7 +467,7 @@ internal class LoopbackSessionAndRunRoutes(
                 }
                 if (sub.replayGap) {
                     sub.unsubscribe()
-                    respond(410, buildReplayGapErrorJson(runId, afterSeq, sub))
+                    respond(410, LoopbackHttpCodec.buildReplayGapErrorJson(runId, afterSeq, sub))
                     return true
                 }
                 sock.soTimeout = 0
@@ -502,14 +506,18 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"invalid_images"}""")
                     return true
                 }
-                val text = (body["message"].strOrNull() ?: body["text"].strOrNull()).orEmpty().trim()
-                    .ifEmpty { if (images.isNotEmpty()) "请分析附带的图片。" else "" }
+                val documents = PhoneWireDocuments.parseOrRespond(body, respond) ?: return true
+                val rawText = (body["message"].strOrNull() ?: body["text"].strOrNull()).orEmpty()
+                val text = PhoneWireDocuments.resolveDefaultPrompt(rawText, images.isNotEmpty(), documents.isNotEmpty())
                 if (text.isEmpty()) {
                     respond(400, """{"ok":false,"error":"message_required"}""")
                     return true
                 }
                 val steerId = body["steerId"].strOrNull()?.takeIf { it.length in 1..128 }
-                val (status, count) = runRegistry.enqueueSteer(runId, PhoneDirectWireClient.AgentMessage.User(text, images, steerId = steerId))
+                val (status, count) = runRegistry.enqueueSteer(
+                    runId,
+                    PhoneDirectWireClient.AgentMessage.User(text, images, steerId = steerId, documents = documents),
+                )
                 when (status) {
                     AndroidRunRegistry.SteerStatus.FULL -> respond(409, """{"ok":false,"error":"queue_full"}""")
                     AndroidRunRegistry.SteerStatus.CLOSED -> respond(409, """{"ok":false,"error":"steer_closed"}""")
@@ -542,8 +550,14 @@ internal class LoopbackSessionAndRunRoutes(
             respond(400, """{"ok":false,"error":"invalid_images"}""")
             return
         }
-        val rawPrompt = body["prompt"].strOrNull()?.trim().orEmpty()
-        val effectivePrompt = rawPrompt.ifEmpty { if (images.isNotEmpty()) "请分析附带的图片。" else "" }
+        val documents = PhoneWireDocuments.parseOrRespond(body, respond) ?: return
+        val parsedGen = PhoneWireGenerationParams.parseOrRespond(body, respond) ?: return
+        val topLevelGen = if (!parsedGen.hasField) PhoneWireGenerationParams.extractTopLevel(body) else null
+        val effectivePrompt = PhoneWireDocuments.resolveDefaultPrompt(
+            body["prompt"].strOrNull().orEmpty(),
+            images.isNotEmpty(),
+            documents.isNotEmpty(),
+        )
         if (effectivePrompt.isEmpty()) {
             respond(400, """{"ok":false,"error":"prompt_required"}""")
             return
@@ -582,16 +596,17 @@ internal class LoopbackSessionAndRunRoutes(
             modelId = modelId,
             persistModel = body["persistModel"].boolOrNull() != false,
             supportsImageInput = body["supportsImageInput"].boolOrNull() != false,
-            maxTurns = maxTurns,
-            images = images,
+            supportsPdfInput = body["supportsPdfInput"].boolOrNull() != false,
+            maxTurns = maxTurns, images = images, documents = documents,
             harnessMode = harnessMode,
             contextWindow = contextWindow,
             thresholdPct = policy?.get("thresholdPct").intOrNull()?.takeIf { it == 0 || it in 10..100 } ?: 78,
             keepRecentTurns = policy?.get("keepRecentTurns").intOrNull()?.takeIf { it in 1..20 } ?: 2,
-            permissionPolicy = permissionPolicy,
-            effort = effort,
-            truncateBeforeEntryId = truncateBeforeEntryId,
-            enableApprovals = enableApprovals,
+            permissionPolicy = permissionPolicy, effort = effort,
+            generationParams = if (parsedGen.hasField) parsedGen.value else topLevelGen,
+            hasExplicitGenerationParams = parsedGen.hasField || topLevelGen != null,
+            modelMaxOutputTokens = PhoneWireGenerationParams.parseModelMaxOutputTokens(body),
+            truncateBeforeEntryId = truncateBeforeEntryId, enableApprovals = enableApprovals,
         )
 
         val runId = runRegistry.startDetachedRun(
@@ -647,7 +662,7 @@ internal class LoopbackSessionAndRunRoutes(
         }
         if (sub.replayGap) {
             sub.unsubscribe()
-            respond(410, buildReplayGapErrorJson(runId, 0L, sub))
+            respond(410, LoopbackHttpCodec.buildReplayGapErrorJson(runId, 0L, sub))
             return
         }
         sock.soTimeout = 0
@@ -759,25 +774,6 @@ internal class LoopbackSessionAndRunRoutes(
             sub.unsubscribe()
         }
     }
-
-    private fun buildReplayGapErrorJson(
-        runId: String,
-        afterSeq: Long,
-        sub: AndroidRunRegistry.SubscriptionResult,
-    ): String = buildJsonObject {
-        put("ok", false)
-        put("error", "replay_gap")
-        put("resyncRequired", true)
-        put("runId", runId)
-        put("afterSeq", afterSeq)
-        sub.oldestRetainedSeq?.let { put("oldestRetainedSeq", it) }
-        put("latestSeq", sub.latestSeq)
-        put("finished", sub.finished)
-        put(
-            "message",
-            "Requested cursor $afterSeq was evicted from run replay buffer; resync session state.",
-        )
-    }.toString()
 
     private fun isTerminalEvent(event: String): Boolean = event == "run_done" || event == "run_error"
 

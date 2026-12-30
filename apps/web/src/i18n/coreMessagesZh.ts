@@ -135,7 +135,6 @@ export const CORE_MESSAGES_ZH = {
   tierOmo: '稳健护栏',
   tierOmoDesc: '分步校验与读写保护，适合轻量模型',
   defaultModel: '默认模型',
-  switchModel: '切换模型',
   effortLabel: '思考强度',
   effortMissing: '暂时没有可选档位，可以切换模型试试',
   effortFixed: '当前模型不支持调整思考强度',

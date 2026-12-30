@@ -114,6 +114,16 @@ export async function buildConfigBackupBundle(
     presetId: p.presetId,
     baseUrl: redactUrlSecrets(p.baseUrl, includeSecrets),
     apiKey: redactSecretValue(p.apiKey, includeSecrets),
+    ...(Array.isArray(p.apiKeys) && p.apiKeys.length > 0
+      ? {
+          apiKeys: p.apiKeys.map((entry) => ({
+            id: entry.id,
+            label: entry.label,
+            key: redactSecretValue(entry.key, includeSecrets),
+            enabled: entry.enabled,
+          })),
+        }
+      : {}),
     defaultModelId: p.defaultModelId,
     ...(p.updatedAt ? { updatedAt: p.updatedAt } : {}),
   }));

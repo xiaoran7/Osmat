@@ -75,11 +75,11 @@ internal object AndroidCrossDeviceResponseSupport {
         val initial = buildPayload(err.message)
         if (initial.length <= MAX_PAYLOAD_CHARS) return initial
         val budget = (MAX_PAYLOAD_CHARS - buildPayload("").length).coerceAtLeast(0)
-        var trimmed = err.message.take(budget)
+        var trimmed = trimTrailingHighSurrogate(err.message.take(budget))
         var candidate = buildPayload(trimmed)
         while (candidate.length > MAX_PAYLOAD_CHARS && trimmed.isNotEmpty()) {
             val excess = candidate.length - MAX_PAYLOAD_CHARS
-            trimmed = trimmed.dropLast(maxOf(1, excess))
+            trimmed = trimTrailingHighSurrogate(trimmed.dropLast(maxOf(1, excess)))
             candidate = buildPayload(trimmed)
         }
         return if (candidate.length <= MAX_PAYLOAD_CHARS) {
@@ -88,9 +88,9 @@ internal object AndroidCrossDeviceResponseSupport {
             buildJsonObject {
                 put("ok", false)
                 put("status", err.status)
-                put("code", err.code.take(256))
-                put("error", err.error.take(256))
-                put("message", err.message.take(1_000))
+                put("code", trimTrailingHighSurrogate(err.code.take(256)))
+                put("error", trimTrailingHighSurrogate(err.error.take(256)))
+                put("message", trimTrailingHighSurrogate(err.message.take(1_000)))
             }.toString()
         }
     }
@@ -176,12 +176,12 @@ internal object AndroidCrossDeviceResponseSupport {
                 val overhead = render(emptyMap).length
                 val remaining = maxChars - overhead
                 if (remaining > 0) {
-                    var preview = value.content.take(remaining)
+                    var preview = trimTrailingHighSurrogate(value.content.take(remaining))
                     candidateMap[key] = JsonPrimitive(preview)
                     var bounded = render(candidateMap)
                     while (bounded.length > maxChars && preview.isNotEmpty()) {
                         val excess = bounded.length - maxChars
-                        preview = preview.dropLast(maxOf(1, excess))
+                        preview = trimTrailingHighSurrogate(preview.dropLast(maxOf(1, excess)))
                         candidateMap[key] = JsonPrimitive(preview)
                         bounded = render(candidateMap)
                     }
@@ -207,11 +207,11 @@ internal object AndroidCrossDeviceResponseSupport {
         val initial = build(rawBody, truncated = false)
         if (initial.length <= maxChars) return initial
         val budget = (maxChars - build("", truncated = true).length).coerceAtLeast(0)
-        var preview = rawBody.take(budget)
+        var preview = trimTrailingHighSurrogate(rawBody.take(budget))
         var candidate = build(preview, truncated = true)
         while (candidate.length > maxChars && preview.isNotEmpty()) {
             val excess = candidate.length - maxChars
-            preview = preview.dropLast(maxOf(1, excess))
+            preview = trimTrailingHighSurrogate(preview.dropLast(maxOf(1, excess)))
             candidate = build(preview, truncated = true)
         }
         return if (candidate.length <= maxChars) {
@@ -223,4 +223,7 @@ internal object AndroidCrossDeviceResponseSupport {
             }.toString()
         }
     }
+
+    private fun trimTrailingHighSurrogate(value: String): String =
+        if (value.isNotEmpty() && value.last().isHighSurrogate()) value.dropLast(1) else value
 }

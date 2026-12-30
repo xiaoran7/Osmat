@@ -342,9 +342,20 @@ export function resolveEffectiveGenerationParams(
     : undefined;
 }
 
+export interface WireApiKeyFailureInfo {
+  apiKey: string;
+  statusCode: number;
+  retryAfterMs?: number;
+  quotaExhausted?: boolean;
+}
+
 export interface WireTurnRequest {
   endpointBase: string;
   apiKey: string;
+  /** Optional ordered candidate keys for round-robin rotation and HTTP 401/429 failover. */
+  apiKeyPool?: readonly string[];
+  /** Optional callback invoked when a candidate key fails with HTTP 401 or 429 before first delta. */
+  onApiKeyFailure?: (info: WireApiKeyFailureInfo) => void;
   sessionId: string;
   model: ModelDescriptor;
   protocolOverride?: WireProtocol;
