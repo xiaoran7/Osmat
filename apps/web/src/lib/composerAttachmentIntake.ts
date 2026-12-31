@@ -66,7 +66,8 @@ const TEXT_ATTACHMENT_EXT_RE =
 export function isTextAttachment(file: File): boolean {
   return file.type.startsWith('text/') ||
     /json|xml|javascript|typescript|yaml|x-sh|x-python/i.test(file.type) ||
-    TEXT_ATTACHMENT_EXT_RE.test(file.name);
+    TEXT_ATTACHMENT_EXT_RE.test(file.name) ||
+    /^(?:Dockerfile|Makefile)$/i.test(file.name);
 }
 
 export function bytesToBase64(bytes: Uint8Array): string {

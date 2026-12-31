@@ -29,6 +29,30 @@ function createTrackedPngFile(name: string, sizeBytes: number): { file: File; ge
 }
 
 describe('Composer attachment intake — pre-read budget, mixed warnings, and clipboard fallback', () => {
+  it('quotes Dockerfile and Makefile without text MIME while rejecting unrelated binary names', async () => {
+    const addQuote = vi.fn();
+    const pushToast = vi.fn();
+    await attachFilesToComposerQuotes(
+      [
+        new File(['FROM alpine'], 'Dockerfile'),
+        new File(['all:\n\techo ok'], 'Makefile', { type: 'application/octet-stream' }),
+        new File(['FROM scratch'], 'build.Dockerfile'),
+        new File(['\0'], 'myDockerfile'),
+        new File(['\0'], 'Makefile.bin'),
+        new File(['\0'], 'archive'),
+      ],
+      { addQuote, pushToast, attachedImages: [], addImageAttachments: vi.fn() },
+      true,
+    );
+
+    expect(addQuote.mock.calls).toEqual([
+      ['Dockerfile', 'FROM alpine'],
+      ['Makefile', 'all:\n\techo ok'],
+      ['build.Dockerfile', 'FROM scratch'],
+    ]);
+    expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('Unsupported binary file'));
+  });
+
   it('short-circuits remote 4x4 MiB image batch before reading overflowing files', async () => {
     const fourMiB = 4 * 1024 * 1024;
     const tracked = [1, 2, 3, 4].map((idx) => createTrackedPngFile(`photo-${idx}.png`, fourMiB));

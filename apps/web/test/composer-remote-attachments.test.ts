@@ -257,6 +257,15 @@ describe('AgentHubComposer remote attachment stable IDs and MIME inference', () 
     expect(state.map((a) => a.name)).toEqual(['replacement.png']);
   });
 
+  it.each([
+    ['DOCKERFILE', 'application/octet-stream', 'FROM alpine'],
+    ['makefile', '', 'all:\n\techo ok'],
+  ])('encodes small %s attachments as UTF-8', async (name, type, data) => {
+    vi.stubGlobal('FileReader', MockFileReader);
+    const payload = await readFileAsRemoteAttachment(new File([data], name, { type }));
+    expect(payload).toEqual({ name, media_type: 'application/octet-stream', encoding: 'utf8', data });
+  });
+
   it('infers raster image MIME types for empty-MIME files in readFileAsRemoteAttachment', async () => {
     vi.stubGlobal('FileReader', MockFileReader);
 
