@@ -8,6 +8,14 @@
 :root[data-desktop-host="true"] .remote-sidebar {
   padding-top: 8px;
 }
+:root[data-desktop-host="true"] :is(.osmat-stage-pane, .remote-welcome) {
+  animation: none;
+}
+:root[data-desktop-host="true"] .product-toast {
+  animation: none;
+  background: var(--cds-surface-popover);
+  backdrop-filter: none;
+}
 :root[data-desktop-host="true"] .remote-sidebar-header {
   min-height: 40px;
 }

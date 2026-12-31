@@ -24,6 +24,13 @@ export interface OptimisticPrompt {
   createdUnseeded?: boolean | undefined;
 }
 
+export interface OptimisticUserItemLike {
+  kind: string;
+  id?: string | undefined;
+  text?: string | undefined;
+  images?: MessageImage[] | undefined;
+}
+
 export interface OptimisticSettlementOptions {
   /** Whether the initial session detail + history fetch has completed. */
   seeded?: boolean | undefined;
@@ -31,6 +38,15 @@ export interface OptimisticSettlementOptions {
   commands?: readonly RemoteCommandRecord[] | undefined;
   /** Currently rendered transcript item IDs (e.g. unanswered `client_cmd_id`). */
   renderedItemIds?: ReadonlySet<string> | undefined;
+  /** Whether the session is currently idle (not executing a turn). */
+  sessionIdle?: boolean | undefined;
+}
+
+export interface RebaseOptimisticPromptsOptions {
+  commands?: readonly RemoteCommandRecord[] | undefined;
+  renderedItemIds?: ReadonlySet<string> | undefined;
+  userItems?: ReadonlyArray<OptimisticUserItemLike> | undefined;
+  sessionIdle?: boolean | undefined;
 }
 
 /** Past this an unconfirmed prompt is a ghost, not a pending send. */
@@ -53,19 +69,25 @@ export function nextOptimisticPromptNeeded(
   return Math.max(head, behindQueue);
 }
 
+function normalizeOptimisticText(text?: string): string {
+  return (text ?? "").trim().replace(/\s+/g, " ");
+}
+
 function hasCommandObservedPrompt(
-  promptId: string,
+  prompt: OptimisticPrompt,
   commands?: readonly RemoteCommandRecord[],
   renderedItemIds?: ReadonlySet<string>,
+  userItems?: ReadonlyArray<OptimisticUserItemLike>,
+  options?: { seeded?: boolean | undefined; sessionIdle?: boolean | undefined },
 ): boolean {
   if (
-    renderedItemIds?.has(promptId) ||
-    renderedItemIds?.has(`pending:${promptId}`)
+    renderedItemIds?.has(prompt.id) ||
+    renderedItemIds?.has(`pending:${prompt.id}`)
   ) {
     return true;
   }
   if (!commands || commands.length === 0) return false;
-  const match = commands.find((c) => c.command.client_cmd_id === promptId);
+  const match = commands.find((c) => c.command.client_cmd_id === prompt.id);
   if (!match) return false;
   if (match.receipt !== null && match.receipt.status !== "accepted") {
     return true;
@@ -77,35 +99,78 @@ function hasCommandObservedPrompt(
   if (acceptedTurnId && renderedItemIds?.has(`user:${acceptedTurnId}`)) {
     return true;
   }
+  if (
+    prompt.createdUnseeded &&
+    options?.seeded === true &&
+    options?.sessionIdle === true &&
+    match.receipt?.status === "accepted" &&
+    userItems &&
+    userItems.length > 0
+  ) {
+    const expectedText = normalizeOptimisticText(prompt.text);
+    const expectedImageCount = prompt.images?.length ?? 0;
+    if (expectedText.length > 0 || expectedImageCount > 0) {
+      let userRows = 0;
+      for (const item of userItems) {
+        if (item.kind !== "user") continue;
+        userRows += 1;
+        if (
+          userRows >= prompt.neededUserRows &&
+          normalizeOptimisticText(item.text) === expectedText &&
+          (item.images?.length ?? 0) === expectedImageCount
+        ) {
+          return true;
+        }
+      }
+    }
+  }
   return false;
 }
 
 export function rebaseOptimisticPromptsAfterSeed(
   prompts: OptimisticPrompt[],
   seededUserRowCount: number,
+  options?: RebaseOptimisticPromptsOptions,
 ): OptimisticPrompt[] {
   let changed = false;
   let unseededOffset = 0;
-  const next = prompts.map((prompt) => {
-    if (!prompt.createdUnseeded) return prompt;
+  const next: OptimisticPrompt[] = [];
+  for (const prompt of prompts) {
+    if (!prompt.createdUnseeded) {
+      next.push(prompt);
+      continue;
+    }
+    if (
+      options &&
+      hasCommandObservedPrompt(
+        prompt,
+        options.commands,
+        options.renderedItemIds,
+        options.userItems,
+        { seeded: true, sessionIdle: options.sessionIdle },
+      )
+    ) {
+      changed = true;
+      continue;
+    }
     unseededOffset += 1;
     const rebasedNeeded = Math.max(
       prompt.neededUserRows,
       seededUserRowCount + unseededOffset,
     );
     changed = true;
-    return {
+    next.push({
       ...prompt,
       neededUserRows: rebasedNeeded,
       createdUnseeded: false,
-    };
-  });
+    });
+  }
   return changed ? next : prompts;
 }
 
 export function pendingOptimisticPrompts(
   prompts: OptimisticPrompt[],
-  userItems: Array<{ kind: string }>,
+  userItems: ReadonlyArray<OptimisticUserItemLike>,
   options?: OptimisticSettlementOptions,
 ): OptimisticPrompt[] {
   const seeded = options?.seeded ?? true;
@@ -113,9 +178,11 @@ export function pendingOptimisticPrompts(
   return prompts.filter((prompt) => {
     if (
       hasCommandObservedPrompt(
-        prompt.id,
+        prompt,
         options?.commands,
         options?.renderedItemIds,
+        userItems,
+        { seeded, sessionIdle: options?.sessionIdle },
       )
     ) {
       return false;
@@ -129,7 +196,7 @@ export function pendingOptimisticPrompts(
 
 export function pruneOptimisticPrompts(
   prompts: OptimisticPrompt[],
-  userItems: Array<{ kind: string }>,
+  userItems: ReadonlyArray<OptimisticUserItemLike>,
   now: number,
   options?: OptimisticSettlementOptions,
 ): { visible: OptimisticPrompt[]; kept: OptimisticPrompt[] } {
