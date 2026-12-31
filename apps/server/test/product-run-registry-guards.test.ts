@@ -278,6 +278,44 @@ describe('ProductRunRegistry controller-identity guards and immutable replay', (
     }
   });
 
+  it('bounds replay bytes without dropping live output or hiding a gap after finishing', () => {
+    const registry = new ProductRunRegistry();
+    const ctrl = registry.registerRun('bytes', 'child');
+    const live = vi.fn();
+    registry.subscribeRun(ctrl.runId, 0, live);
+    const push = (delta: string) => registry.pushRunEvent(ctrl.runId, {
+      type: 'text_delta', sessionId: ctrl.sessionId, turn: 1, delta,
+    }, ctrl);
+    for (let index = 0; index < 12; index++) push('图'.repeat(32 * 1024));
+    expect(ctrl.bufferedBytes).toBeLessThanOrEqual(1024 * 1024);
+    expect(ctrl.maxEvictedSeq).toBeGreaterThan(0);
+    const watermark = ctrl.maxEvictedSeq;
+    const contiguous = registry.subscribeRun(ctrl.runId, watermark, () => {});
+    expect(contiguous.replayGap).toBe(false);
+    expect(contiguous.replay[0]?.seq).toBe(watermark + 1);
+    const oversized = push('x'.repeat(2 * 1024 * 1024));
+    expect(ctrl.events).toHaveLength(0);
+    expect(registry.subscribeRun(ctrl.runId, oversized - 1, () => {}).replayGap).toBe(true);
+    for (let index = 0; index < 6; index++) push('x'.repeat(64 * 1024));
+    registry.pushRunEvent(ctrl.runId, { type: 'run_error', sessionId: 'child', turn: 1, message: 'stopped' });
+    registry.finishRun(ctrl.runId, ctrl);
+    expect(live).toHaveBeenCalledTimes(20);
+    expect(ctrl.bufferedBytes).toBeLessThanOrEqual(256 * 1024);
+    const finished = registry.subscribeRun(ctrl.runId, oversized, () => {});
+    expect(finished).toMatchObject({ found: true, finished: true, replayGap: true });
+    expect(finished.replay.at(-1)?.event.type).toBe('run_error');
+    const lone = registry.registerRun('lone', 'child');
+    registry.pushRunEvent('lone', { type: 'text_delta', sessionId: 'child', turn: 1, delta: 'x'.repeat(300_000) });
+    registry.finishRun('lone');
+    expect(lone.bufferedBytes).toBe(0);
+    expect(registry.subscribeRun('lone', 0, live).replayGap).toBe(true);
+    const error = registry.registerRun('error', 'child');
+    registry.pushRunEvent('error', { type: 'run_error', sessionId: 'child', turn: 1, message: 'x'.repeat(1_100_000) });
+    registry.finishRun('error');
+    expect(error.bufferedBytes).toBeLessThanOrEqual(256 * 1024);
+    expect(error.events.at(-1)?.event).toMatchObject({ message: expect.stringContaining('[truncated]') });
+  });
+
   it('evicts oldest delta events before lifecycle events when exceeding 1024 buffered frames', () => {
     const registry = new ProductRunRegistry();
     const ctrl = registry.registerRun('run_evict_deltas', 'sess_evict');
@@ -753,7 +791,7 @@ describe('ProductRunRegistry controller-identity guards and immutable replay', (
       expect(sseText).toContain('alpha-live-chunk');
       expect(sseText).not.toContain('sess_beta_http');
     } finally {
-      await srv.close();
+      await srv.shutdown();
       rmSync(dataDir, { recursive: true, force: true });
       rmSync(workspaceDir, { recursive: true, force: true });
     }

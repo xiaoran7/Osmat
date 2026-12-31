@@ -14,7 +14,7 @@ import { deriveBranchPreview, hasTodoWriteEntries, resolveBranchTodos, truncateS
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
-  SessionContextSummary, SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
+  SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
 import {
@@ -49,8 +49,9 @@ import {
 } from './product-store-io.js';
 import { DiskSkillSynchronizer, computeEnabledSkillsDigest, type SkillPromptCacheOptions } from './skill-sync.js';
 import { applySessionAppendMutation, deriveIncrementalAppendPreview } from './session-append-helpers.js';
+import { SessionHistoryCache } from './session-history-cache.js';
 import {
-  buildSessionPageFromFull, hasSessionBranches, isActiveLinearTail, tryBuildColdSessionPage,
+  buildSessionPageFromFull, hasSessionBranches, isActiveLinearTail, prepareLinearSummary, tryBuildColdSessionPage,
   type SessionPageOptions, type SessionPageResult,
 } from './session-page-helpers.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -63,8 +64,6 @@ export type {
 };
 
 const MAX_CHECKPOINTS = 100;
-const MAX_HOT_SESSIONS = 32;
-const HOT_SESSION_IDLE_MS = 60_000;
 
 export class ProductStore {
   readonly dataDir: string | null;
@@ -79,10 +78,9 @@ export class ProductStore {
   private readonly defaultAgentHubBaseUrl: string;
   private sqlite: ProductSqliteEngine | null = null;
   private readonly sessionMeta = new Map<string, SessionSummaryRow>();
-  private readonly hotSessions = new Map<string, PersistentChatSession>();
-  private readonly idleTimers = new Map<string, NodeJS.Timeout>();
-  private readonly pageSummaries = new Map<string, SessionContextSummary>();
-  private readonly sessionEntryIndex = new Map<string, Map<string, number>>();
+  private readonly history = new SessionHistoryCache(
+    id => Boolean(this.getActiveRun(id)), () => Boolean(this.sqlite?.hasPendingWrites),
+  );
   private readonly sessionEpochs = new Map<string, number>();
   private readonly sessionRevisions = new Map<string, number>();
   private checkpointsMeta: FileCheckpointRecord[] = [];
@@ -140,7 +138,7 @@ export class ProductStore {
             : resolveBranchTodos(entries, s.activeLeafId, []),
         };
         this.sessionMeta.set(s.sessionId, sessionToSummaryRow(normalized));
-        this.hotSessions.set(s.sessionId, normalized);
+        this.history.sessions.set(s.sessionId, normalized);
       }
       for (const rec of loadPersistedCheckpoints(this.dataDir, MAX_CHECKPOINTS)) {
         const meta = stripCheckpointBlobs(rec);
@@ -151,7 +149,7 @@ export class ProductStore {
         }
       }
       this.writer = new ProductStoreAsyncWriter(this.dataDir, {
-        getSession: (id) => this.hotSessions.get(id),
+        getSession: (id) => this.history.sessions.get(id),
         getCheckpoint: (id) => ((this.checkpointsMetaById.get(id) as PersistedCheckpointRecord | undefined)?.blobCorrupt ? undefined : this.materializeCheckpoint(id)),
         getAllCheckpoints: () => this.checkpointsMeta,
         getSettings: () => this.settings,
@@ -226,7 +224,7 @@ export class ProductStore {
   private bumpSessionRevision(id: string): void {
     this.bumpRevision();
     this.sessionRevisions.set(id, this.revision);
-    this.pageSummaries.delete(id);
+    this.history.summaries.delete(id);
   }
 
   getSessionEpoch(sessionId: string): number {
@@ -251,7 +249,7 @@ export class ProductStore {
       current.add(cleanTool);
       meta.allowedTools = Array.from(current);
       meta.updatedAt = new Date().toISOString();
-      const hot = this.hotSessions.get(cleanId);
+      const hot = this.history.sessions.get(cleanId);
       if (hot) Object.assign(hot, { allowedTools: [...meta.allowedTools], updatedAt: meta.updatedAt });
       if (this.sqlite) this.sqlite.scheduleUpdateAllowedTools(cleanId, meta.allowedTools, meta.updatedAt);
       else this.writer?.markSessionDirty(cleanId);
@@ -260,35 +258,36 @@ export class ProductStore {
     return [...(meta.allowedTools ?? [])];
   }
 
-  private evictHotSession(id: string): void {
-    clearTimeout(this.idleTimers.get(id));
-    this.idleTimers.delete(id);
-    this.hotSessions.delete(id);
-    this.sessionEntryIndex.delete(id);
-    this.pageSummaries.delete(id);
+  getSessionAllowedTools(id: string): string[] {
+    return [...(this.sessionMeta.get(id.trim())?.allowedTools ?? [])];
   }
 
-  private touchHotSession(session: PersistentChatSession): void {
+  private saveLinearSummary(session: PersistentChatSession, meta: SessionSummaryRow): void {
+    if (!this.sqlite || this.history.summaries.has(session.sessionId)) return;
+    const summary = prepareLinearSummary(session, meta, this.history.indexes.get(session.sessionId));
+    if (!summary) return;
+    this.history.summaries.set(session.sessionId, summary);
+    this.sqlite.savePageSummary(meta, summary);
+  }
+
+  private replaceHistory(session: PersistentChatSession, meta: SessionSummaryRow): void {
     const id = session.sessionId;
-    this.hotSessions.delete(id);
-    this.hotSessions.set(id, session);
-    if (!this.sqlite) return;
-    if (this.hotSessions.size > MAX_HOT_SESSIONS) this.evictHotSession(this.hotSessions.keys().next().value!);
-    const timer = this.idleTimers.get(id);
-    if (timer) timer.refresh();
-    else {
-      const expiry = setTimeout(() => {
-        if (this.sqlite?.hasPendingWrites || this.getActiveRun(id)) expiry.refresh();
-        else this.evictHotSession(id);
-      }, HOT_SESSION_IDLE_MS);
-      this.idleTimers.set(id, expiry.unref());
+    this.history.evict(id);
+    this.bumpSessionRevision(id);
+    if (this.sqlite) {
+      this.history.touch(session);
+      this.sqlite.scheduleCreateSession(session);
+      this.saveLinearSummary(session, meta);
+    } else {
+      this.history.sessions.set(id, session);
+      this.writer?.markSessionDirty(id);
     }
   }
 
   private getOrLoadSessionRef(cleanId: string): PersistentChatSession | undefined {
-    const hot = this.hotSessions.get(cleanId);
+    const hot = this.history.sessions.get(cleanId);
     if (hot) {
-      if (this.sqlite) this.touchHotSession(hot);
+      if (this.sqlite) this.history.touch(hot);
       return hot;
     }
     const meta = this.sessionMeta.get(cleanId);
@@ -298,7 +297,7 @@ export class ProductStore {
     meta.lastPreview = isActiveLinearTail(full, meta)
       ? deriveIncrementalAppendPreview('', entries)
       : deriveBranchPreview(entries, full.activeLeafId);
-    this.touchHotSession(full);
+    this.history.touch(full);
     return full;
   }
 
@@ -362,8 +361,8 @@ export class ProductStore {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
-    const cold = !this.hotSessions.has(cleanId) && (opts?.limit !== undefined || opts?.tail) ? this.sqlite : null;
-    const cached = cold ? cold.loadPageSummary(meta) : this.pageSummaries.get(cleanId);
+    const cold = !this.history.sessions.has(cleanId) && (opts?.limit !== undefined || opts?.tail) ? this.sqlite : null;
+    const cached = cold ? cold.loadPageSummary(meta) : this.history.summaries.get(cleanId);
     let page = cold ? tryBuildColdSessionPage(cold, meta, opts, cached) : undefined;
     if (!page) {
       const full = this.getOrLoadSessionRef(cleanId);
@@ -372,7 +371,7 @@ export class ProductStore {
       page = buildSessionPageFromFull(full, opts, meta, cached && { ...cached });
     }
     if (!cached && page.contextSummary && page.session.entries.length < meta.entryCount) {
-      if (!cold) this.pageSummaries.set(cleanId, { ...page.contextSummary });
+      if (!cold) this.history.summaries.set(cleanId, { ...page.contextSummary });
       this.sqlite?.savePageSummary(meta, page.contextSummary);
     }
     return page;
@@ -383,7 +382,7 @@ export class ProductStore {
     const clean = query.trim();
     if (!clean) return [];
     if (this.sqlite) return this.sqlite.searchSessions(clean, limit, offset, options);
-    return searchHotSessionsInMemory(this.hotSessions.values(), clean, limit, offset, options);
+    return searchHotSessionsInMemory(this.history.sessions.values(), clean, limit, offset, options);
   }
 
   /** Zero-copy scalar accessor for hot paths that only inspect session workspace/metadata. */
@@ -420,12 +419,9 @@ export class ProductStore {
     if (session.entries.length > 0) {
       session.todos = resolveBranchTodos(session.entries, session.activeLeafId, session.todos);
     }
-    this.sessionMeta.set(session.sessionId, sessionToSummaryRow(session));
-    this.touchHotSession(session);
-    this.sessionEntryIndex.delete(session.sessionId);
-    this.bumpSessionRevision(session.sessionId);
-    if (this.sqlite) this.sqlite.scheduleCreateSession(session);
-    else this.writer?.markSessionDirty(session.sessionId);
+    const meta = sessionToSummaryRow(session);
+    this.sessionMeta.set(session.sessionId, meta);
+    this.replaceHistory(session, meta);
     return cloneSession(session);
   }
 
@@ -435,7 +431,7 @@ export class ProductStore {
     if (!meta) return undefined;
     const prevLeafId = meta.activeLeafId;
     const summary = options?.summary && patch.activeLeafId === undefined;
-    const full = summary && this.sqlite ? this.hotSessions.get(cleanId) : this.getOrLoadSessionRef(cleanId);
+    const full = summary && this.sqlite ? this.history.sessions.get(cleanId) : this.getOrLoadSessionRef(cleanId);
     if (full) assertValidPatchActiveLeafId(full.entries, patch.activeLeafId);
     const { changed, invalidateCache } = applySessionMetaPatch(meta, patch, full);
     if (full && meta.activeLeafId !== prevLeafId) {
@@ -459,7 +455,7 @@ export class ProductStore {
     if (!meta || (expectedEpoch !== undefined && this.getSessionEpoch(cleanId) !== expectedEpoch)) return;
     meta.todos = todos.map((t) => ({ ...t }));
     meta.updatedAt = new Date().toISOString();
-    const hot = this.hotSessions.get(cleanId);
+    const hot = this.history.sessions.get(cleanId);
     if (hot) {
       hot.todos = meta.todos;
       hot.updatedAt = meta.updatedAt;
@@ -486,10 +482,11 @@ export class ProductStore {
     if (!existing || !meta) return false;
 
     const now = new Date().toISOString();
-    const deltaRows = applySessionAppendMutation(existing, meta, this.sessionEntryIndex, incomingEntries, todos, preserveActiveLeaf, now);
+    const { deltaRows, byteDelta } = applySessionAppendMutation(existing, meta, this.history.indexes, incomingEntries, todos, preserveActiveLeaf, now);
     this.bumpSessionRevision(cleanId);
 
     if (this.sqlite) {
+      this.history.resize(cleanId, byteDelta);
       this.sqlite.scheduleAppendEntries(cleanId, deltaRows, {
         updatedAt: now,
         entryCount: meta.entryCount,
@@ -498,6 +495,7 @@ export class ProductStore {
         activeLeafId: meta.activeLeafId,
         hasBranches: meta.hasBranches,
       });
+      if (deltaRows.length >= meta.entryCount) this.saveLinearSummary(existing, meta);
     } else {
       this.writer?.markSessionDirty(cleanId);
     }
@@ -506,7 +504,7 @@ export class ProductStore {
 
   appendSessionEntries(id: string, incomingEntries: SessionTreeEntry[], todos?: TodoChecklistItem[]): PersistentChatSession | undefined {
     if (!this.appendSessionEntriesFast(id, incomingEntries, todos)) return undefined;
-    const found = this.hotSessions.get(id.trim());
+    const found = this.history.sessions.get(id.trim());
     return found ? cloneSession(found) : undefined;
   }
 
@@ -544,7 +542,6 @@ export class ProductStore {
       delete meta.activeLeafId;
     }
     if (hadTodoWrites) syncBranchTodosToSessionAndMeta(existing, meta, []);
-    this.sessionEntryIndex.delete(cleanId);
     const now = new Date().toISOString();
     existing.updatedAt = now;
     meta.updatedAt = now;
@@ -552,9 +549,7 @@ export class ProductStore {
     meta.hasBranches = hasSessionBranches(existing.entries);
     meta.lastPreview = deriveBranchPreview(existing.entries, existing.activeLeafId);
     this.promptCache.invalidate(cleanId);
-    this.bumpSessionRevision(cleanId);
-    if (this.sqlite) this.sqlite.scheduleCreateSession(cloneSession(existing));
-    else this.writer?.markSessionDirty(cleanId);
+    this.replaceHistory(existing, meta);
     return cloneSession(existing);
   }
 
@@ -564,7 +559,7 @@ export class ProductStore {
     this.runRegistry.abortSessionRun(cleanId);
     const deleted = this.sessionMeta.delete(cleanId);
     if (deleted) {
-      this.evictHotSession(cleanId);
+      this.history.evict(cleanId);
       this.sessionEpochs.delete(cleanId);
       this.sessionRevisions.delete(cleanId);
       const onRemoved = !this.sqlite ? (cpId: string) => this.writer?.markCheckpointDeleted(cpId) : undefined;
@@ -730,7 +725,12 @@ export class ProductStore {
   }
 
   finishRun(runId: string, expectedCtrl?: ActiveRunController): void {
-    this.runRegistry.finishRun(runId, expectedCtrl);
+    const id = this.runRegistry.finishRun(runId, expectedCtrl);
+    if (!id || !this.sqlite) return;
+    const full = this.history.sessions.get(id);
+    const meta = this.sessionMeta.get(id);
+    if (full && meta && !this.getActiveRun(id)) this.saveLinearSummary(full, meta);
+    this.history.trim();
   }
 
   getActiveRun(runIdOrSessionId: string): ActiveRunController | undefined {
@@ -788,8 +788,7 @@ export class ProductStore {
   }
 
   close(): void {
-    for (const timer of this.idleTimers.values()) clearTimeout(timer);
-    this.idleTimers.clear();
+    this.history.close();
     this.dreams.close();
     this.sqlite?.close();
   }
