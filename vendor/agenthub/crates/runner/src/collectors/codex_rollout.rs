@@ -4,7 +4,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{OnceLock, RwLock},
+    sync::{Arc, OnceLock, RwLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -76,7 +76,8 @@ fn incremental_cache() -> &'static RwLock<IncrementalCache> {
     CACHE.get_or_init(|| RwLock::new(BoundedLruCache::new(16)))
 }
 
-type RolloutFileIndexCache = Option<(Instant, PathBuf, HashMap<String, PathBuf>)>;
+type RolloutFileIndex = Arc<HashMap<String, PathBuf>>;
+type RolloutFileIndexCache = Option<(Instant, PathBuf, RolloutFileIndex)>;
 
 fn rollout_file_index_cache() -> &'static RwLock<RolloutFileIndexCache> {
     static CACHE: OnceLock<RwLock<RolloutFileIndexCache>> = OnceLock::new();
@@ -164,13 +165,13 @@ fn collect_rollout_dir(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 
 /// Scans `sessions/` and `archived_sessions/` under `codex_root` for `.jsonl` and `.jsonl.zst`
 /// rollouts, preferring plain `.jsonl` over a `.zst` twin and newest files when multiple segments exist.
-pub(crate) fn discover_codex_rollout_index(codex_root: &Path) -> HashMap<String, PathBuf> {
+pub(crate) fn discover_codex_rollout_index(codex_root: &Path) -> RolloutFileIndex {
     if let Ok(guard) = rollout_file_index_cache().read()
         && let Some((cached_at, ref cached_root, ref map)) = *guard
         && cached_root == codex_root
         && cached_at.elapsed() < ROLLOUT_INDEX_TTL
     {
-        return map.clone();
+        return Arc::clone(map);
     }
 
     let mut files = Vec::new();
@@ -221,9 +222,9 @@ pub(crate) fn discover_codex_rollout_index(codex_root: &Path) -> HashMap<String,
         }
     }
 
-    let out: HashMap<String, PathBuf> = by_id.into_iter().map(|(k, (_, _, p))| (k, p)).collect();
+    let out: RolloutFileIndex = Arc::new(by_id.into_iter().map(|(k, (_, _, p))| (k, p)).collect());
     if let Ok(mut guard) = rollout_file_index_cache().write() {
-        *guard = Some((Instant::now(), codex_root.to_path_buf(), out.clone()));
+        *guard = Some((Instant::now(), codex_root.to_path_buf(), Arc::clone(&out)));
     }
     out
 }

@@ -523,3 +523,217 @@ test("groupConversationItems reuses exact same-reference lineage arrays without 
     assert.equal(nextGroups[0], initialGroups[idx]!.groups[0]);
   }
 });
+
+function makeQuestionEvent(
+  cursor: number,
+  questionId: string,
+  hubSessionId = "hub-1",
+): RemoteEvent {
+  return {
+    cursor,
+    runner_id: "r1",
+    payload: {
+      type: "event",
+      event: {
+        kind: "question_requested",
+        question: {
+          question_id: questionId,
+          hub_session_id: hubSessionId,
+          host_generation: "gen-1",
+          turn_id: "turn-1",
+          prompt: `Question ${questionId}?`,
+        },
+      },
+    },
+  };
+}
+
+test("pendingApprovals and pendingQuestions clear on turn/completed with binding: null and preserve cross-session isolation", () => {
+  const hubA = "hub-null-binding-a";
+  const hubB = "hub-null-binding-b";
+  const base: RemoteEvent[] = [
+    makeApprovalEvent(1, "apr-a", hubA),
+    makeQuestionEvent(2, "q-a", hubA),
+    makeApprovalEvent(3, "apr-b", hubB),
+    makeQuestionEvent(4, "q-b", hubB),
+  ];
+
+  // Cross-session null-binding turn/completed for hubB must not clear hubA
+  const completeB: RemoteEvent = {
+    cursor: 5,
+    runner_id: "r1",
+    payload: {
+      type: "event",
+      event: {
+        kind: "turn/completed",
+        hub_session_id: hubB,
+        binding: null,
+      },
+    },
+  };
+  const afterB = [...base, completeB];
+  assert.equal(pendingApprovals(afterB, hubB).length, 0);
+  assert.equal(pendingQuestions(afterB, hubB).length, 0);
+  assert.equal(pendingApprovals(afterB, hubA).length, 1);
+  assert.equal(pendingQuestions(afterB, hubA).length, 1);
+
+  // Envelope hub_session_id fallback when native.binding is null and native.hub_session_id is omitted
+  const completeAEnvelope: RemoteEvent = {
+    cursor: 6,
+    runner_id: "r1",
+    hub_session_id: hubA,
+    payload: {
+      type: "event",
+      event: {
+        kind: "turn/completed",
+        binding: null,
+      },
+    },
+  };
+  const afterA = [...afterB, completeAEnvelope];
+  assert.equal(pendingApprovals(afterA, hubA).length, 0);
+  assert.equal(pendingQuestions(afterA, hubA).length, 0);
+});
+
+test("pendingApprovals and pendingQuestions clear only on accepted non-replay detach_session receipts for the matching session", () => {
+  const hubA = "hub-detach-a";
+  const hubB = "hub-detach-b";
+  const base: RemoteEvent[] = [
+    makeApprovalEvent(1, "apr-a", hubA),
+    makeQuestionEvent(2, "q-a", hubA),
+    makeApprovalEvent(3, "apr-b", hubB),
+    makeQuestionEvent(4, "q-b", hubB),
+  ];
+
+  // Replay detach receipt, rejected detach receipt, non-detached accepted receipt, and cross-session detach receipt must all be ignored for hubA
+  const ignoredEvents: RemoteEvent[] = [
+    {
+      cursor: 5,
+      runner_id: "r1",
+      payload: {
+        type: "receipt",
+        receipt_replay: true,
+        receipt: {
+          client_cmd_id: "cmd-replay",
+          hub_session_id: hubA,
+          status: "accepted",
+          result: { detached: true },
+        },
+      },
+    },
+    {
+      cursor: 6,
+      runner_id: "r1",
+      payload: {
+        type: "receipt",
+        receipt: {
+          client_cmd_id: "cmd-rejected",
+          hub_session_id: hubA,
+          status: "rejected",
+          result: { detached: true },
+        },
+      },
+    },
+    {
+      cursor: 7,
+      runner_id: "r1",
+      payload: {
+        type: "receipt",
+        receipt: {
+          client_cmd_id: "cmd-not-detached",
+          hub_session_id: hubA,
+          status: "accepted",
+          result: { detached: false },
+        },
+      },
+    },
+    {
+      cursor: 8,
+      runner_id: "r1",
+      payload: {
+        type: "receipt",
+        receipt: {
+          client_cmd_id: "cmd-detach-b",
+          hub_session_id: hubB,
+          status: "accepted",
+          result: { detached: true },
+        },
+      },
+    },
+  ];
+  const afterIgnored = [...base, ...ignoredEvents];
+  assert.equal(pendingApprovals(afterIgnored, hubA).length, 1);
+  assert.equal(pendingQuestions(afterIgnored, hubA).length, 1);
+  assert.equal(pendingApprovals(afterIgnored, hubB).length, 0);
+  assert.equal(pendingQuestions(afterIgnored, hubB).length, 0);
+
+  // Accepted non-replay detach receipt matching via envelope.hub_session_id fallback clears hubA
+  const detachA: RemoteEvent = {
+    cursor: 9,
+    runner_id: "r1",
+    hub_session_id: hubA,
+    payload: {
+      type: "receipt",
+      receipt: {
+        client_cmd_id: "cmd-detach-a",
+        status: "accepted",
+        result: { detached: true },
+      },
+    },
+  };
+  const afterDetachA = [...afterIgnored, detachA];
+  assert.equal(pendingApprovals(afterDetachA, hubA).length, 0);
+  assert.equal(pendingQuestions(afterDetachA, hubA).length, 0);
+});
+
+test("trimSupersededEvents retains accepted non-replay detach receipts past index 64 so cleared prompts do not resurrect", () => {
+  const hub = "hub-trim-detach";
+  const events: RemoteEvent[] = [
+    makeApprovalEvent(1, "apr-trim", hub),
+    makeQuestionEvent(2, "q-trim", hub),
+    {
+      cursor: 3,
+      runner_id: "r1",
+      payload: {
+        type: "receipt",
+        receipt_replay: true,
+        receipt: {
+          client_cmd_id: "cmd-replay-detach",
+          hub_session_id: hub,
+          status: "accepted",
+          result: { detached: true },
+        },
+      },
+    },
+    {
+      cursor: 4,
+      runner_id: "r1",
+      payload: {
+        type: "receipt",
+        receipt: {
+          client_cmd_id: "cmd-live-detach",
+          hub_session_id: hub,
+          status: "accepted",
+          result: { detached: true },
+        },
+      },
+    },
+  ];
+  for (let c = 5; c <= 70; c++) {
+    events.push(makeDeltaEvent(c, "a-old", "x"));
+  }
+  events.push(
+    makeSnapshotEvent(71, [
+      { id: "h-1", kind: "message", role: "user", text: "from snapshot" },
+    ]),
+  );
+
+  const trimmed = trimSupersededEvents(events);
+  // approval_requested (1), question_requested (2), accepted non-replay detach receipt (4), and snapshot (71) are retained; replay detach (3) and deltas are trimmed
+  assert.deepEqual(
+    trimmed.map((e) => e.cursor),
+    [1, 2, 4, 71],
+  );
+  assert.equal(pendingApprovals(trimmed, hub).length, 0);
+  assert.equal(pendingQuestions(trimmed, hub).length, 0);
+});
