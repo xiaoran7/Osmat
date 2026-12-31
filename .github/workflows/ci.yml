@@ -83,8 +83,10 @@ jobs:
           node-version: '24'
           cache: npm
 
-      - name: Test merge queue planner
-        run: node scripts/plan-merge-queue.mjs --self-test
+      - name: Test merge queue planner and local preview
+        run: |
+          node scripts/plan-merge-queue.mjs --self-test
+          node scripts/preview-queue-changelog.mjs --self-test
 
       - name: Install dependencies
         run: npm ci

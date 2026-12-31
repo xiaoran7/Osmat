@@ -5,7 +5,8 @@ const APPROVERS = (process.env.QUEUE_APPROVERS ?? '').toLowerCase().split(',').m
 const LABEL = 'queue:ready';
 const MAX_FILES = 300;
 const MAX_BATCH = 5;
-const CHANGELOG = pathKey(process.env.QUEUE_CHANGELOG ?? 'CHANGELOG.md');
+const LOG_PATH = process.env.QUEUE_CHANGELOG ?? 'CHANGELOG.md';
+const CHANGELOG = pathKey(LOG_PATH);
 const SHA = /^[0-9a-f]{40}$/i;
 const validSha = v => typeof v === 'string' && SHA.test(v);
 const validNumber = v => Number.isSafeInteger(v) && v > 0;
@@ -18,8 +19,9 @@ function candidateReason(pr) {
   if (!pr || !validNumber(pr.number)) return 'invalid PR number';
   if (pr.state !== 'open' || pr.draft !== false || !hasReadyLabel(pr)) return 'not open, non-draft, and queue:ready';
   if (pr.base?.ref !== BRANCH || !validSha(pr.base.sha)) return 'wrong or unknown base';
+  if (pr.head?.ref?.toLowerCase().startsWith('integration/')) return 'integration PRs cannot re-enter the queue';
   if (!validSha(pr.head?.sha)) return 'invalid head SHA';
-  if (pr.mergeable !== true) return pr.mergeable === false ? 'GitHub reports conflict' : 'mergeability pending; retry';
+  if (typeof pr.mergeable !== 'boolean') return 'mergeability pending; retry';
   if (!Number.isInteger(pr.changed_files) || pr.changed_files < 1 || pr.changed_files > MAX_FILES)
     return 'changed-file count outside planner bounds';
   return null;
@@ -34,6 +36,7 @@ function pathKey(p) {
 
 function changedPaths(files, expected) {
   if (!Array.isArray(files) || files.length !== expected) return null;
+  if (new Set(files.map(file => file?.filename)).size !== expected) return null;
   const paths = new Set();
   for (const f of files) {
     const current = pathKey(f?.filename);
@@ -48,23 +51,46 @@ function changedPaths(files, expected) {
   return [...paths].sort();
 }
 
-function overlaps(a, b) {
-  return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
+function sourceOverlap(left, right) {
+  return left === right ? left !== CHANGELOG : left.startsWith(right + '/') || right.startsWith(left + '/');
+}
+
+function additiveLog(files) {
+  const edits = files.filter(file => pathKey(file.filename) === CHANGELOG || pathKey(file.previous_filename) === CHANGELOG);
+  return edits.length === 1 && edits[0].filename === LOG_PATH &&
+    edits[0].status === 'modified' && !edits[0].previous_filename &&
+    validNumber(edits[0].additions) && edits[0].deletions === 0;
+}
+
+async function checkBaseChanges(api, base, head, paths) {
+  const comparison = await api(`/compare/${head}...${base}?per_page=1&page=1`);
+  const files = comparison.files;
+  const fork = comparison.merge_base_commit?.sha;
+  if (comparison.base_commit?.sha !== head || !validSha(fork) || !Array.isArray(files) || files.length >= 300)
+    return {reason: 'base diff unavailable or at GitHub file limit; inspect locally'};
+  if (fork === head) return {reason: 'head already included in base'};
+  const changed = changedPaths(files, files.length);
+  if (!changed) return {reason: 'incomplete base file metadata'};
+  const collisions = paths.filter(path => changed.some(other => sourceOverlap(path, other)));
+  if (collisions.length) return {reason: `${collisions.length} non-log path(s) overlap newer base changes; review against current base`};
+  const sharedLog = paths.includes(CHANGELOG) && changed.includes(CHANGELOG);
+  if (sharedLog && !additiveLog(files)) return {reason: 'base also edits existing changelog content; reconcile separately'};
+  return {sharedLog, oldBase: fork !== base};
 }
 
 function firstFit(candidates) {
   const groups = [];
   const pathSets = [];
   for (const pr of candidates) {
-    const sourcePaths = pr.paths.filter(p => p !== CHANGELOG);
-    let index = pathSets.findIndex((set, i) => groups[i].length < MAX_BATCH && !sourcePaths.some(p => [...set].some(q => overlaps(p, q))));
+    let index = pathSets.findIndex((paths, group) => groups[group].length < MAX_BATCH &&
+      !pr.paths.some(path => paths.some(other => sourceOverlap(path, other))));
     if (index < 0) {
       index = groups.length;
       groups.push([]);
-      pathSets.push(new Set());
+      pathSets.push([]);
     }
-    groups[index].push({number: pr.number, head: pr.head, oldBase: pr.oldBase, changelog: pr.paths.includes(CHANGELOG)});
-    for (const p of sourcePaths) pathSets[index].add(p);
+    groups[index].push({number: pr.number, head: pr.head, oldBase: pr.oldBase, sharedLog: pr.sharedLog, changelog: pr.paths.includes(CHANGELOG)});
+    pathSets[index].push(...pr.paths);
   }
   return groups;
 }
@@ -97,8 +123,9 @@ async function exactPrCi(api, number, head) {
   const result = await api(`/actions/workflows/${CI}/runs?event=pull_request&head_sha=${head}&per_page=10`);
   if (!Array.isArray(result.workflow_runs)) throw Error('Unexpected PR CI metadata');
   const latest = result.workflow_runs.find(run => run.head_sha === head && run.event === 'pull_request' &&
-    run.pull_requests?.some(pr => pr.number === number && pr.head?.sha === head && pr.base?.ref === BRANCH));
-  return !!latest && validNumber(latest.id) && latest.status === 'completed' && latest.conclusion === 'success';
+    (!run.pull_requests?.length || run.pull_requests.some(pr => pr.number === number)));
+  return !!latest && validNumber(latest.id) && latest.status === 'completed' && latest.conclusion === 'success' &&
+    !!latest.pull_requests?.some(pr => pr.number === number && pr.head?.sha === head && pr.base?.ref === BRANCH);
 }
 
 async function buildPlan(api, maxCandidates, approvers = APPROVERS) {
@@ -131,16 +158,28 @@ async function buildPlan(api, maxCandidates, approvers = APPROVERS) {
       continue;
     }
 
-    // Files endpoint is metadata plus optional patch fields; only filename,
-    // previous_filename and status are used. Never log or execute patch data.
+    if (seenHeads.has(head)) {
+      skipped.push({number, head, reason: 'duplicate head'});
+      continue;
+    }
     const files = await page(api, '/pulls/' + number + '/files', 4);
     const paths = changedPaths(files, pr.changed_files);
     if (!paths) {
       skipped.push({number, head, reason: 'incomplete or invalid file metadata'});
       continue;
     }
-    if (seenHeads.has(head)) {
-      skipped.push({number, head, reason: 'duplicate head'});
+    if (paths.some(path => path.startsWith('.github/workflows/') || path.startsWith('.github/actions/'))) {
+      skipped.push({number, head, reason: 'review CI changes separately from the batch they would validate'});
+      continue;
+    }
+    if (paths.includes(CHANGELOG) && !additiveLog(files)) {
+      skipped.push({number, head, reason: 'changelog is not additions-only; inspect separately'});
+      continue;
+    }
+    const drift = await checkBaseChanges(api, base, head, paths);
+    if (drift.reason || !pr.mergeable) {
+      const conflict = drift.sharedLog ? 'GitHub conflict; only known overlap is changelog, inspect locally' : 'GitHub reports conflict';
+      skipped.push({number, head, reason: drift.reason ?? conflict, sharedLog: drift.sharedLog});
       continue;
     }
     if (!await exactPrCi(api, number, head)) {
@@ -148,14 +187,14 @@ async function buildPlan(api, maxCandidates, approvers = APPROVERS) {
       continue;
     }
     seenHeads.add(head);
-    candidates.push({number, head, paths, fileCount: pr.changed_files});
+    candidates.push({number, head, paths, ...drift, fileCount: pr.changed_files});
   }
 
   // Final recheck catches movement of earlier candidates during the scan.
   const stable = [];
   for (const pr of candidates) {
     const current = await api('/pulls/' + pr.number);
-    if (current.number !== pr.number || candidateReason(current) || current.head?.sha !== pr.head ||
+    if (current.number !== pr.number || candidateReason(current) || !current.mergeable || current.head?.sha !== pr.head ||
         current.changed_files !== pr.fileCount) {
       skipped.push({number: pr.number, head: pr.head, reason: 'PR changed before final snapshot'});
       continue;
@@ -168,7 +207,7 @@ async function buildPlan(api, maxCandidates, approvers = APPROVERS) {
       skipped.push({number: pr.number, head: pr.head, reason: 'PR CI no longer successful'});
       continue;
     }
-    stable.push({...pr, oldBase: current.base.sha !== base});
+    stable.push({...pr, oldBase: pr.oldBase || current.base.sha !== base});
   }
   if (await getBase() !== base) throw Error('Main moved during scan; discard plan and run again');
 
@@ -186,6 +225,9 @@ async function buildPlan(api, maxCandidates, approvers = APPROVERS) {
 }
 
 function summary(plan) {
+  const preview = heads => LOG_PATH === 'CHANGELOG.md'
+    ? `Local preview (requires fetched commits): \`node scripts/preview-queue-changelog.mjs ${[plan.base, ...heads].join(' ')}\``
+    : 'Inspect the configured changelog locally.';
   const lines = [
     '# Static merge-queue plan (read-only)',
     'This is a **path-disjointness estimate**, NOT a merge-tree check, merge permission, CI result or approval.',
@@ -202,13 +244,20 @@ function summary(plan) {
   ];
   plan.groups.forEach((group, i) => {
     lines.push('### Group ' + (i + 1));
-    if (group.filter(pr => pr.changelog).length > 1)
+    const logs = group.filter(pr => pr.changelog);
+    if (logs.length > 1 || logs.some(pr => pr.sharedLog)) {
       lines.push('**HOLD:** shared changelog. Run Git preflight and reconcile entries before combined CI.');
+      lines.push(preview(logs.map(pr => pr.head)));
+    }
     group.forEach(pr => lines.push('- [#' + pr.number + '](https://github.com/' + REPO + '/pull/' + pr.number + ') @ `' + pr.head + '`' + (pr.oldBase ? ' (different base: preflight required)' : '') + (pr.changelog ? ' (CHANGELOG: inspect)' : '')));
   });
   if (!plan.groups.length) lines.push('No eligible candidates in this scan.');
   lines.push('', '### Skipped');
-  plan.skipped.forEach(pr => lines.push('- #' + pr.number + ' @ `' + (pr.head ?? 'unknown') + '`: ' + pr.reason));
+  plan.skipped.forEach(pr => {
+    const diff = pr.head ? ` [Base changes](https://github.com/${REPO}/compare/${pr.head}...${plan.base})` : '';
+    lines.push('- #' + pr.number + ' @ `' + (pr.head ?? 'unknown') + '`: ' + pr.reason + diff);
+    if (pr.sharedLog) lines.push('  ' + preview([pr.head]));
+  });
   if (!plan.skipped.length) lines.push('None.');
   lines.push('', 'Deferred by candidate cap: ' + (plan.deferred.map(n => '#' + n).join(', ') || 'none') + '.');
   lines.push('', 'Recheck heads, base, reviews, protections and exact combined tests before any separate integration decision.');
@@ -230,15 +279,21 @@ async function selfTest() {
   check(JSON.stringify(changedPaths([{filename:'new', previous_filename:'OLD', status:'renamed'}],1)) === '["new","old"]', 'rename both paths');
   check(changedPaths([{filename:'new', status:'renamed'}],1) === null, 'rename without old path fails closed');
   check(changedPaths([],1) === null, 'truncated files fail closed');
+  const repeated = {filename:'shared', status:'modified'};
+  check(changedPaths([repeated, repeated], 2) === null, 'duplicate file from moving pages');
+  const logEdit = {filename:LOG_PATH, status:'modified', additions:1, deletions:0};
+  check(additiveLog([logEdit]) && !additiveLog([{...logEdit, deletions:1}]) &&
+    !additiveLog([{...logEdit, status:'renamed', previous_filename:'notes'}]), 'log exception is additions-only');
+  check(sourceOverlap(CHANGELOG, CHANGELOG + '/nested'), 'log exception excludes directory aliases');
 
   const base = hash(999);
   const make = (number, extra={}) => ({
     number, state:'open', draft:false, labels:[{name:LABEL}],
     base:{ref:BRANCH,sha:base}, head:{sha:hash(number)}, mergeable:true, changed_files:1, ...extra
   });
-  function fixture({moveMain=false, ciConclusion='success', missingCi=false}={}) {
+  function fixture({moveMain=false, ciConclusion='success', missingCi=false, baseFiles=[], firstFiles, mergeable=true}={}) {
     const counts = new Map(); let refs = 0;
-    const all = [make(1),make(2,{base:{ref:BRANCH,sha:hash(900)}}),make(3,{draft:true}),make(4,{mergeable:null}),
+    const all = [make(1,{mergeable}),make(2,{base:{ref:BRANCH,sha:hash(900)}}),make(3,{draft:true}),make(4,{mergeable:null}),
       make(5,{labels:[]}),make(6),make(7,{head:{sha:hash(1)}}),make(8),make(9),make(10)];
     return async path => {
       if (path.startsWith('/git/ref/heads/')) return {object:{sha:moveMain && refs++ ? hash(1000) : base}};
@@ -251,11 +306,17 @@ async function selfTest() {
         return {workflow_runs:missingCi ? [] : [{id:123,head_sha:base,event:'push',head_branch:BRANCH,status:'completed',conclusion:ciConclusion}]};
       }
       if (path.startsWith('/pulls?')) return all;
+      const comparison = /^\/compare\/([0-9a-f]{40})\.\.\.([0-9a-f]{40})\?/.exec(path);
+      if (comparison && comparison[2] === base) {
+        const files = comparison[1] === hash(1) ? baseFiles : [];
+        return {base_commit:{sha:comparison[1]}, merge_base_commit:{sha:files.length ? hash(900) : base}, files};
+      }
       const reviews = /^\/pulls\/(\d+)\/reviews\?/.exec(path);
       if (reviews) return [{user:{login:'maintainer'},state:'APPROVED',commit_id:all[+reviews[1]-1].head.sha}];
       const match = /^\/pulls\/(\d+)(\/files\?.*)?$/.exec(path);
       if (!match) throw Error('unexpected fixture path');
       const n = +match[1]; const pr = all.find(p=>p.number===n);
+      if (match[2] && n === 1 && firstFiles) return firstFiles;
       if (match[2]) return n===6 ? [] : [{filename:n===2?'b':'a'+n,status:'modified'}];
       const seen = (counts.get(n) ?? 0)+1; counts.set(n,seen);
       // Simulate change during final snapshot for #8.
@@ -266,6 +327,26 @@ async function selfTest() {
   check(summary(plan).includes('different base: preflight required'), 'different base is visible');
   check((await planFor(fixture(),2)).deferred[0] === 3, 'eligible limit');
   check(!await exactPrCi(fixture(), 7, hash(1)), 'same SHA on another PR');
+  const unbound = async path => {
+    const result = await fixture()(path);
+    result.workflow_runs.unshift({...result.workflow_runs[0], status:'in_progress', pull_requests:[]});
+    return result;
+  };
+  check(!await exactPrCi(unbound, 1, hash(1)), 'unassociated new run cannot fall back to old success');
+  check(candidateReason(make(11,{head:{sha:hash(11),ref:'integration/first'}}))?.includes('integration'), 'no recursive batches');
+  const gateEdit = await planFor(fixture({firstFiles:[{filename:'notes', previous_filename:'.github/workflows/ci.yml', status:'renamed'}]}),1);
+  check(gateEdit.skipped[0].reason.includes('CI changes'), 'workflow rename stays outside the batch');
+  const newer = await planFor(fixture({baseFiles:[{filename:'other', previous_filename:'A1', status:'renamed'}]}),1);
+  check(newer.skipped[0].reason.includes('overlap newer base') && newer.groups[0][0].number === 2,
+    'base rename overlaps stale PR even with current base pointer; next candidate gets slot');
+  const incomplete = await planFor(fixture({baseFiles:Array(300).fill(repeated)}),1);
+  check(incomplete.skipped[0].reason.includes('file limit'), 'truncated comparisons cannot clear a candidate');
+  const logOnly = {firstFiles:[logEdit], baseFiles:[logEdit]};
+  const shared = await planFor(fixture(logOnly),1);
+  check(shared.groups[0][0].oldBase && summary(shared).includes('**HOLD:** shared changelog'), 'actual fork and base both add logs');
+  const conflict = await planFor(fixture({...logOnly,mergeable:false}),1);
+  check(conflict.skipped[0].reason.includes('GitHub conflict') && conflict.groups[0][0].number === 2,
+    'log overlap cannot override a GitHub conflict');
   const review = {user:{login:'maintainer'},state:'APPROVED',commit_id:hash(1)};
   for (const decisions of [[{...review,commit_id:hash(2)}],[review,{...review,state:'DISMISSED'}],
     [review,{...review,state:'CHANGES_REQUESTED'}],[{...review,user:{login:'outsider'}}]]) {
