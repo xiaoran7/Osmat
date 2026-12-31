@@ -716,7 +716,7 @@ export function assertClientReleaseBaseConfigured(options = {}) {
   } catch {
     throw new Error(`Invalid VITE_OSMAT_RELEASE_BASE from ${source}: ${value}`);
   }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+  if (url.protocol !== 'https:' || url.username || url.password || /[?#]/.test(url.href)) {
     throw new Error(`Invalid VITE_OSMAT_RELEASE_BASE from ${source}: must be https:// without credentials, query, or hash.`);
   }
   const normalized = `${url.href.replace(/\/+$/, '')}/`;

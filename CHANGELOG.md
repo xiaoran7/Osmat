@@ -478,7 +478,7 @@
 
 - Windows 桌面宿主启动内嵌 Node Hub 时无条件注入 `OSMAT_RUNNER_SUPERVISED_BY_HOST=1` 与 `OSMAT_AUTO_START_RUNNER=0`（即使启动时 `osmat-runner.exe` 缺失也由 Tauri 单一托管，防止 Node 在 `FloorJobCage` 外拉起重复 Runner）；交互式停止 `stop_osmat_runner_interactive` 在获取 `runner_op_lock` 前递增 `RUNNER_LIFECYCLE_GEN` 并唤醒看门狗，旧版 Runner 接管在启动前复检 `op_gen`，显著缩短启动/接管期停止延迟并保持 `409 EXTERNAL_RUNNER_PROTECTED` 外部 Runner 保护不变。
 - 修复桌面宿主托管（`tauri-host`）执行器启动中（`runnerStarting`）被自动绑定预检误判为 `409 RUNNER_NOT_RUNNING` 的问题，并在登录后自动绑定改用实时状态探测（`getStatus(true)`）；同时在服务端与 Web 端（含 Tauri 桌面模式）暴露 `accountBindingConfirmed` / `accountBindingMismatch`，同网关切换账号后在执行器卡片展示账号不一致提示与主操作重新绑定按钮（`forceRebind: true`）。
-
+- 打包预检和客户端拒绝含空查询或片段的更新目录。更新检查校验版本标识，比较长预发布序号时保留全部精度。
 - Windows CI 的 8 组服务端测试改为最多两个并发进程，降低临时工作树和桌面运行时同时启动时的资源压力。保留全部用例和原 15 秒单测超时。
 
 - 桌面失焦上报失败后，若已重新聚焦或切换网关，旧请求不再重试为新会话发送离线状态。

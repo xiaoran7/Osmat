@@ -48,14 +48,16 @@ export interface CheckClientReleaseOptions {
   timeoutMs?: number;
 }
 
-const VERSION_RE = /^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z.-]+)?$/;
+const VERSION_RE = /^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 function parseVersion(raw: unknown, requireV: boolean): { core: [number, number, number]; pre: string[] } {
   if (typeof raw !== 'string') throw new ClientReleaseError('release_unavailable', 'invalid_version');
   if (requireV && !raw.startsWith('v')) throw new ClientReleaseError('release_unavailable', 'invalid_version');
   const m = VERSION_RE.exec(requireV ? raw.slice(1) : raw);
   if (!m) throw new ClientReleaseError('release_unavailable', 'invalid_version');
-  return { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] ? m[4].split('.') : [] };
+  const pre = m[4]?.split('.') ?? [];
+  if (pre.some(id => /^0\d+$/.test(id))) throw new ClientReleaseError('release_unavailable', 'invalid_version');
+  return { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre };
 }
 
 function compareVersions(a: { core: [number, number, number]; pre: string[] }, b: { core: [number, number, number]; pre: string[] }): number {
@@ -69,7 +71,7 @@ function compareVersions(a: { core: [number, number, number]; pre: string[] }, b
     if (x === y) continue;
     const xn = /^\d+$/.test(x);
     const yn = /^\d+$/.test(y);
-    if (xn && yn) return Number(x) - Number(y);
+    if (xn && yn) return x.length - y.length || (x < y ? -1 : 1);
     return xn ? -1 : yn ? 1 : x < y ? -1 : 1;
   }
   return a.pre.length - b.pre.length;
@@ -84,7 +86,7 @@ function releaseBase(): string {
   } catch (cause) {
     throw new ClientReleaseError('release_unavailable', 'invalid_release_base', { cause });
   }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) {
+  if (url.protocol !== 'https:' || url.username || url.password || /[?#]/.test(url.href)) {
     throw new ClientReleaseError('release_unavailable', 'invalid_release_base');
   }
   return url.href.replace(/\/+$/, '') + '/';

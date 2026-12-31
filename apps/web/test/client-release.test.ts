@@ -62,6 +62,13 @@ describe('manual client updates', () => {
     expect(() => readRelease(manifest, 'windowsDesktop')).toThrow('invalid_release_base');
   });
 
+  it.each(['?', '#', '?#'])('rejects empty release URL delimiters (%s)', (suffix) => {
+    vi.stubEnv('VITE_OSMAT_RELEASE_BASE', 'https://updates.example.org/osmat' + suffix);
+    expect(() => readRelease(manifest, 'windowsDesktop')).toThrow('invalid_release_base');
+    vi.stubEnv('VITE_OSMAT_RELEASE_BASE', 'https://updates.example.org/osmat%3F%23');
+    expect(readRelease(manifest, 'windowsDesktop').url).toContain('/osmat%3F%23/Osmat-');
+  });
+
   it('compares numeric release components and ignores foreign download URLs', () => {
     vi.stubEnv('VITE_OSMAT_RELEASE_BASE', '');
     const desktop = readRelease(manifest, 'windowsDesktop', '2.9.9');
@@ -155,6 +162,15 @@ describe('manual client updates', () => {
       stubBrowserEnv({ userAgent: unsupportedUa });
       await expectReleaseErrorCode(() => clientTarget(), 'unsupported_target');
     }
+  });
+
+  it.each(['v2.11.8-rc.01', 'v2.11.8+foo..bar'])('rejects invalid identifiers in %s', tag => {
+    expect(() => readRelease(makeManifest(tag), 'windowsDesktop', '2.11.7')).toThrow('invalid_version');
+  });
+
+  it('compares numeric prerelease identifiers beyond safe integer precision', () => {
+    const release = makeManifest('v2.11.8-rc.9007199254740993');
+    expect(readRelease(release, 'windowsDesktop', '2.11.8-rc.9007199254740992').newer).toBe(true);
   });
 
   it('compares release and prerelease versions accurately and rejects malformed versions', async () => {

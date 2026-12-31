@@ -485,6 +485,11 @@ describe('release-sync.mjs latest.json emission and freshness checks', () => {
     expect(() => assertClientReleaseBaseConfigured({ rootDir, env: {}, allowRelative: false })).toThrow(/must be https:\/\//);
 
     // Reject non-HTTPS URLs.
+    for (const suffix of ['?', '#', '?#']) {
+      const env = { VITE_OSMAT_RELEASE_BASE: 'https://updates.example.org/osmat' + suffix };
+      expect(() => assertClientReleaseBaseConfigured({ rootDir, env })).toThrow(/without credentials, query, or hash/);
+    }
+
     writeFixtureFile(envPath, 'export VITE_OSMAT_RELEASE_BASE=http://updates.example.org/osmat # insecure\n');
     expect(() => assertClientReleaseBaseConfigured({ rootDir, env: {}, allowRelative: false })).toThrow(/must be https:\/\//);
   });
