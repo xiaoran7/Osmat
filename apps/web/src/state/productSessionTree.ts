@@ -25,7 +25,7 @@ import {
 export type { BranchSiblingInfo, BranchSiblingTarget };
 
 export interface QueuedFollowUpItem {
-  paused?: boolean;
+  paused?: boolean | 'payload_too_large';
   steerRunId?: string;
   id: string;
   sessionId: string;
@@ -278,14 +278,19 @@ export function shiftSessionQueueHead(
   return { head: head ?? null, next };
 }
 
-export function settleSessionQueue(queues: Record<string, QueuedFollowUpItem[]>, sid: string, paused: boolean) {
+export function settleSessionQueue(queues: Record<string, QueuedFollowUpItem[]>, sid: string, paused: boolean, oversizedId?: string) {
   const pending = queues[sid];
   if (pending?.length && (paused || pending.some(item => item.steerRunId && !item.paused))) {
-    const held = pending.map(item => ({ ...item, paused: true }));
+    const held = pending.map<QueuedFollowUpItem>(item => {
+      if (item.id === oversizedId) return { ...item, paused: 'payload_too_large' };
+      return item.paused ? item : { ...item, paused: true };
+    });
     return { queues: { ...queues, [sid]: held }, next: undefined };
   }
   const heads = Object.values(queues).flatMap(items => items[0] && !items[0].paused && !items[0].steerRunId ? [items[0]] : []);
-  const next = pending?.[0] && !pending[0].steerRunId ? pending[0] : heads.sort((left, right) => left.createdAt - right.createdAt)[0];
+  const head = pending?.[0];
+  const next = head && !head.steerRunId && head.paused !== 'payload_too_large'
+    ? head : heads.sort((left, right) => left.createdAt - right.createdAt)[0];
   return { queues, next: paused ? undefined : next };
 }
 
