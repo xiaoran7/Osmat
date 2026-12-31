@@ -142,7 +142,7 @@ export function shouldRejectBindingUpdate(
       if (passiveDowngrade || isStaleControlFlip(cur, next)) return true;
       return observedAtMs !== undefined && curBindingAt > observedAtMs;
     }
-    return false;
+    return observedAtMs !== undefined && curBindingAt > observedAtMs && isStaleControlFlip(cur, next);
   }
   if (curCursor !== undefined && incomingCursor === undefined && passiveDowngrade) {
     return true;

@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复已确认的 Codex 接管、释放及 `releasing_control` 过渡态在更早发起的高游标历史刷新或预加载快照到达时被回滚的问题：在 `shouldRejectBindingUpdate` 的 `incomingCursor > curCursor` 分支补齐 `observedAtMs !== undefined && curBindingAt > observedAtMs && isStaleControlFlip(cur, next)` 守卫（与 `reconcileSessionSnapshot` 对齐），同时保持同归属高游标 `running -> idle` 结算不受阻断，并补充行为回归单测。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。

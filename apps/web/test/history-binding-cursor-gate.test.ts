@@ -11,6 +11,10 @@ import type {
   RemoteSessionDetail,
   RemoteSessionInfo,
 } from '../src/lib/agenthubRemoteClient';
+import {
+  applyConfirmedControlToSessions,
+  getLiveSessionWriteBlockReason,
+} from '../src/lib/codexControlView';
 import { applyBindingUpdatesToSessions } from '../src/state/agentHubFsm';
 import {
   reconcileHistoryRefresh,
@@ -383,6 +387,183 @@ describe('history binding cursor-first pre-gate', () => {
           now: 1_200,
         })?.bindingUpdate?.cursor,
       ).toBe(120);
+    });
+  });
+
+  describe('stale pre-mutation control flip guard with higher cursor', () => {
+    it('S1: preserves confirmed Release and bindingCursor against pre-mutation higher-cursor history refresh', () => {
+      const ownedIdle = makeSession({
+        executionState: 'idle',
+        controlConnected: true,
+        currentTurnId: null,
+        bindingCursor: 100,
+        bindingStateAtMs: 1_000,
+      });
+      const [released] = applyConfirmedControlToSessions(
+        [ownedIdle],
+        RUNNER_ID,
+        {
+          hubSessionId: HUB_SESSION_ID,
+          providerSessionId: PROVIDER_SESSION_ID,
+          hostGeneration: HOST_GEN,
+          executionState: 'unknown',
+          controlConnected: false,
+          currentTurnId: null,
+        },
+        1_050,
+      );
+      expect(released?.controlConnected).toBe(false);
+      expect(released?.executionState).toBe('unknown');
+      expect(released?.bindingCursor).toBe(100);
+      expect(released?.bindingStateAtMs).toBe(1_050);
+
+      const { bindingUpdate } = reconcileHistoryRefresh({
+        result: makeHistoryResult({
+          detailCursor: 120,
+          binding: makeBinding({ control_connected: true, execution_state: 'idle', current_turn_id: null }),
+        }),
+        cachedHit: null,
+        liveEvents: [],
+        isBackground: false,
+        currentSession: released,
+        detailRequestedAt: 1_000,
+        runnerId: RUNNER_ID,
+      });
+      expect(bindingUpdate).not.toBeNull();
+
+      const [afterRefresh] = applyBindingUpdatesToSessions([released!], [bindingUpdate!], [runner], 1_000);
+      expect(afterRefresh?.controlConnected).toBe(false);
+      expect(afterRefresh?.executionState).toBe('unknown');
+      expect(afterRefresh?.bindingCursor).toBe(100);
+      expect(afterRefresh?.bindingStateAtMs).toBe(1_050);
+    });
+
+    it('S2: preserves releasing_control and writer gate against pre-mutation higher-cursor history refresh', () => {
+      const ownedIdle = makeSession({
+        executionState: 'idle',
+        controlConnected: true,
+        currentTurnId: null,
+        bindingCursor: 100,
+        bindingStateAtMs: 1_000,
+      });
+      const [releasing] = applyConfirmedControlToSessions(
+        [ownedIdle],
+        RUNNER_ID,
+        {
+          hubSessionId: HUB_SESSION_ID,
+          providerSessionId: PROVIDER_SESSION_ID,
+          hostGeneration: HOST_GEN,
+          executionState: 'releasing_control',
+          controlConnected: false,
+          currentTurnId: null,
+        },
+        1_050,
+      );
+      expect(releasing?.executionState).toBe('releasing_control');
+      expect(getLiveSessionWriteBlockReason([releasing!], RUNNER_ID, HUB_SESSION_ID, runner)).not.toBeNull();
+
+      const { bindingUpdate } = reconcileHistoryRefresh({
+        result: makeHistoryResult({
+          detailCursor: 120,
+          binding: makeBinding({ control_connected: true, execution_state: 'idle', current_turn_id: null }),
+        }),
+        cachedHit: null,
+        liveEvents: [],
+        isBackground: false,
+        currentSession: releasing,
+        detailRequestedAt: 1_000,
+        runnerId: RUNNER_ID,
+      });
+      expect(bindingUpdate).not.toBeNull();
+
+      const updatedSessions = applyBindingUpdatesToSessions([releasing!], [bindingUpdate!], [runner], 1_000);
+      expect(updatedSessions[0]?.controlConnected).toBe(false);
+      expect(updatedSessions[0]?.executionState).toBe('releasing_control');
+      expect(updatedSessions[0]?.bindingCursor).toBe(100);
+      expect(getLiveSessionWriteBlockReason(updatedSessions, RUNNER_ID, HUB_SESSION_ID, runner)).not.toBeNull();
+    });
+
+    it('S3: preserves confirmed Takeover against pre-mutation higher-cursor history refresh and preloaded adoption', () => {
+      const unowned = makeSession({
+        executionState: 'unknown',
+        controlConnected: false,
+        currentTurnId: null,
+        bindingCursor: 100,
+        bindingStateAtMs: 1_000,
+      });
+      const [takenOver] = applyConfirmedControlToSessions(
+        [unowned],
+        RUNNER_ID,
+        {
+          hubSessionId: HUB_SESSION_ID,
+          providerSessionId: PROVIDER_SESSION_ID,
+          hostGeneration: HOST_GEN,
+          executionState: 'idle',
+          controlConnected: true,
+          currentTurnId: null,
+        },
+        1_050,
+      );
+      expect(takenOver?.controlConnected).toBe(true);
+      expect(takenOver?.executionState).toBe('idle');
+      expect(takenOver?.bindingCursor).toBe(100);
+
+      const staleUnownedBinding = makeBinding({
+        control_connected: false,
+        execution_state: 'unknown',
+        current_turn_id: null,
+      });
+
+      const refreshed = reconcileHistoryRefresh({
+        result: makeHistoryResult({ detailCursor: 120, binding: staleUnownedBinding }),
+        cachedHit: null,
+        liveEvents: [],
+        isBackground: false,
+        currentSession: takenOver,
+        detailRequestedAt: 1_000,
+        runnerId: RUNNER_ID,
+      });
+      expect(refreshed.bindingUpdate).not.toBeNull();
+      const [afterRefresh] = applyBindingUpdatesToSessions([takenOver!], [refreshed.bindingUpdate!], [runner], 1_000);
+      expect(afterRefresh?.controlConnected).toBe(true);
+      expect(afterRefresh?.executionState).toBe('idle');
+      expect(afterRefresh?.bindingCursor).toBe(100);
+
+      const adopted = resolvePreloadedAdoption({
+        cachedHit: makeCachedEntry({ snapshotCursor: 120, requestedAt: 1_000, binding: staleUnownedBinding }),
+        currentSession: takenOver,
+        now: 1_100,
+      });
+      expect(adopted?.bindingUpdate).not.toBeNull();
+      const [afterPreload] = applyBindingUpdatesToSessions(
+        [takenOver!],
+        [adopted!.bindingUpdate!],
+        [runner],
+        adopted!.requestedAt,
+      );
+      expect(afterPreload?.controlConnected).toBe(true);
+      expect(afterPreload?.executionState).toBe('idle');
+      expect(afterPreload?.bindingCursor).toBe(100);
+
+      // Post-mutation higher-cursor control flip still applies normally.
+      const postMutation = reconcileHistoryRefresh({
+        result: makeHistoryResult({ detailCursor: 125, binding: staleUnownedBinding }),
+        cachedHit: null,
+        liveEvents: [],
+        isBackground: false,
+        currentSession: takenOver,
+        detailRequestedAt: 1_060,
+        runnerId: RUNNER_ID,
+      });
+      const [afterPostMutation] = applyBindingUpdatesToSessions(
+        [takenOver!],
+        [postMutation.bindingUpdate!],
+        [runner],
+        1_060,
+      );
+      expect(afterPostMutation?.controlConnected).toBe(false);
+      expect(afterPostMutation?.executionState).toBe('unknown');
+      expect(afterPostMutation?.bindingCursor).toBe(125);
     });
   });
 });
