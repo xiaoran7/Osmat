@@ -13,10 +13,9 @@ import { prefersReducedMotion } from '../utils/interactionPhysics';
 import { IconCheck, IconChevronRight, IconCopy } from './Icons';
 import { inferToolCategory, ToolActivityGroup, ToolCodeSection, ToolGlyph, toolPreview, type ToolCategory } from './ToolActivitySummary';
 import { createCopyFeedbackController } from './AgentHubMessageCard';
-import { formatFriendlyToolLabel } from './AgentHubToolCard';
+import { formatFriendlyToolLabel, renderToolDiffs } from './AgentHubToolCard';
 import { AgentHubThinkingAccordion } from './AgentHubThinkingAccordion';
 import { highlightFind } from './highlightText';
-import { UnifiedDiffViewer } from './UnifiedDiffViewer';
 
 export { highlightMatch } from './highlightText';
 
@@ -393,7 +392,7 @@ const describeMergedToolItem = (item: MergedToolItem) => ({ name: item.toolName,
 
 function NativeToolRowBody({
   item,
-  firstDiff,
+  diffs,
   isEn,
   copyBtn,
   copiedBtn,
@@ -404,7 +403,7 @@ function NativeToolRowBody({
   onQuote,
 }: {
   item: MergedToolItem;
-  firstDiff: ParsedDiffStats | undefined;
+  diffs: ParsedDiffStats[] | undefined;
   isEn: boolean;
   copyBtn: string;
   copiedBtn: string;
@@ -433,24 +432,24 @@ function NativeToolRowBody({
     const input = { ...item.rawInput };
     if (typeof nextShell === 'string') delete input[commandKey];
     const nextInputJson = Object.keys(input).length ? JSON.stringify(input, null, 2) : '';
-    const patch = firstDiff?.patch ?? '';
+    const patch = diffs?.map((diff) => diff.patch).join('\n');
     const nextPayload = patch || item.outputText || (typeof nextShell === 'string' && !nextInputJson ? nextShell :
       item.rawInput && JSON.stringify(item.rawInput, null, 2));
     return { shell: nextShell, inputJson: nextInputJson, payload: nextPayload };
-  }, [item, firstDiff]);
+  }, [item, diffs]);
 
   const findOffsets = useMemo(() => {
     const q = findQuery.trim();
     if (!q) return { shell: 0, inputJson: 0, output: 0 };
     const argCount = item.argSummary ? countChatFindMatches(toolPreview(item.toolName, item.argSummary), q) : 0;
     const shellCount = typeof shell === 'string' ? countChatFindMatches(shell, q) : 0;
-    const inputCount = inputJson && !firstDiff ? countChatFindMatches(inputJson, q) : 0;
+    const inputCount = inputJson && !diffs ? countChatFindMatches(inputJson, q) : 0;
     return {
       shell: argCount,
       inputJson: argCount + shellCount,
       output: argCount + shellCount + inputCount,
     };
-  }, [findQuery, item.argSummary, item.toolName, shell, inputJson, firstDiff]);
+  }, [findQuery, item.argSummary, item.toolName, shell, inputJson, diffs]);
 
   return (
     <div className="ah-tool-body">
@@ -463,7 +462,7 @@ function NativeToolRowBody({
           occurrenceOffset={findOffsets.shell}
         />
       )}
-      {inputJson && !firstDiff && (
+      {inputJson && !diffs && (
         <ToolCodeSection
           label={isEn ? 'Parameters' : '参数'}
           text={inputJson}
@@ -472,18 +471,7 @@ function NativeToolRowBody({
           occurrenceOffset={findOffsets.inputJson}
         />
       )}
-      {firstDiff ? (
-        <UnifiedDiffViewer
-          lines={firstDiff.lines}
-          patch={firstDiff.patch}
-          resetKey={`${item.id}:${firstDiff.filePath}`}
-          filePath={firstDiff.filePath}
-          maxInitialLines={240}
-          isEn={isEn}
-          compact
-          onCommentLine={onQuote ? (c) => onQuote(c.label, c.quoteText) : undefined}
-        />
-      ) : item.outputText ? (
+      {diffs ? renderToolDiffs({ toolId: item.id, diffs, isEn, singleFileLines: 240, onQuote }) : item.outputText ? (
         <ToolCodeSection
           label={isEn ? 'Output' : '输出'}
           text={item.outputText}
@@ -546,8 +534,10 @@ const NativeToolRow = memo(function NativeToolRow({
     if (!open && hasOpened && prefersReducedMotion()) setHasOpened(false);
   }, [open, hasOpened]);
 
-  const firstDiff = useMemo(() => extractAllToolDiffs(item)?.diffs[0], [item]);
-  const hasBody = Boolean(firstDiff || item.outputText || (item.rawInput && Object.keys(item.rawInput).length > 0));
+  const diffs = extractAllToolDiffs(item)?.diffs;
+  const added = diffs?.reduce((sum, diff) => sum + diff.added, 0) ?? item.diffStat?.additions;
+  const removed = diffs?.reduce((sum, diff) => sum + diff.removed, 0) ?? item.diffStat?.deletions;
+  const hasBody = Boolean(diffs || item.outputText || (item.rawInput && Object.keys(item.rawInput).length > 0));
   const isFailed = item.status === 'failed' || item.status === 'blocked';
   const statusLabels = isEn ? STATUS_LABELS_EN : STATUS_LABELS_ZH;
 
@@ -573,10 +563,10 @@ const NativeToolRow = memo(function NativeToolRow({
             </span>
           )}
         </span>
-        {(firstDiff || item.diffStat) && (
+        {(diffs || item.diffStat) && (
           <span className="ah-diff-stat-pair tabular">
-            <span className="ah-diff-add">+{firstDiff?.added ?? item.diffStat?.additions}</span>
-            <span className="ah-diff-del">-{firstDiff?.removed ?? item.diffStat?.deletions}</span>
+            <span className="ah-diff-add">+{added}</span>
+            <span className="ah-diff-del">-{removed}</span>
           </span>
         )}
         {item.status === 'completed' ? (
@@ -603,7 +593,7 @@ const NativeToolRow = memo(function NativeToolRow({
           <div className="osmat-disclosure-inner">
             <NativeToolRowBody
               item={item}
-              firstDiff={firstDiff}
+              diffs={diffs}
               isEn={isEn}
               copyBtn={copyBtn}
               copiedBtn={copiedBtn}

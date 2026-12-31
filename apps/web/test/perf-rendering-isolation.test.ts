@@ -458,9 +458,9 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
     const openRowTree1 = renderWithHarness(rowEl1.type, rowEl1.props, hRow);
     const bodyEl1 = collectElements(openRowTree1, 'div')
       .find((d) => (d.props as { className?: string }).className === 'osmat-disclosure-inner')!
-      .props.children as ReactElement<{ item: MergedToolItem; firstDiff?: unknown }>;
+      .props.children as ReactElement<{ item: MergedToolItem; diffs?: unknown[] }>;
     expect(bodyEl1.props.item.outputText).toBe('pending output');
-    expect(bodyEl1.props.firstDiff).toBeUndefined();
+    expect(bodyEl1.props.diffs).toBeUndefined();
     const bodyTree1 = renderWithHarness(bodyEl1.type, bodyEl1.props, hBody);
     expect(collectElements(bodyTree1, UnifiedDiffViewer)).toHaveLength(0);
 
@@ -471,9 +471,9 @@ describe('@osmat/web v2.5.0 Rendering Isolation & Hot-Path Performance', () => {
     const openRowTree2 = renderWithHarness(rowEl2.type, rowEl2.props, hRow);
     const bodyEl2 = collectElements(openRowTree2, 'div')
       .find((d) => (d.props as { className?: string }).className === 'osmat-disclosure-inner')!
-      .props.children as ReactElement<{ item: MergedToolItem; firstDiff?: { patch?: string } }>;
+      .props.children as ReactElement<{ item: MergedToolItem; diffs?: { patch?: string }[] }>;
     expect(bodyEl2.props.item.outputText).toBe('updated output');
-    expect(bodyEl2.props.firstDiff?.patch).toBe(updatedPatch);
+    expect(bodyEl2.props.diffs?.[0]?.patch).toBe(updatedPatch);
     const bodyTree2 = renderWithHarness(bodyEl2.type, bodyEl2.props, hBody);
     expect(collectElements(bodyTree2, UnifiedDiffViewer)).toHaveLength(1);
     unmountHarness(hBody);

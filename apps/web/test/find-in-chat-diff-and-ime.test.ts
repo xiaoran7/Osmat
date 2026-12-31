@@ -70,6 +70,23 @@ import {
 } from '../src/utils/timelineFindIndex';
 
 describe('Find-in-Chat diff-tool parity and IME guard', () => {
+  it('renders every patch and the aggregate counts for a multi-file native tool result', () => {
+    const outputText = ['first', 'second'].map((name) => [
+      `diff --git a/${name}.ts b/${name}.ts`, `--- a/${name}.ts`, `+++ b/${name}.ts`,
+      '@@ -1 +1 @@', '-before', '+after-' + name,
+    ].join('\n')).join('\n');
+    const html = renderToStaticMarkup(createElement(I18nProvider, null, createElement(ToolGroupCard, {
+      items: [{ id: 'cmd', toolName: 'exec_shell', category: 'command', argSummary: 'git diff', outputText, status: 'completed' }],
+      unwrapSingle: true, defaultExpanded: true,
+      revealTarget: { token: 1, toolItemId: 'cmd', inThinking: false }, onQuote: vi.fn(),
+    })));
+    expect(html).toContain('class="ah-diff-add">+2<');
+    expect(html).toContain('class="ah-diff-del">-2<');
+    expect(html).toContain('title="first.ts"');
+    expect(html).toContain('title="second.ts"');
+    expect(html).toContain('after-second');
+  });
+
   it('skips hidden Parameters/Output for diff-rendered tools while keeping argSummary and Command 1:1 with DOM marks', () => {
     const entries: SessionTreeEntry[] = [
       {

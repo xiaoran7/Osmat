@@ -154,6 +154,44 @@ export function formatCleanToolHeader(item: ConversationItem): { label: string; 
   return { label, detail: '' };
 }
 
+export function renderToolDiffs({ toolId, diffs, isEn, singleFileLines, onQuote }: {
+  toolId: string;
+  diffs: readonly ParsedDiffStats[];
+  isEn: boolean;
+  singleFileLines: number;
+  onQuote?: (label: string, text: string) => void;
+}) {
+  const viewer = (diff: ParsedDiffStats) => (
+    <UnifiedDiffViewer
+      lines={diff.lines}
+      patch={diff.patch}
+      resetKey={`${toolId}:${diff.filePath}`}
+      filePath={diff.filePath}
+      maxInitialLines={diffs.length === 1 ? singleFileLines : 120}
+      isEn={isEn}
+      compact
+      onCommentLine={onQuote ? (c) => onQuote(c.label, c.quoteText) : undefined}
+    />
+  );
+  if (diffs.length === 1) return viewer(diffs[0]!);
+  return (
+    <div className="ah-diff-multi-stack">
+      {diffs.map((diff, index) => (
+        <details key={`${index}:${diff.filePath}`} className="ah-diff-file-item" open>
+          <summary className="ah-diff-file-summary">
+            <span className="mono ah-diff-file-name" title={diff.filePath}>{diff.filePath}</span>
+            <span className="ah-diff-stat-pair tabular">
+              {diff.added > 0 ? <span className="ah-diff-add">+{diff.added}</span> : null}
+              {diff.removed > 0 ? <span className="ah-diff-del">-{diff.removed}</span> : null}
+            </span>
+          </summary>
+          {viewer(diff)}
+        </details>
+      ))}
+    </div>
+  );
+}
+
 export const AgentHubToolCard = memo(function AgentHubToolCard({
   item,
   isEn = false,
@@ -301,42 +339,7 @@ export const AgentHubToolCard = memo(function AgentHubToolCard({
                   occurrenceOffset={findOffsets.command}
                 />
               )}
-              {allDiffs.length === 1 ? (
-                <UnifiedDiffViewer
-                  lines={allDiffs[0]!.lines}
-                  patch={allDiffs[0]!.patch}
-                  resetKey={`${item.id}:${allDiffs[0]!.filePath}`}
-                  filePath={allDiffs[0]!.filePath}
-                  maxInitialLines={160}
-                  isEn={isEn}
-                  compact
-                  onCommentLine={onQuote ? (c) => onQuote(c.label, c.quoteText) : undefined}
-                />
-              ) : (
-                allDiffs.length > 1 && <div className="ah-diff-multi-stack">
-                  {allDiffs.map((d) => (
-                    <details key={d.filePath} className="ah-diff-file-item" open>
-                      <summary className="ah-diff-file-summary">
-                        <span className="mono ah-diff-file-name" title={d.filePath}>{d.filePath}</span>
-                        <span className="ah-diff-stat-pair tabular">
-                          {d.added > 0 ? <span className="ah-diff-add">+{d.added}</span> : null}
-                          {d.removed > 0 ? <span className="ah-diff-del">-{d.removed}</span> : null}
-                        </span>
-                      </summary>
-                      <UnifiedDiffViewer
-                        lines={d.lines}
-                        patch={d.patch}
-                        resetKey={`${item.id}:${d.filePath}`}
-                        filePath={d.filePath}
-                        maxInitialLines={120}
-                        isEn={isEn}
-                        compact
-                        onCommentLine={onQuote ? (c) => onQuote(c.label, c.quoteText) : undefined}
-                      />
-                    </details>
-                  ))}
-                </div>
-              )}
+              {diffStats && renderToolDiffs({ toolId: item.id, diffs: allDiffs, isEn, singleFileLines: 160, onQuote })}
               {fullDetail && (
                 <ToolCodeSection
                   label={isEn ? 'Input' : '输入'}
