@@ -197,4 +197,73 @@ describe('file-backed Markdown slash commands sync and /v1/commands routes', () 
       await srv.close();
     }
   });
+
+  it('rejects unregistered workspacePath on GET /v1/commands with 400 while preserving global and registered scopes', async () => {
+    const dataDir = makeTempDir('osmat-cmd-get-guard-data-');
+    const wsDir = makeTempDir('osmat-cmd-get-guard-ws-');
+    const unregisteredWs = makeTempDir('osmat-cmd-get-guard-unreg-');
+
+    mkdirSync(join(wsDir, '.Osmat', 'commands'), { recursive: true });
+    writeFileSync(
+      join(wsDir, '.Osmat', 'commands', 'proj-check.md'),
+      '---\ndescription: Project check\n---\nRun project check for $ARGUMENTS\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(wsDir, '.Osmat', 'commands', 'shared-cmd.md'),
+      '---\ndescription: Project shared override\n---\nProject shared body\n',
+      'utf8',
+    );
+
+    const srv = createOsmatServer({ port: 0, workspaceDir: wsDir, dataDir, skipAdbProbe: true });
+    const { url: base } = await srv.start(0, '127.0.0.1');
+    try {
+      const seedRes = await fetch(`${base}/v1/commands`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'shared-cmd',
+          description: 'Global shared command',
+          body: 'Global shared body',
+        }),
+      });
+      expect(seedRes.status).toBe(200);
+
+      // Unregistered workspacePath fails closed with HTTP 400
+      const unregRes = await fetch(`${base}/v1/commands?workspacePath=${encodeURIComponent(unregisteredWs)}`);
+      expect(unregRes.status).toBe(400);
+      const unregJson = (await unregRes.json()) as { ok: boolean; error?: string; message?: string };
+      expect(unregJson).toMatchObject({
+        ok: false,
+        error: 'workspace_not_registered',
+        message: `Workspace path "${unregisteredWs}" is not registered.`,
+      });
+
+      // Omitted workspacePath returns HTTP 200 global scope
+      const omittedRes = await fetch(`${base}/v1/commands`);
+      expect(omittedRes.status).toBe(200);
+      const omittedJson = (await omittedRes.json()) as { ok: boolean; commands: SlashCommandDocument[] };
+      expect(omittedJson.ok).toBe(true);
+      expect(omittedJson.commands.find((c) => c.id === 'shared-cmd')?.scope).toBe('global');
+      expect(omittedJson.commands.find((c) => c.id === 'proj-check')).toBeUndefined();
+
+      // Whitespace-only workspacePath trims to empty and returns HTTP 200 global scope
+      const blankRes = await fetch(`${base}/v1/commands?workspacePath=%20%20%20`);
+      expect(blankRes.status).toBe(200);
+      const blankJson = (await blankRes.json()) as { ok: boolean; commands: SlashCommandDocument[] };
+      expect(blankJson.ok).toBe(true);
+      expect(blankJson.commands.find((c) => c.id === 'shared-cmd')?.scope).toBe('global');
+      expect(blankJson.commands.find((c) => c.id === 'proj-check')).toBeUndefined();
+
+      // Registered workspacePath returns HTTP 200 layered project commands
+      const regRes = await fetch(`${base}/v1/commands?workspacePath=${encodeURIComponent(wsDir)}`);
+      expect(regRes.status).toBe(200);
+      const regJson = (await regRes.json()) as { ok: boolean; commands: SlashCommandDocument[] };
+      expect(regJson.ok).toBe(true);
+      expect(regJson.commands.find((c) => c.id === 'proj-check')?.scope).toBe('project');
+      expect(regJson.commands.find((c) => c.id === 'shared-cmd')?.scope).toBe('project');
+    } finally {
+      await srv.close();
+    }
+  });
 });

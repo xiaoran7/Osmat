@@ -112,6 +112,14 @@ export async function handleProductSkillsRoute(
   if (method === 'GET' && pathname === '/v1/skills') {
     const wsParam = reqUrl.searchParams.get('workspacePath')?.trim();
     const resolvedWs = wsParam ? resolveStrictRegisteredWorkspace(wsParam, options) : null;
+    if (wsParam && !resolvedWs) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'workspace_not_registered',
+        message: `Workspace path "${wsParam}" is not registered.`,
+      });
+      return true;
+    }
     let skills;
     if (resolvedWs) {
       skills = (await resolveWorkspaceSkillsAsync(productStore, resolvedWs)).skills;
