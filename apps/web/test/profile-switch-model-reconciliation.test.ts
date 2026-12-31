@@ -297,6 +297,43 @@ describe('profile switch model reconciliation', () => {
     })).toEqual({ modelId: 'openai/gpt-5.4', effort: '' });
   });
 
+  it.each(['picker', 'catalog'])('keeps billed usage when the %s changes the active model', async (source) => {
+    const session = makeSession('sess-usage', 'first');
+    const next = makeModel('second', 'openai');
+    let models = [makeModel('first', 'openai'), next];
+    const renderStore = await createProductStoreHarness({
+      initialLocalSessionId: session.sessionId,
+      fetchImpl: async (input, init) => {
+        if (String(input).includes('/v1/product/bootstrap')) {
+          return makeBootstrapResponse({ sessions: [session], models, upstreamBaseUrl: 'https://example.org/v1' });
+        }
+        if (init?.method === 'PATCH') return Response.json({ ok: true, session: { ...session, modelId: next.id } });
+        return Response.json({ ok: true, runs: [] });
+      },
+    });
+    await renderStore().refreshBootstrap();
+    const { recordSessionRunUsage, getSessionRunUsage, getLocalUsageAggregate } = await import('../src/state/ephemeralStores');
+    const usage = { inputTokens: 10_000, outputTokens: 2_000, cacheReadTokens: 0, cacheWriteTokens: 0, reported: true };
+    recordSessionRunUsage(session.sessionId, { turnsExecuted: 1, usage, price: { input: 3, output: 15 } });
+    if (source === 'picker') {
+      renderStore().setSelectedModelId(next.id);
+    } else {
+      models = [next];
+      await renderStore().refreshBootstrap();
+    }
+    expect(renderStore().selectedModelId).toBe(next.id);
+    expect(getSessionRunUsage(session.sessionId)).toBeUndefined();
+    expect(getLocalUsageAggregate()).toMatchObject({
+      runCount: 1, reportedRunCount: 1, hasUnreportedRuns: false, totalTokens: 12_000, totalCostUsd: 0.06,
+    });
+
+    recordSessionRunUsage(session.sessionId, { turnsExecuted: 1, usage, price: { input: 1, output: 5 } });
+    expect(getSessionRunUsage(session.sessionId)?.sessionUsage?.totalCostUsd).toBeCloseTo(0.08);
+    expect(getLocalUsageAggregate()).toMatchObject({
+      runCount: 2, reportedRunCount: 2, hasUnreportedRuns: false, totalTokens: 24_000,
+    });
+  });
+
   it('restores an explicitly chosen level after a fixed model and sends the displayed pair', async () => {
     const models = [makeModel('adjustable', 'openai', ['low', 'high']), makeModel('fixed', 'openai', [])];
     const session = makeSession('sess-active', 'adjustable', 'high');
