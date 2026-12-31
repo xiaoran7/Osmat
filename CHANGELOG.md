@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `server-hub` 模式下多模型并行对比在超过 4 秒、窗口唤醒或冷重载后被单模型重连劫持及停止不完整的问题：服务端 `ProductRunRegistry` 与 `POST /v1/runs/compare` 在活跃运行摘要中补充 `modelId`、`targetIndex` 与 `userEntryId`；Web 端共享 `activeCompareRunRef` 保护 4 秒后台轮询、唤醒监听与 `dequeueAndSendNext`，抽离 `compareRunReattach.ts` 按 `targetIndex` 并发重连整组对比流并在全部目标结束后刷新会话与清理状态，使重载后的停止按钮可中止整组对比同时保留单卡停止，并补充服务端与前端回归单测。
 - Windows 工作台最小化时隐藏 WebView2 渲染面并请求低内存模式，还原时恢复显示和正常内存目标。关窗到托盘仍销毁 WebView2，内置 Hub 和 Runner 保持在线。仅桌面托管的 Hub 启用 V8 省内存参数，嵌入式 Runner 在 Windows 构建时合入分段堆清单。桌面自检新增关窗后宿主私有内存 `postReleaseTrayPrivateMb`。
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。

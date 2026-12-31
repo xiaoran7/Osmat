@@ -623,4 +623,83 @@ describe('POST /v1/runs/compare multiplexed SSE & persistence', () => {
       expect(srv.productStore.promptCache.has(session.sessionId, entry.id)).toBe(false);
     }
   });
+
+  it('exposes compareGroupId, modelId, targetIndex, and userEntryId on GET /v1/runs/active and aborts all targets on group stop', async () => {
+    let startedCount = 0;
+    let bothStartedResolve!: () => void;
+    const bothStarted = new Promise<void>((r) => { bothStartedResolve = r; });
+
+    const { hubUrl, srv } = await startTempHubServer({
+      streamTurnOverride: async (req) => {
+        startedCount += 1;
+        req.onEvent?.({ type: 'text_delta', delta: `chunk:${req.model.id}` });
+        if (startedCount === 2) bothStartedResolve();
+        await new Promise<void>((resolve) => {
+          if (req.signal?.aborted) { resolve(); return; }
+          req.signal?.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return {
+          ok: !req.signal?.aborted,
+          protocolUsed: req.model.preferredWireApi,
+          stopReason: req.signal?.aborted ? 'aborted' : 'end_turn',
+          thinking: '',
+          text: `chunk:${req.model.id}`,
+          toolCalls: [],
+          resolvedModel: req.model.id,
+          resolvedProvider: req.model.provider,
+          ttftMs: 1,
+          usage: { inputTokens: 8, outputTokens: 4, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+
+    const session = srv.productStore.createSession({
+      title: 'Compare Active Metadata',
+      modelId: 'claude-sonnet-4',
+    });
+
+    const comparePromise = fetch(`${hubUrl}/v1/runs/compare`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        prompt: 'Compare active metadata',
+        modelIds: ['claude-sonnet-4', 'gpt-5'],
+      }),
+    });
+
+    await bothStarted;
+    const activeRes = await fetch(`${hubUrl}/v1/runs/active?sessionId=${encodeURIComponent(session.sessionId)}`);
+    expect(activeRes.status).toBe(200);
+    const activeBody = (await activeRes.json()) as {
+      runs: Array<{
+        runId: string;
+        sessionId: string;
+        compareGroupId?: string;
+        modelId?: string;
+        targetIndex?: number;
+        userEntryId?: string;
+      }>;
+    };
+    expect(activeBody.runs).toHaveLength(2);
+    const sorted = [...activeBody.runs].sort((a, b) => (a.targetIndex ?? 99) - (b.targetIndex ?? 99));
+    expect(sorted.map((r) => ({ modelId: r.modelId, targetIndex: r.targetIndex }))).toEqual([
+      { modelId: 'claude-sonnet-4', targetIndex: 0 },
+      { modelId: 'gpt-5', targetIndex: 1 },
+    ]);
+    const groupId = sorted[0]!.compareGroupId;
+    expect(groupId).toBeTruthy();
+    expect(sorted[1]!.compareGroupId).toBe(groupId);
+    expect(sorted[0]!.userEntryId).toBe(`${groupId}_user`);
+    expect(sorted[1]!.userEntryId).toBe(`${groupId}_user`);
+
+    const abortRes = await fetch(`${hubUrl}/v1/runs/compare/${encodeURIComponent(groupId!)}/abort`, {
+      method: 'POST',
+    });
+    expect(abortRes.status).toBe(200);
+    const compareRes = await comparePromise;
+    expect(compareRes.status).toBe(200);
+    await compareRes.text();
+    expect(srv.productStore.listActiveRuns(session.sessionId)).toEqual([]);
+  });
 });

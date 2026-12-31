@@ -5,7 +5,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { MAX_RUN_BODY_BYTES, type RunStreamSseEvent, type ToolApprovalDecision, type WireUserMessage } from '@osmat/protocol';
-import type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState } from './product-store-helpers.js';
+import type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState, RegisterRunOptions } from './product-store-helpers.js';
 import { findSteerConfigMismatch, type SteerRunConfig } from './steer-config.js';
 
 export { MAX_RUN_BODY_BYTES };
@@ -185,13 +185,18 @@ export class ProductRunRegistry {
     this.retainFinished(ctrl);
   }
 
-  registerRun(runId: string | undefined, sessionId: string, opts?: { compareGroupId?: string }): ActiveRunController {
+  registerRun(runId: string | undefined, sessionId: string, opts?: RegisterRunOptions): ActiveRunController {
     const cleanRunId = runId?.trim() || `run_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const existingActive = this.activeRuns.get(cleanRunId);
     if (existingActive && existingActive.sessionId !== sessionId) {
       throw new RunIdConflictError(cleanRunId);
     }
     const cleanGroupId = opts?.compareGroupId?.trim() || undefined;
+    const cleanModelId = opts?.modelId?.trim() || undefined;
+    const cleanTargetIndex = typeof opts?.targetIndex === 'number' && Number.isFinite(opts.targetIndex)
+      ? Math.floor(opts.targetIndex)
+      : undefined;
+    const cleanUserEntryId = opts?.userEntryId?.trim() || undefined;
     const priorSessionRuns = this.activeRunsBySession.get(sessionId);
     if (priorSessionRuns) {
       for (const prior of [...priorSessionRuns]) {
@@ -207,6 +212,9 @@ export class ProductRunRegistry {
       runId: cleanRunId,
       sessionId,
       ...(cleanGroupId ? { compareGroupId: cleanGroupId } : {}),
+      ...(cleanModelId ? { modelId: cleanModelId } : {}),
+      ...(cleanTargetIndex !== undefined ? { targetIndex: cleanTargetIndex } : {}),
+      ...(cleanUserEntryId ? { userEntryId: cleanUserEntryId } : {}),
       startedAt: new Date().toISOString(),
       status: 'running',
       abortController: new AbortController(),
@@ -364,6 +372,9 @@ export class ProductRunRegistry {
         runId: ctrl.runId,
         sessionId: ctrl.sessionId,
         ...(ctrl.compareGroupId ? { compareGroupId: ctrl.compareGroupId } : {}),
+        ...(ctrl.modelId ? { modelId: ctrl.modelId } : {}),
+        ...(ctrl.targetIndex !== undefined ? { targetIndex: ctrl.targetIndex } : {}),
+        ...(ctrl.userEntryId ? { userEntryId: ctrl.userEntryId } : {}),
         status: ctrl.status,
         startedAt: ctrl.startedAt,
         lastSeq: ctrl.lastSeq,

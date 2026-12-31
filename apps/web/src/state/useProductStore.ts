@@ -602,6 +602,16 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     return true;
   }, [activeSessionId, addImageAttachments, addDocumentAttachments, documentsByScopeRef, imagesByScopeRef, pushToast]);
 
+  const { resetCompareRun, reconcileCompareModels, activeCompareRunRef, reattachCompareGroup, ...compareActions } = useCompareRunActions({
+    connectionMode, models, selectedWorkspacePath, selectedAgentId, selectedAssistantId, assistantPersonas: settings.assistantPersonas,
+    strengthProfile, selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams, setDraftGenerationParams,
+    quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments, setActivePageState, setSessions, setActiveSessionId, pushToast,
+    activeSessionIdRef, sessionsRef, streamingRunRef, startingRunRef, runEpochRef, deletedSessionIdsRef, commandsRef,
+  });
+  useEffect(() => {
+    if (models.length > 0) reconcileCompareModels(models);
+  }, [models, reconcileCompareModels]);
+
   const {
     liveEntriesRef, promptSuggestion, clearPromptSuggestion, sendPrompt,
     reattachActiveSessionRun, steerActiveRun, abortRun, resolvePendingApproval,
@@ -616,20 +626,10 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
     setSessions, setStreamingRun, setLastRunAborted, setLastRunOutcome, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, refreshAgentHub,
     onOpenModelSettings: openModelSettings,
-    refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
+    refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, activeCompareRunRef, reattachCompareGroup, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, gatewayScopeSeqRef, activeRunSettledRef,
     deletedSessionIdsRef, sendPromptRef, commandsRef, markSessionHistoryComplete, suggestedReplies: options?.suggestedReplies,
   });
-
-  const { resetCompareRun, reconcileCompareModels, ...compareActions } = useCompareRunActions({
-    connectionMode, models, selectedWorkspacePath, selectedAgentId, selectedAssistantId, assistantPersonas: settings.assistantPersonas,
-    strengthProfile, selectedModelId, harnessMode, permissionPolicy, executionPlane, effortLevel, generationParams, setDraftGenerationParams,
-    quotesByScopeRef, imagesByScopeRef, clearQuotes, clearImageAttachments, setActivePageState, setSessions, setActiveSessionId, pushToast,
-    activeSessionIdRef, sessionsRef, streamingRunRef, startingRunRef, runEpochRef, deletedSessionIdsRef, commandsRef,
-  });
-  useEffect(() => {
-    if (models.length > 0) reconcileCompareModels(models);
-  }, [models, reconcileCompareModels]);
 
   const applyGatewaySwitch = useCallback((url: string, persistStorage: boolean) => {
     gatewayScopeSeqRef.current += 1;
@@ -684,19 +684,19 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
   const refreshAllActiveRunApprovals = useCallback(() => pollActiveRunsApprovals({
     connectionMode, runEpochRef, streamingRunRef, deletedSessionIdsRef, approvalSnapshotRef, setPendingApprovals,
     onActiveRunsSnapshot: (runs) => handoffActiveRunsSnapshot(runs, {
-      connectionMode, activeSessionIdRef, streamingRunRef, startingRunRef, deletedSessionIdsRef,
+      connectionMode, activeSessionIdRef, streamingRunRef, activeCompareRunRef, startingRunRef, deletedSessionIdsRef,
       reattachWithSnapshot: (sid, prefetchedRuns) => reattachActiveSessionRunRef.current(sid, { prefetchedRuns, approvalsAlreadyReconciled: true }),
     }),
-  }), [approvalSnapshotRef, connectionMode, setPendingApprovals]);
+  }), [activeCompareRunRef, approvalSnapshotRef, connectionMode, setPendingApprovals]);
 
   useBackgroundApprovalRefresh(connectionMode === 'server-hub' || connectionMode === 'android-standalone', refreshAllActiveRunApprovals);
 
   useEffect(() => registerWakeFreshnessListeners({
     connectionMode, bootstrapped, skipPeriodicReattach: connectionMode === 'server-hub',
-    sessionsRef, activeSessionIdRef, streamingRunRef, startingRunRef, deletedSessionIdsRef,
+    sessionsRef, activeSessionIdRef, streamingRunRef, activeCompareRunRef, startingRunRef, deletedSessionIdsRef,
     setSessions, loadHistory,
     reattachActiveSessionRun: (sid) => reattachActiveSessionRunRef.current(sid),
-  }), [bootstrapped, connectionMode, loadHistory]);
+  }), [activeCompareRunRef, bootstrapped, connectionMode, loadHistory]);
 
   const {
     createNewSession, renameSession, applySessionPatch, togglePinSession, archiveSession, assignSessionGroup, deleteSession,
