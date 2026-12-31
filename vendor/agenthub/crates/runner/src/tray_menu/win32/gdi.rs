@@ -9,34 +9,24 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET,
     DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT,
     DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FW_NORMAL, FW_SEMIBOLD, FillRect,
-    GetDC, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    GdiFlush, GetDC, HBITMAP, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 
-pub(crate) struct Gdi {
-    hdc: HDC,
-    dib: windows_sys::Win32::Graphics::Gdi::HBITMAP,
+pub(super) struct DibSection {
+    pub(super) hdc: HDC,
+    dib: HBITMAP,
     old: HGDIOBJ,
-    bits: *mut u8,
-    len: usize,
-    active: bool,
+    pub(super) bits: *mut u8,
+    pub(super) len: usize,
 }
 
-impl Drop for Gdi {
-    fn drop(&mut self) {
-        self.cleanup();
-    }
-}
-
-impl Gdi {
-    pub(crate) unsafe fn new(px: &[u8], w: i32, h: i32) -> Option<Self> {
+impl DibSection {
+    pub(super) unsafe fn new(w: i32, h: i32) -> Option<Self> {
         if w <= 0 || h <= 0 {
             return None;
         }
-        let expected_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        if px.len() != expected_len {
-            return None;
-        }
+        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
         unsafe {
             let mut bmi: BITMAPINFO = zeroed();
             bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -46,6 +36,9 @@ impl Gdi {
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB;
             let screen = GetDC(0 as _);
+            if screen.is_null() {
+                return None;
+            }
             let hdc = CreateCompatibleDC(screen);
             ReleaseDC(0 as _, screen);
             if hdc.is_null() {
@@ -68,7 +61,48 @@ impl Gdi {
                 return None;
             }
             let old = SelectObject(hdc, dib as HGDIOBJ);
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, px.len());
+            if old.is_null() {
+                DeleteObject(dib as HGDIOBJ);
+                DeleteDC(hdc);
+                return None;
+            }
+            Some(Self {
+                hdc,
+                dib,
+                old,
+                bits: bits as *mut u8,
+                len,
+            })
+        }
+    }
+}
+
+impl Drop for DibSection {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.hdc, self.old);
+            DeleteObject(self.dib as HGDIOBJ);
+            DeleteDC(self.hdc);
+        }
+    }
+}
+
+pub(crate) struct Gdi {
+    dib: DibSection,
+}
+
+impl Gdi {
+    pub(crate) unsafe fn new(px: &[u8], w: i32, h: i32) -> Option<Self> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let expected_len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        if px.len() != expected_len {
+            return None;
+        }
+        unsafe {
+            let dib = DibSection::new(w, h)?;
+            let dst = std::slice::from_raw_parts_mut(dib.bits, px.len());
             for (d, s) in dst
                 .as_chunks_mut::<4>()
                 .0
@@ -80,36 +114,19 @@ impl Gdi {
                 d[2] = s[0];
                 d[3] = 0xff;
             }
-            Some(Self {
-                hdc,
-                dib,
-                old,
-                bits: bits as *mut u8,
-                len: expected_len,
-                active: true,
-            })
+            Some(Self { dib })
         }
     }
 
-    fn cleanup(&mut self) {
-        if !self.active {
-            return;
-        }
-        self.active = false;
-        unsafe {
-            SelectObject(self.hdc, self.old);
-            DeleteObject(self.dib as HGDIOBJ);
-            DeleteDC(self.hdc);
-        }
-    }
-
-    pub(crate) unsafe fn finish(mut self, px: &mut [u8]) {
-        if !self.active || px.len() != self.len {
-            self.cleanup();
+    pub(crate) unsafe fn finish(self, px: &mut [u8]) {
+        if px.len() != self.dib.len {
             return;
         }
         unsafe {
-            let src = std::slice::from_raw_parts(self.bits, px.len());
+            if GdiFlush() == 0 {
+                return;
+            }
+            let src = std::slice::from_raw_parts(self.dib.bits, px.len());
             for (d, s) in px
                 .as_chunks_mut::<4>()
                 .0
@@ -120,7 +137,6 @@ impl Gdi {
                 d[1] = s[1];
                 d[2] = s[0];
             }
-            self.cleanup();
         }
     }
 
@@ -133,7 +149,7 @@ impl Gdi {
                 right: x + w,
                 bottom: y + h,
             };
-            FillRect(self.hdc, &rect, brush);
+            FillRect(self.dib.hdc, &rect, brush);
             DeleteObject(brush as HGDIOBJ);
         }
     }
@@ -207,18 +223,18 @@ impl Gdi {
         flags: u32,
     ) {
         unsafe {
-            let old = SelectObject(self.hdc, font as HGDIOBJ);
-            SetBkMode(self.hdc, TRANSPARENT as i32);
-            SetTextColor(self.hdc, colorref(c));
+            let old = SelectObject(self.dib.hdc, font as HGDIOBJ);
+            SetBkMode(self.dib.hdc, TRANSPARENT as i32);
+            SetTextColor(self.dib.hdc, colorref(c));
             let mut text: Vec<u16> = s.encode_utf16().collect();
             DrawTextW(
-                self.hdc,
+                self.dib.hdc,
                 text.as_mut_ptr(),
                 text.len() as i32,
                 &mut rect,
                 flags,
             );
-            SelectObject(self.hdc, old);
+            SelectObject(self.dib.hdc, old);
         }
     }
 }

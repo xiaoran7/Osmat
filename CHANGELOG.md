@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 - 修复 Android 独立模式会话分支与元数据 `PATCH` 的协议对齐问题：为 `StoredSessionRecord` 补充向后兼容的 `parentSessionId` 与 `branchedFromEntryId` 字段（非空时输出至 JSON 并在后续追加消息时保留），`POST /v1/sessions/:id/branch` 复制 `generationParams`、解析 `branchedFromEntryId` 并支持三态 `groupId` 覆盖（省略继承、`null`/空白清空、非空裁剪写入）；`PATCH /v1/sessions/:id` 兼容 `?summary=true` 与 `?summary=1` 返回精简摘要，并拦截空白 `modelId` 防止误清已存模型。
+- 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
+- Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
+- 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
+- Gateway 构建提前加载同源账号请求，合并同阶段小包，跳过桌面主题桥接的动态导入；工作站数据仍在确认租户后读取。
 - Gateway 冷启动优先请求账号，确认租户后才预取工作站。当前语言文案和工作台代码并行加载，就绪后直接替换连接骨架屏，加载失败可重试。
 - Windows 开窗不再预渲染未使用的设置页和次级面板，改按操作加载；使用系统字体，入场动画结束后不再保留变换。独立模式读取记忆和技能时无需载入整个 Agent 运行时。
 - 查看 Runner 授权目录的 Git 差异不再触发历史会话扫描和模型发现。Hub 按账号、工作站和代际合并并发的状态与会话读取，实时接管仍独立拉取最新快照。合并候选时复用同一次读取内的工作区映射，只在路径变化或合并重复项时复制记录。
@@ -497,6 +501,7 @@
 
 ### 测试
 
+- 新增只读合并队列规划器，按提交核验审批与 CI，对照分叉后的主线改动筛出重叠路径；提供本地日志新增条目预览，`integration/` 整合 PR 强制执行完整 CI。
 - CI `verify-node` 任务在 `npm run smoke:viewport` 后接入 `npm run smoke:plugin-migration`，每次 PR 与推送至 `main` 自动执行 O4 真浏览器插件生命周期冒烟。
 
 - 真实浏览器焦点回归在启动时即登记 Chrome 子进程，连接失败也会清理。给 CI 冷启动预留 30 秒，保留所有焦点和布局断言。

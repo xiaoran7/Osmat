@@ -339,52 +339,14 @@ pub(crate) fn delete_file_rollups(tx: &Transaction<'_>, path_key: &str) -> rusql
 /// existing `usage_records` grouped by `file_path` without deleting raw records.
 pub(crate) fn backfill_rollups_from_v3(conn: &mut Connection) -> rusqlite::Result<()> {
     let mut by_file: HashMap<String, Vec<LedgerRecord>> = HashMap::new();
-    let mut local_intern: HashMap<String, Arc<str>> = HashMap::new();
-    let mut intern_local = |s: String| -> Arc<str> {
-        if let Some(hit) = local_intern.get(&s) {
-            return Arc::clone(hit);
-        }
-        let arc = intern(&s);
-        local_intern.insert(s, Arc::clone(&arc));
-        arc
-    };
+    let mut interner = LocalInterner::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT file_path, t, asked, agent, provider, model, session, cwd,
-                    input, output, cache_read, cache_write, duration_ms, ttft_ms, error,
-                    cost, retried, recovered
-               FROM usage_records",
-        )?;
+        let sql = format!("SELECT {USAGE_RECORD_COLUMNS} FROM usage_records");
+        let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let file_path: String = row.get(0)?;
-            let agent_str: String = row.get(3)?;
-            let provider: String = row.get(4)?;
-            let model: String = row.get(5)?;
-            let session: String = row.get(6)?;
-            let cwd: String = row.get(7)?;
-            let duration_ms = row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64);
-            let ttft_ms = row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64);
-            let error: Option<String> = row.get(14)?;
-            let rec = LedgerRecord {
-                t: row.get(1)?,
-                asked: row.get(2)?,
-                agent: agent_static(&agent_str),
-                provider: intern_local(provider),
-                model: intern_local(model),
-                session: intern_local(session),
-                cwd: intern_local(cwd),
-                input: row.get::<_, i64>(8)?.max(0) as u64,
-                output: row.get::<_, i64>(9)?.max(0) as u64,
-                cache_read: row.get::<_, i64>(10)?.max(0) as u64,
-                cache_write: row.get::<_, i64>(11)?.max(0) as u64,
-                duration_ms,
-                ttft_ms,
-                error: error.map(&mut intern_local),
-                cost: row.get(15)?,
-                retried: row.get::<_, i64>(16)? != 0,
-                recovered: row.get::<_, i64>(17)? != 0,
-            };
+            let rec = decode_usage_record_row(row, &mut interner)?;
             by_file.entry(file_path).or_default().push(rec);
         }
     }
@@ -405,15 +367,7 @@ pub(crate) fn load_cold_rollup_snapshot(
     conn: &Connection,
     exclude_hot: &HashSet<PathBuf>,
 ) -> rusqlite::Result<ColdRollupSnapshot> {
-    let mut local_intern: HashMap<String, Arc<str>> = HashMap::new();
-    let mut intern_local = |s: String| -> Arc<str> {
-        if let Some(hit) = local_intern.get(&s) {
-            return Arc::clone(hit);
-        }
-        let arc = intern(&s);
-        local_intern.insert(s, Arc::clone(&arc));
-        arc
-    };
+    let mut interner = LocalInterner::new();
 
     let mut merged_hours: HashMap<(i64, &'static str, Arc<str>, Arc<str>, bool), ColdHourBucket> =
         HashMap::new();
@@ -434,8 +388,8 @@ pub(crate) fn load_cold_rollup_snapshot(
             let hh: i64 = row.get(1)?;
             let max_t: i64 = row.get(2)?;
             let agent = agent_static(&row.get::<_, String>(3)?);
-            let provider = intern_local(row.get::<_, String>(4)?);
-            let model = intern_local(row.get::<_, String>(5)?);
+            let provider = interner.intern(row.get::<_, String>(4)?);
+            let model = interner.intern(row.get::<_, String>(5)?);
             let has_error = row.get::<_, i64>(6)? != 0;
             let key = (
                 hh,
@@ -513,7 +467,7 @@ pub(crate) fn load_cold_rollup_snapshot(
                 serde_json::from_str(&raw_models).unwrap_or_default();
             let models: Vec<(Arc<str>, u64)> = parsed_models
                 .into_iter()
-                .map(|(m, tok)| (intern_local(m), tok))
+                .map(|(m, tok)| (interner.intern(m), tok))
                 .collect();
             let latest_agent_str: String = row.get(12)?;
             let latest_agent = if latest_agent_str.is_empty() {
@@ -523,9 +477,9 @@ pub(crate) fn load_cold_rollup_snapshot(
             };
             sessions.push(ColdSessionSlice {
                 half_hour_ms: row.get(1)?,
-                session: intern_local(row.get::<_, String>(2)?),
+                session: interner.intern(row.get::<_, String>(2)?),
                 agent: agent_static(&row.get::<_, String>(3)?),
-                cwd: intern_local(row.get::<_, String>(4)?),
+                cwd: interner.intern(row.get::<_, String>(4)?),
                 calls: row.get::<_, i64>(5)?.max(0) as u64,
                 tokens: row.get::<_, i64>(6)?.max(0) as u64,
                 cost: row.get::<_, f64>(7)?,
@@ -534,7 +488,7 @@ pub(crate) fn load_cold_rollup_snapshot(
                 last_t: row.get(10)?,
                 latest_t: row.get(11)?,
                 latest_agent,
-                latest_model: intern_local(row.get::<_, String>(13)?),
+                latest_model: interner.intern(row.get::<_, String>(13)?),
                 latest_context: row.get::<_, i64>(14)?.max(0) as u64,
                 models,
             });
@@ -558,24 +512,11 @@ pub(crate) fn query_recent_cold_records(
         return Ok(Vec::new());
     }
     let fetch_cap = (limit.saturating_mul(2)).max(limit + 64) as i64;
-    let mut stmt = conn.prepare(
-        "SELECT file_path, t, asked, agent, provider, model, session, cwd,
-                input, output, cache_read, cache_write, duration_ms, ttft_ms, error,
-                cost, retried, recovered
-           FROM usage_records
-          WHERE t >= ?1
-          ORDER BY t DESC
-          LIMIT ?2",
-    )?;
-    let mut local_intern: HashMap<String, Arc<str>> = HashMap::new();
-    let mut intern_local = |s: String| -> Arc<str> {
-        if let Some(hit) = local_intern.get(&s) {
-            return Arc::clone(hit);
-        }
-        let arc = intern(&s);
-        local_intern.insert(s, Arc::clone(&arc));
-        arc
-    };
+    let sql = format!(
+        "SELECT {USAGE_RECORD_COLUMNS} FROM usage_records WHERE t >= ?1 ORDER BY t DESC LIMIT ?2"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut interner = LocalInterner::new();
     let mut rows = stmt.query(params![since_ms, fetch_cap])?;
     let mut out = Vec::with_capacity(limit);
     while let Some(row) = rows.next()? {
@@ -583,29 +524,7 @@ pub(crate) fn query_recent_cold_records(
         if !exclude_hot.is_empty() && exclude_hot.contains(Path::new(&file_path)) {
             continue;
         }
-        let agent_str: String = row.get(3)?;
-        let duration_ms = row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64);
-        let ttft_ms = row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64);
-        let error: Option<String> = row.get(14)?;
-        out.push(LedgerRecord {
-            t: row.get(1)?,
-            asked: row.get(2)?,
-            agent: agent_static(&agent_str),
-            provider: intern_local(row.get::<_, String>(4)?),
-            model: intern_local(row.get::<_, String>(5)?),
-            session: intern_local(row.get::<_, String>(6)?),
-            cwd: intern_local(row.get::<_, String>(7)?),
-            input: row.get::<_, i64>(8)?.max(0) as u64,
-            output: row.get::<_, i64>(9)?.max(0) as u64,
-            cache_read: row.get::<_, i64>(10)?.max(0) as u64,
-            cache_write: row.get::<_, i64>(11)?.max(0) as u64,
-            duration_ms,
-            ttft_ms,
-            error: error.map(&mut intern_local),
-            cost: row.get(15)?,
-            retried: row.get::<_, i64>(16)? != 0,
-            recovered: row.get::<_, i64>(17)? != 0,
-        });
+        out.push(decode_usage_record_row(row, &mut interner)?);
         if out.len() >= limit {
             break;
         }

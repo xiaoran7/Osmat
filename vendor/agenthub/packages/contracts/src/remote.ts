@@ -138,6 +138,8 @@ export interface RemoteReady {
   host_generation: string;
   /** Human-facing name for the computer; the device id stays a backend key. */
   device_name?: string;
+  /** SemVer version of the connected Runner (`CARGO_PKG_VERSION`). */
+  runner_version?: string;
   workspaces: string[];
   workspace_labels?: Record<string, string>;
   sessions: RemoteBinding[];
@@ -171,6 +173,7 @@ export function parseRemoteReady(value: unknown): RemoteReady {
     "provider",
     "host_generation",
     "device_name",
+    "runner_version",
     "workspaces",
     "workspace_labels",
     "sessions",
@@ -189,6 +192,17 @@ export function parseRemoteReady(value: unknown): RemoteReady {
     text(ready.device_name, 64);
     // A blank label would render as an empty device name in the console.
     if ((ready.device_name as string).trim() === "") invalid();
+  }
+  if (ready.runner_version !== undefined) {
+    if (
+      typeof ready.runner_version !== "string" ||
+      ready.runner_version.trim() === "" ||
+      ready.runner_version.trim() !== ready.runner_version ||
+      ready.runner_version.length > 64 ||
+      /[\u0000-\u001f\u007f]/u.test(ready.runner_version)
+    ) {
+      invalid();
+    }
   }
   if (!Array.isArray(ready.workspaces) || ready.workspaces.length > 512)
     invalid();
