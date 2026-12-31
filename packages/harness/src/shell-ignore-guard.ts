@@ -6,6 +6,7 @@
  * - Zero `node:*` or DOM imports; runs identically on server, web, and mobile-bridge.
  * Author: Tanner
  */
+import { isAwkVarAssignment, scanAwkInlineScript } from './collab-shell-awk.js';
 import {
   advanceSegmentCwd,
   applyDirectCwdBuiltin,
@@ -177,8 +178,21 @@ function extractGrepOrRgTargets(
 
 function extractAwkTargets(args: readonly ShellToken[], cwd: CwdState, out: ShellIgnoreTarget[]): void {
   const pos: ShellToken[] = [];
-  let hasProgramFile = false;
+  const inlineScripts: ShellToken[] = [];
+  let hasProgram = false;
+  let inPlace = false;
   let endOpts = false;
+
+  const handleInclude = (tok: ShellToken | undefined): void => {
+    if (!tok) return;
+    const lower = tok.value.trim().toLowerCase();
+    if (!tok.dynamic && (lower === 'inplace' || lower === 'inplace.awk')) {
+      inPlace = true;
+    } else {
+      pushToken(out, tok, cwd, 'read', 'awk');
+    }
+  };
+
   for (let i = 0; i < args.length; i += 1) {
     const tok = args[i]!;
     const v = tok.value;
@@ -186,33 +200,91 @@ function extractAwkTargets(args: readonly ShellToken[], cwd: CwdState, out: Shel
       endOpts = true;
       continue;
     }
-    if (!endOpts && v.startsWith('-') && v.length > 1) {
-      if (v === '-f' || v === '--file') {
-        hasProgramFile = true;
+    if (!endOpts && v.startsWith('--') && v.length > 2) {
+      if (v === '--file') {
+        hasProgram = true;
         if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'awk');
-        continue;
-      }
-      if (v.startsWith('--file=')) {
-        hasProgramFile = true;
+      } else if (v.startsWith('--file=')) {
+        hasProgram = true;
         pushToken(out, sliceTokenValue(tok, '--file='.length), cwd, 'read', 'awk');
-        continue;
-      }
-      if (v.startsWith('-f') && v.length > 2) {
-        hasProgramFile = true;
-        pushToken(out, sliceTokenValue(tok, 2), cwd, 'read', 'awk');
-        continue;
-      }
-      if (AWK_VALUE_FLAGS.has(v) && i + 1 < args.length) {
+      } else if (v === '--exec') {
+        hasProgram = true;
+        endOpts = true;
+        if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'awk');
+      } else if (v.startsWith('--exec=')) {
+        hasProgram = true;
+        endOpts = true;
+        pushToken(out, sliceTokenValue(tok, '--exec='.length), cwd, 'read', 'awk');
+      } else if (v === '--source') {
+        hasProgram = true;
+        if (i + 1 < args.length) inlineScripts.push(args[++i]!);
+      } else if (v.startsWith('--source=')) {
+        hasProgram = true;
+        inlineScripts.push(sliceTokenValue(tok, '--source='.length));
+      } else if (v === '--include') {
+        if (i + 1 < args.length) handleInclude(args[++i]);
+      } else if (v.startsWith('--include=')) {
+        handleInclude(sliceTokenValue(tok, '--include='.length));
+      } else if (v === '--load') {
+        if (i + 1 < args.length) i += 1;
+      } else if (AWK_VALUE_FLAGS.has(v) && i + 1 < args.length) {
         i += 1;
+      }
+      continue;
+    }
+    if (!endOpts && v.startsWith('-') && v.length > 1) {
+      for (let j = 1; j < v.length; j += 1) {
+        const ch = v[j]!;
+        if (ch === 'f') {
+          hasProgram = true;
+          if (j + 1 < v.length) pushToken(out, sliceTokenValue(tok, j + 1), cwd, 'read', 'awk');
+          else if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'awk');
+          break;
+        }
+        if (ch === 'E') {
+          hasProgram = true;
+          endOpts = true;
+          if (j + 1 < v.length) pushToken(out, sliceTokenValue(tok, j + 1), cwd, 'read', 'awk');
+          else if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'awk');
+          break;
+        }
+        if (ch === 'e') {
+          hasProgram = true;
+          if (j + 1 < v.length) inlineScripts.push(sliceTokenValue(tok, j + 1));
+          else if (i + 1 < args.length) inlineScripts.push(args[++i]!);
+          break;
+        }
+        if (ch === 'i') {
+          if (j + 1 < v.length) handleInclude(sliceTokenValue(tok, j + 1));
+          else if (i + 1 < args.length) handleInclude(args[++i]);
+          break;
+        }
+        if (ch === 'l' || ch === 'F' || ch === 'v' || ch === 'W') {
+          if (j + 1 === v.length && i + 1 < args.length) i += 1;
+          break;
+        }
       }
       continue;
     }
     pos.push(tok);
   }
-  const fileArgs = hasProgramFile ? pos : pos.slice(1);
+
+  if (!hasProgram && pos.length > 0) {
+    inlineScripts.push(pos[0]!);
+  }
+  for (const script of inlineScripts) {
+    if (script.dynamic) continue;
+    const scan = scanAwkInlineScript(script.value);
+    for (const target of scan.outputTargets) {
+      pushToken(out, { value: target, quoted: false, dynamic: false, hasGlob: false }, cwd, 'write', 'awk');
+    }
+  }
+
+  const fileArgs = hasProgram ? pos : pos.slice(1);
+  const fileKind: ShellIgnoreTargetKind = inPlace ? 'write' : 'read';
   for (const t of fileArgs) {
-    if (!t.quoted && /^[A-Za-z_][A-Za-z0-9_]*=/.test(t.value)) continue;
-    pushToken(out, t, cwd, 'read', 'awk');
+    if (isAwkVarAssignment(t)) continue;
+    pushToken(out, t, cwd, fileKind, 'awk');
   }
 }
 
