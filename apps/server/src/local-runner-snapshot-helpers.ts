@@ -238,20 +238,17 @@ export interface LocalSnapshotPayload {
   cursor: number;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return asObj(value) !== null;
+}
+
 export function extractLocalSnapshotPayload(snapResJson: unknown): LocalSnapshotPayload | null {
   const snapObj = unwrapDaemonResult(snapResJson) ?? {};
   if (!Array.isArray(snapObj.sessions)) return null;
-  const sessions = snapObj.sessions.map(asObj).filter((s): s is Record<string, unknown> => Boolean(s));
-  const pendingApprovals = Array.isArray(snapObj.pending_approvals)
-    ? snapObj.pending_approvals.map((a) => asObj(a)).filter((a): a is Record<string, unknown> => Boolean(a))
-    : [];
-  const pendingQuestions = Array.isArray(snapObj.pending_questions)
-    ? snapObj.pending_questions.map((q) => asObj(q)).filter((q): q is Record<string, unknown> => Boolean(q))
-    : [];
   return {
-    sessions,
-    pendingApprovals,
-    pendingQuestions,
+    sessions: snapObj.sessions.filter(isRecord),
+    pendingApprovals: Array.isArray(snapObj.pending_approvals) ? snapObj.pending_approvals.filter(isRecord) : [],
+    pendingQuestions: Array.isArray(snapObj.pending_questions) ? snapObj.pending_questions.filter(isRecord) : [],
     cursor: typeof snapObj.cursor === 'number' ? snapObj.cursor : 0,
   };
 }
@@ -416,18 +413,20 @@ async function reconcileStatusSnapshotCore<T extends LocalRunnerLightSnapshot>(p
   return { snapshot: retryParsed, stable: true };
 }
 
+export interface LocalSessionResponses {
+  statusRes: { ok: boolean; json: unknown | null };
+  snapRes: { ok: boolean; json: unknown | null };
+}
+
 export async function loadLocalSessionSnapshot(params: {
   status: VerifiedLocalRunnerStatus;
-  fetchSessionResponses: (port: number) => Promise<{
-    statusRes: { ok: boolean; json: unknown | null };
-    snapRes: { ok: boolean; json: unknown | null };
-  }>;
+  fetchSessionResponses: (status: VerifiedLocalRunnerStatus) => Promise<LocalSessionResponses>;
   getVerifiedStatus: (force: boolean) => Promise<VerifiedLocalRunnerStatus | null>;
   onMismatchBeforeReconcile: () => { isCurrent: boolean; beforeInv: number; afterInv: number };
   defaultRunnerId?: string;
 }): Promise<{ snapshot: LocalRunnerSessionSnapshot; allowCache: boolean; selfInv?: { beforeInv: number; afterInv: number } } | null> {
   const defaultRunnerId = params.defaultRunnerId ?? LOCAL_UNBOUND_RUNNER_ID;
-  const { statusRes, snapRes } = await params.fetchSessionResponses(params.status.port);
+  const { statusRes, snapRes } = await params.fetchSessionResponses(params.status);
   if (!snapRes.ok) return null;
   const parsed = parseLocalSessionSnapshot({
     status: params.status,
@@ -449,7 +448,7 @@ export async function loadLocalSessionSnapshot(params: {
     filterOnPersistentMismatch: true,
     defaultRunnerId,
     refetch: async (refreshed) => {
-      const retry = await params.fetchSessionResponses(refreshed.port);
+      const retry = await params.fetchSessionResponses(refreshed);
       if (!retry.snapRes.ok) return null;
       return parseLocalSessionSnapshot({
         status: refreshed,
@@ -488,7 +487,7 @@ export function parseLocalLiveSnapshot(params: {
   const payload = extractLocalSnapshotPayload(snapResJson);
   if (!payload) return null;
   const candidates = discoverResOk && Array.isArray(discoverObj.candidates)
-    ? discoverObj.candidates.map(asObj).filter((c): c is Record<string, unknown> => Boolean(c))
+    ? discoverObj.candidates.filter(isRecord)
     : null;
   const availableAgents = Array.isArray(discoverObj.available_agents)
     ? discoverObj.available_agents.map(asObj).filter((agent): agent is Record<string, unknown> => typeof agent?.id === 'string')
@@ -516,9 +515,7 @@ export function parseLocalLiveSnapshot(params: {
   };
 }
 
-export interface LocalLiveCatalogFetchResult {
-  statusRes: { ok: boolean; json: unknown | null };
-  snapRes: { ok: boolean; json: unknown | null };
+export interface LocalLiveCatalogFetchResult extends LocalSessionResponses {
   discoverRes: { ok: boolean; json: unknown | null };
   modelsRes: { ok: boolean; json: unknown | null } | null;
 }
@@ -527,7 +524,7 @@ export async function reconcileLocalLiveCatalogMismatch(params: {
   initialStatus: VerifiedLocalRunnerStatus;
   parsed: LocalRunnerLiveSnapshot;
   getVerifiedStatus: () => Promise<VerifiedLocalRunnerStatus | null>;
-  fetchCatalog: (port: number) => Promise<LocalLiveCatalogFetchResult>;
+  fetchCatalog: (status: VerifiedLocalRunnerStatus) => Promise<LocalLiveCatalogFetchResult>;
   filterOnPersistentMismatch?: boolean;
   defaultRunnerId?: string;
 }): Promise<{
@@ -543,7 +540,7 @@ export async function reconcileLocalLiveCatalogMismatch(params: {
     filterOnPersistentMismatch: params.filterOnPersistentMismatch ?? true,
     defaultRunnerId,
     refetch: async (refreshed) => {
-      const retry = await params.fetchCatalog(refreshed.port);
+      const retry = await params.fetchCatalog(refreshed);
       if (!retry.snapRes.ok) return null;
       return parseLocalLiveSnapshot({
         status: refreshed,

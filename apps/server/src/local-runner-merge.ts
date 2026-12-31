@@ -222,22 +222,19 @@ export function resolvePreferredWorkspacePath(
   prevWorkspace: unknown,
   incomingWorkspace: unknown,
   pathToWsId: ReadonlyMap<string, string>,
+  resolvedPaths?: Map<string, string>,
 ): string | undefined {
   if (isRemoteWorkspaceId(prevWorkspace)) return prevWorkspace.trim();
   if (isRemoteWorkspaceId(incomingWorkspace)) return incomingWorkspace.trim();
-  const rawIncoming = typeof incomingWorkspace === 'string' ? incomingWorkspace.trim() : '';
-  if (rawIncoming) {
-    const mapped = pathToWsId.get(canonicalWorkspacePathKey(rawIncoming));
-    if (mapped) return mapped;
-    return rawIncoming;
-  }
-  const rawPrev = typeof prevWorkspace === 'string' ? prevWorkspace.trim() : '';
-  if (rawPrev) {
-    const mapped = pathToWsId.get(canonicalWorkspacePathKey(rawPrev));
-    if (mapped) return mapped;
-    return rawPrev;
-  }
-  return undefined;
+  const raw = (typeof incomingWorkspace === 'string' && incomingWorkspace.trim()) ||
+    (typeof prevWorkspace === 'string' && prevWorkspace.trim());
+  if (!raw) return undefined;
+  if (!pathToWsId.size) return raw;
+  const cached = resolvedPaths?.get(raw);
+  if (cached) return cached;
+  const mapped = pathToWsId.get(canonicalWorkspacePathKey(raw));
+  if (mapped) resolvedPaths?.set(raw, mapped);
+  return mapped || raw;
 }
 
 // The native archive flag drives Osmat's local row. Keep the mirror discoverable for remote restore.
@@ -284,11 +281,10 @@ function pickPreferredCandidateTitle(
 function mergeCandidateRecord(
   prev: Record<string, unknown> | undefined,
   item: Record<string, unknown>,
-  pathToWsId: ReadonlyMap<string, string>,
+  wsPath: string | undefined,
 ): Record<string, unknown> {
-  const wsPath = resolvePreferredWorkspacePath(prev?.workspace_path, item.workspace_path, pathToWsId);
   if (!prev) {
-    return wsPath ? { ...item, workspace_path: wsPath } : item;
+    return wsPath && wsPath !== item.workspace_path ? { ...item, workspace_path: wsPath } : item;
   }
   const prevTs = readActivityAtMs(prev);
   const itemTs = readActivityAtMs(item);
@@ -322,22 +318,23 @@ export function mergeDiscoveryCandidates(
   pathToWsId: ReadonlyMap<string, string> = new Map(),
   localComplete = false,
 ): Array<Record<string, unknown>> {
-  const survivingIds = localComplete
-    ? new Set(
-        [...localCandidates, ...osmatCandidates]
-          .map((item) => normalizeProviderSessionKey(item.provider_session_id))
-          .filter(Boolean),
-      )
-    : null;
-  const effectiveCloud = survivingIds
-    ? cloudCandidates.filter((item) => survivingIds.has(normalizeProviderSessionKey(item.provider_session_id)))
-    : cloudCandidates;
+  let effectiveCloud = cloudCandidates;
+  if (localComplete && cloudCandidates.length) {
+    const survivingIds = new Set<string>();
+    for (const list of [localCandidates, osmatCandidates]) {
+      for (const item of list) survivingIds.add(normalizeProviderSessionKey(item.provider_session_id));
+    }
+    effectiveCloud = cloudCandidates.filter(item => survivingIds.has(normalizeProviderSessionKey(item.provider_session_id)));
+  }
   const byId = new Map<string, Record<string, unknown>>();
+  const resolvedPaths = new Map<string, string>();
   for (const list of [effectiveCloud, localCandidates, osmatCandidates]) {
     for (const item of list) {
       const key = normalizeProviderSessionKey(item.provider_session_id);
       if (!key) continue;
-      byId.set(key, mergeCandidateRecord(byId.get(key), item, pathToWsId));
+      const prev = byId.get(key);
+      const wsPath = resolvePreferredWorkspacePath(prev?.workspace_path, item.workspace_path, pathToWsId, resolvedPaths);
+      byId.set(key, mergeCandidateRecord(prev, item, wsPath));
     }
   }
   return Array.from(byId.values()).sort((a, b) => readActivityAtMs(b) - readActivityAtMs(a));

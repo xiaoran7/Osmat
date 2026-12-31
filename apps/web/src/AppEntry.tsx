@@ -1,4 +1,5 @@
 import { Suspense, lazy, type ComponentType } from 'react';
+import { ensureCoreLocaleMessages } from './i18n/messageCatalogStore';
 import { readStoredLocale } from './utils/useDocumentMetadata';
 
 function createLazyApp() {
@@ -6,7 +7,7 @@ function createLazyApp() {
     try {
       const [mod] = await Promise.all([
         import('./App'),
-        import('./i18n/messages').then((i18n) => i18n.ensureCoreLocaleMessages(readStoredLocale())),
+        ensureCoreLocaleMessages(readStoredLocale()),
       ]);
       return { default: mod.App };
     } catch (error) {

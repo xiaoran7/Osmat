@@ -5,6 +5,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@osmat/protocol': resolve(__dirname, 'packages/protocol/src/index.ts'),
+      '@osmat/harness/memory-and-skills': resolve(__dirname, 'packages/harness/src/memory-and-skills.ts'),
       '@osmat/harness/prefix-hash': resolve(__dirname, 'packages/harness/src/prefix-hash.ts'),
       '@osmat/harness/unified-diff': resolve(__dirname, 'packages/harness/src/unified-diff.ts'),
       '@osmat/harness/entry-tokens': resolve(__dirname, 'packages/harness/src/entry-tokens.ts'),

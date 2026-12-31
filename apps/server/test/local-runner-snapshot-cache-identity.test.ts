@@ -45,6 +45,34 @@ function createClient(status: VerifiedLocalRunnerStatus, fetchImpl: typeof fetch
 }
 
 describe('local snapshot identity helpers', () => {
+  it('shares the session read with concurrent discovery but not live takeover or a new generation', async () => {
+    const status = createMutableStatus();
+    const requests: string[] = [];
+    const client = createClient(status, async input => {
+      const path = new URL(String(input)).pathname;
+      requests.push(path);
+      if (path === '/api/snapshot') return jsonReply({ sessions: [], cursor: requests.length });
+      if (path === '/api/status') return jsonReply({ host_generation: status.hostGeneration });
+      return jsonReply({ candidates: [] });
+    });
+    const [sessions, catalog, takeover] = await Promise.all([
+      client.fetchLocalSessionSnapshot(status),
+      client.fetchLiveSnapshot(status),
+      client.enrichRemoteSessionsResponse(404, {}, 'live'),
+    ]);
+    expect(sessions?.cursor).toBe(catalog?.cursor);
+    expect(takeover.body.local_cursor).toBeGreaterThan(sessions!.cursor);
+    expect(requests.filter(path => path === '/api/snapshot')).toHaveLength(2);
+    expect(requests.filter(path => path === '/api/status')).toHaveLength(2);
+    expect(requests.filter(path => path === '/api/discover')).toHaveLength(2);
+
+    client.invalidateRunnerStatusCache();
+    const previous = client.fetchLocalSessionSnapshot(status);
+    client.invalidateRunnerStatusCache();
+    const current = client.fetchLiveSnapshot(status);
+    expect((await current)?.cursor).toBeGreaterThan((await previous)!.cursor);
+  });
+
   it('matches only when runnerId, hostGeneration, and port all agree', () => {
     const base = buildLocalRunnerIdentity(createMutableStatus({ deviceId: '  ', hostGeneration: 'gen-1', port: 4200 }));
     expect(base).toEqual({ runnerId: LOCAL_UNBOUND_RUNNER_ID, hostGeneration: 'gen-1', port: 4200 });

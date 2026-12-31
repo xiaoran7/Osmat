@@ -1,38 +1,40 @@
-import { Suspense, lazy } from 'react';
+import { useEffect, useState } from 'react';
 import './styles/platform-gateway.css';
 import { BootSkeleton, PlatformGatewayShell } from './components/PlatformGatewayShell';
+import { ensureCoreLocaleMessages } from './i18n/messageCatalogStore';
 import { readStoredLocale } from './utils/useDocumentMetadata';
 
-let appChunkPromise: Promise<{ default: typeof import('./App').App }> | null = null;
+type AppChunk = typeof import('./App');
+let appChunkPromise: Promise<AppChunk> | null = null;
 
-export function preloadGatewayApp(): Promise<{ default: typeof import('./App').App }> {
+export function preloadGatewayApp(): Promise<AppChunk> {
   if (!appChunkPromise) {
-    const locale = readStoredLocale();
-    appChunkPromise = Promise.all([
-      import('./App'),
-      import('./i18n/messages')
-        .then((i18n) => i18n.ensureCoreLocaleMessages(locale))
-        .then(() => import('./i18n/storeToastMessages').then((m) => m.ensureStoreToastMessages(locale))),
-    ])
-      .then(([mod]) => ({ default: mod.App }))
-      .catch((err) => {
-        appChunkPromise = null;
-        LazyApp = lazy(preloadGatewayApp);
-        throw err;
-      });
+    appChunkPromise = Promise.all([import('./App'), ensureCoreLocaleMessages(readStoredLocale())])
+      .then(([mod]) => mod);
+    void appChunkPromise.catch(() => { appChunkPromise = null; });
   }
   return appChunkPromise;
 }
 
-let LazyApp = lazy(preloadGatewayApp);
+function GatewayWorkbench() {
+  const [chunk, setChunk] = useState<AppChunk | { error: unknown }>();
+  useEffect(() => {
+    let active = true;
+    void preloadGatewayApp().then(
+      mod => { if (active) setChunk(mod); },
+      error => { if (active) setChunk({ error }); },
+    );
+    return () => { active = false; };
+  }, []);
+  if (!chunk) return <BootSkeleton locale={readStoredLocale()} />;
+  if ('error' in chunk) throw chunk.error;
+  return <chunk.App />;
+}
 
 export function AppEntry() {
-  const CurrentLazyApp = LazyApp;
   return (
     <PlatformGatewayShell onBootPreload={preloadGatewayApp}>
-      <Suspense fallback={<BootSkeleton locale={readStoredLocale()} />}>
-        <CurrentLazyApp />
-      </Suspense>
+      <GatewayWorkbench />
     </PlatformGatewayShell>
   );
 }
