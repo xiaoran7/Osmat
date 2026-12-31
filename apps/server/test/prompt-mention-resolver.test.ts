@@ -60,6 +60,47 @@ describe('Server-side prompt @ mention parser and resolver', () => {
     ]);
   });
 
+  it('ignores example mentions until a matching fence closes, including unterminated blocks', () => {
+    const prompt = [
+      '  ~~~md', '@file:example.md', '```', '@git', '  ~~~~  ',
+      '@file:actual.md', '````text', '```', '@terminal', '````',
+      '@dir:src', '```', '@file:unfinished.md',
+    ].join('\r\n');
+    expect(parsePromptMentions(prompt).map(m => m.target)).toEqual(['actual.md', 'src']);
+  });
+
+  it.each(['\u00a0', '\u3000'])('does not close a fence on non-Markdown whitespace %j', (space) => {
+    const prompt = ['~~~', `~~~${space}`, '@file:example.md', '~~~\t', '@file:actual.md'].join('\n');
+    expect(parsePromptMentions(prompt).map(mention => mention.target)).toEqual(['actual.md']);
+  });
+
+  it('matches complete inline backtick runs without expanding their file examples', () => {
+    const prompt = 'Use `` @file:sample.md ` @file:demo.md `` then @file:actual.md';
+    expect(parsePromptMentions(prompt).map(mention => mention.target)).toEqual(['actual.md']);
+  });
+
+  it('keeps real references after unmatched ticks while skipping later paired spans', () => {
+    const prompt = 'Use `` @file:actual.md and ` @file:example.md ` then @dir:src';
+    expect(parsePromptMentions(prompt).map(mention => mention.target)).toEqual(['actual.md', 'src']);
+  });
+
+  it.each(['\u2028', '\u2029'])('recognizes a fence with %j in its info string', separator => {
+    const prompt = [`~~~lang${separator}sample`, '@file:example.md', '~~~', '@file:actual.md'].join('\r\n');
+    expect(parsePromptMentions(prompt).map(mention => mention.target)).toEqual(['actual.md']);
+  });
+
+  it.each(['\n', '\r\n'])('ignores a code span across soft line breaks but not paragraphs (%j)', newline => {
+    const prompt = ['Use ``code', '@file:example.md', 'end`` @file:actual.md', '', '`` @dir:src', '', '``'].join(newline);
+    expect(parsePromptMentions(prompt).map(mention => mention.target)).toEqual(['actual.md', 'src']);
+  });
+
+  it.each(['> ', '> > '])('ignores examples in quoted spans and fences (%j)', prefix => {
+    for (const code of [['``code', '@file:example.md', 'end``'], ['~~~', '@file:example.md', '~~~'], ['```', '@file:example.md']]) {
+      const prompt = [...code.map(line => prefix + line), '@file:actual.md'].join('\r');
+      expect(parsePromptMentions(prompt).map(mention => mention.target)).toEqual(['actual.md']);
+    }
+  });
+
   it('resolves explicit @file:Makefile and @file:"My File" for root extensionless files while ignoring bare @alice prose', () => {
     expect(parsePromptMentions('Explain @file:Makefile')).toEqual([
       { raw: '@file:Makefile', kind: 'file', target: 'Makefile' },

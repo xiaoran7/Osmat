@@ -385,7 +385,8 @@ export function formatWorkspaceMentionItem(
     && !item.isDir
     && !item.path.includes('/')
     && !item.path.includes('\\')
-    && !item.path.includes('.');
+    && !item.path.startsWith('.')
+    && !/\.[a-zA-Z0-9]{1,12}$/.test(item.path);
   const effectiveInsertPrefix = prefix ?? (needsExplicitFilePrefix ? 'file' : undefined);
   let insertText: string;
   if (effectiveInsertPrefix) {

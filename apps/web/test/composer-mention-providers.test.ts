@@ -391,6 +391,13 @@ describe('Unified @ mention providers & dual-track composer autocomplete', () =>
     expect(missingCallsEpoch2).toHaveLength(2);
   });
 
+  it.each(['Dockerfile.dev-local', 'README.zh-CN', 'guide.文档', 'doc.verylongextension'])(
+    'uses an explicit file mention when the server would ignore the root name %s', (path) => {
+      const item = { path, name: path, isDir: false, sizeBytes: 128, updatedAt: '' };
+      expect(formatWorkspaceMentionItem(item, { isEn: true, quoted: false }).insertText).toBe('@file:' + path + ' ');
+    },
+  );
+
   it('emits @file: for bare @ selections of root extensionless files while preserving dotted, nested, and dir paths', () => {
     const rootFiles: WorkspaceTreeFileItem[] = [
       { path: 'Makefile', name: 'Makefile', isDir: false, sizeBytes: 128, updatedAt: '' },
