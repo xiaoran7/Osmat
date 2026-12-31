@@ -152,7 +152,7 @@ export function applyOsmatTheme(
     } catch { /* ignore */ }
     if (desktopThemeSyncHandler) {
       void desktopThemeSyncHandler(isDark, mode);
-    } else if (typeof (window as unknown as { __TAURI_INTERNALS__?: { invoke?: unknown } }).__TAURI_INTERNALS__?.invoke === 'function') {
+    } else if (import.meta.env.VITE_OSMAT_PLATFORM_MODE !== 'gateway' && typeof window.__TAURI_INTERNALS__?.invoke === 'function') {
       void import('./tauriHostBridge')
         .then((mod) => mod.syncDesktopWindowTheme(isDark, mode))
         .catch(() => {});

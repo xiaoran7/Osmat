@@ -275,8 +275,8 @@ impl MultiProviderTransport {
                     // historical threads; merge them from state_5.sqlite and disk rollouts.
                     if is_first_page
                         && self.codex.is_some()
-                        && let Ok(local) = crate::collectors::collect_codex_local_threads(5000)
-                        && let Some(local_items) = local.get("data").and_then(Value::as_array)
+                        && let Ok(mut local) = crate::collectors::collect_codex_local_threads(5000)
+                        && let Value::Array(local_items) = local["data"].take()
                     {
                         crate::collectors::codex::merge_local_codex_threads(items, local_items);
                     }

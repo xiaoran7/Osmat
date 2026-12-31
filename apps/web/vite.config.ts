@@ -53,7 +53,10 @@ function rewriteGatewayPlatformHtml(): Plugin {
       return html
         .replace('<title>Osmat Agent</title>', '<title>Osmat</title>')
         .replace(/href="\.\/(favicon\.ico|icons\/[^"]+)"/g, 'href="/$1"')
-        .replace('src="./theme-boot.js"', 'src="/theme-boot.js"')
+        .replace(
+          '<script src="./theme-boot.js">',
+          '<link rel="preload" as="fetch" href="/v1/auth/me" crossorigin referrerpolicy="no-referrer" />\n    <script src="/theme-boot.js">',
+        )
         .replace(
           '</head>',
           '    <meta name="description" content="Osmat 云端工作台 — 随时接续电脑工作站与多端 Agent 会话。" />\n    <meta name="theme-color" content="#b8591e" />\n    <link rel="manifest" href="/manifest.webmanifest" />\n  </head>',
@@ -140,16 +143,16 @@ export default defineConfig({
             normalized.includes('/vendor/agenthub/packages/remote-core/') ||
             normalized.includes('/node_modules/@xiaoran7/agenthub-remote-core/')
           ) {
-            return 'vendor-remote-core';
+            return isGatewayPlatformBuild ? 'gateway-workbench' : 'vendor-remote-core';
           }
           if (normalized.includes('/node_modules/lucide-react/')) {
-            return 'vendor-lucide';
+            return isGatewayPlatformBuild ? 'vendor-react' : 'vendor-lucide';
           }
           if (normalized.includes('/packages/protocol/')) {
-            return 'osmat-protocol';
+            return isGatewayPlatformBuild ? 'vendor-react' : 'osmat-protocol';
           }
           if (normalized.includes('/packages/plugins/')) {
-            return 'osmat-plugins';
+            return isGatewayPlatformBuild ? 'gateway-workbench' : 'osmat-plugins';
           }
           return undefined;
         }
