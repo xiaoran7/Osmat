@@ -508,6 +508,26 @@ describe('Branch allowedTools/activeLeafId persistence & tree-aware truncation (
     expect(preview).toBe('a'.repeat(140));
   });
 
+  it('keeps nested Markdown fences inside tool results and the following answer outside', () => {
+    const store = new ProductStore({
+      dataDir: makeTempDir('osmat-export-data-'), workspaceRoot: makeTempDir('osmat-export-ws-'),
+    });
+    const common = { timestamp: '2026-12-24T00:00:00.000Z', harnessMode: 'pi-sovereign' } as const;
+    const output = '```js\n1+1\n```\n## Install';
+    try {
+      store.createSession({ sessionId: 'nested', title: 'Tool output' });
+      store.appendSessionEntries('nested', [
+        { ...common, id: 't', parentId: null, kind: 'tool_result', toolName: 'exec_shell', content: output },
+        { ...common, id: 'a', parentId: 't', kind: 'assistant', content: 'Answer' },
+      ]);
+      const { markdown } = store.exportSessionMarkdown('nested')!;
+      expect(markdown).toContain(['````text', output, '````', '', '### Assistant'].join('\n'));
+      expect(markdown).toMatch(/\n\nAnswer\n$/);
+    } finally {
+      store.close();
+    }
+  });
+
   it('isolates Markdown exports and persists active-branch lastPreview across switches, root truncation, legacy flat sessions, and SQLite cold restarts', async () => {
     const dataDir = makeTempDir('osmat-export-preview-data-');
     const wsDir = makeTempDir('osmat-export-preview-ws-');
