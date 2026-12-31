@@ -38,6 +38,7 @@ export interface MagpiePluginAdapter {
   resolveEffectiveConnection(override?: { reusePrimaryEndpoint?: boolean }): MagpieEffectiveConnection;
   modelHeaders(endpointBase: string): Record<string, string> | undefined;
   invalidateDashboardCache(): void;
+  abortInFlight?(): void;
   handleRoute(
     req: IncomingMessage,
     res: ServerResponse,
