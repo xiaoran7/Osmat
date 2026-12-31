@@ -36,6 +36,8 @@ export {
   clearApprovalCommandAttempts,
   clearQuestionCommandAttempts,
   extractInitialGlobalInterventions,
+  getApprovalDispatchBlockReason,
+  getQuestionDispatchBlockReason,
   interventionKey,
   isRemoteFrameForSession,
   isStaleIntervention,
@@ -51,9 +53,11 @@ export {
   removeApproval,
   removeQuestion,
   type ApprovalCommandAttempt,
+  type ApprovalDispatchBlockReason,
   type GlobalRemoteApproval,
   type GlobalRemoteQuestion,
   type QuestionCommandAttempt,
+  type QuestionDispatchBlockReason,
 } from './agentHubInterventions';
 
 export type AgentHubGatewayPhase =

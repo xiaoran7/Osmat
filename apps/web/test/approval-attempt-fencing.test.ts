@@ -515,6 +515,7 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
     const mapKey = interventionKey('r1', 'hub-1', 'ap-1');
     let globalApprovals: Record<string, GlobalRemoteApproval> = { [mapKey]: turn1 };
     const runner = makeRunner();
+    const sessionsRef = { current: [makeSession()] };
     const timers = createTimerBag();
     const harness = createHookHarness();
     const getActions = () => {
@@ -522,7 +523,7 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
       harness.cursor = 0;
       const result = useAgentHubActions({
         runners: [runner],
-        sessionsRef: { current: [makeSession()] },
+        sessionsRef,
         navigationEpochRef: { current: 0 },
         activeSession: makeSession(),
         activeRunner: runner,
@@ -553,6 +554,7 @@ describe('composite approval attempt fencing and value-based retry guard', () =>
     const turn1Promise = actions.resolveApproval(turn1 as RemotePendingApproval, true, 'r1');
 
     // Turn 2 arrives reusing approvalId 'ap-1' while turn 1 resolve is still in flight.
+    sessionsRef.current = [makeSession({ currentTurnId: 't2' })];
     globalApprovals = { [mapKey]: turn2 };
     const turn2Outcome = await actions.resolveApproval(turn2 as RemotePendingApproval, true, 'r1');
     expect(turn2Outcome).toBe('pending');

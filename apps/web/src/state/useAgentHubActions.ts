@@ -58,8 +58,8 @@ import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
 import {
   applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, clearQuestionCommandAttempts,
-  questionAttemptKey, rememberApprovalCommandAttempt, rememberQuestionCommandAttempt, removeApproval, removeQuestion,
-  transitionControlFsm,
+  getApprovalDispatchBlockReason, getQuestionDispatchBlockReason, questionAttemptKey, rememberApprovalCommandAttempt,
+  rememberQuestionCommandAttempt, removeApproval, removeQuestion, transitionControlFsm,
   type OptimisticRemotePrompt,
 } from './agentHubFsm';
 import { DEFAULT_PERMISSION, remotePermissionSettings } from '../lib/composerPermissions';
@@ -671,6 +671,15 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       }
       if (notifyWriteBlock(getLiveSessionWriteBlockReason(sessionsRef.current, rid, approval.hubSessionId, runner))) return false;
       const key = approvalAttemptKey(rid, approval);
+      const approvalBlock = getApprovalDispatchBlockReason(sessionsRef.current, rid, approval, approved);
+      if (approvalBlock) {
+        if (approvalBlock === 'stale') {
+          setGlobalApprovals((prev) => removeApproval(prev, rid, approval.approvalId, (a) => approvalAttemptKey(rid, a) === key));
+          void refreshSnapshot({ silent: true, forceHello: true });
+          onToastRef.current('该审批已过期，已同步最新状态');
+        }
+        return false;
+      }
       const guardKey = `approval:${key}`;
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
@@ -723,6 +732,13 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         return 'failed';
       }
       if (notifyWriteBlock(getLiveSessionWriteBlockReason(sessionsRef.current, rid, question.hubSessionId, runner))) return 'failed';
+      if (getQuestionDispatchBlockReason(sessionsRef.current, rid, question)) {
+        deleteQuestionDraft(guardKey);
+        setGlobalQuestions(prev => removeQuestion(prev, rid, question.questionId, q => questionAttemptKey(rid, q) === guardKey));
+        void refreshSnapshot({ silent: true, forceHello: true });
+        onToastRef.current('该追问已过期，已同步最新状态');
+        return 'failed';
+      }
       if (!idempotencyRef.current.tryAcquire(guardKey)) return 'failed';
 
       const clientCmdId = getOrCreateQuestionCmdId(guardKey, answer, makeClientCmdId);
