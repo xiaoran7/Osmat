@@ -79,6 +79,21 @@ const GROUPS: SessionGroup[] = [
 ];
 
 describe('buildGroupedSidebarEntries', () => {
+  it('keeps empty folders manageable after archiving the last session, except in search and Archived', () => {
+    const params = {
+      items: [], groups: GROUPS, collapsedGroupIds: new Set(['g_front']),
+      getRemoteGroupId: () => null, batchMode: false, searchQuery: '', showArchived: false, isEn: false,
+    };
+    const result = buildGroupedSidebarEntries(params);
+    expect(result.hasGroups).toBe(true);
+    expect(result.entries).toMatchObject([
+      { kind: 'group-header', group: GROUPS[0], count: 0, collapsed: true, index: 0 },
+      { kind: 'group-header', group: GROUPS[1], count: 0, collapsed: false, index: 1 },
+    ]);
+    expect(buildGroupedSidebarEntries({ ...params, searchQuery: 'missing' }).entries).toEqual([]);
+    expect(buildGroupedSidebarEntries({ ...params, showArchived: true }).entries).toEqual([]);
+  });
+
   it('keeps ungrouped pinned sessions at top while placing grouped pinned sessions inside their assigned folder', () => {
     const groupedPinnedLocal = makeLocal('native', 'Local', 'g_front');
     if (groupedPinnedLocal.kind === 'local') groupedPinnedLocal.session.pinned = true;

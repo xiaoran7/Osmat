@@ -649,7 +649,7 @@ export function ComposerQueuedBar({
   if (!item) return null;
   const awaiting = Boolean(item.steerRunId && !item.paused);
   const busy = awaiting || items.some(entry => entry.id === sendingId);
-  const paused = item.paused || items[0]?.paused;
+  const paused = Boolean(item.paused || items[0]?.paused);
   const status = awaiting ? (isEn ? 'Awaiting confirmation' : '等待确认')
     : item.steerRunId && item.paused ? (isEn ? 'Unconfirmed' : '待确认')
     : paused ? (isEn ? 'Queue paused' : '队列暂停') : undefined;

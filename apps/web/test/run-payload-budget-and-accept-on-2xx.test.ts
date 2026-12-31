@@ -17,7 +17,7 @@ import { MESSAGES } from '../src/i18n/messages';
 import { STORE_TOAST_MESSAGES_ZH } from '../src/i18n/storeToastMessagesZh';
 import { useProductRunActions, type ProductRunActionsDeps } from '../src/state/productRunActions';
 import { getComposerText, setComposerTextValue } from '../src/state/ephemeralStores';
-import type { QueuedFollowUpItem } from '../src/state/productSessionTree';
+import { settleSessionQueue, type QueuedFollowUpItem } from '../src/state/productSessionTree';
 import * as productSseClient from '../src/state/productSseClient';
 import { DEFAULT_PRODUCT_SETTINGS } from '../src/state/productApiClient';
 import type { ComposerDocumentAttachment, ComposerImageAttachment, QuotedSnippet } from '../src/types/product';
@@ -437,8 +437,23 @@ describe('Accept-on-2xx draft clearing and HTTP 413 handling', () => {
     const later = { ...queued, id: 'later', text: 'Next', createdAt: 2 };
     harness.deps.setQueuedBySession({ sess_1: [queued, later] });
     expect(await harness.actions.steerActiveRun(queued.text, undefined, queued.id)).toBe(false);
-    expect(harness.getQueued().sess_1).toEqual([{ ...queued, paused: true }, later]);
+    const queues = harness.getQueued();
+    expect(settleSessionQueue(queues, 'sess_1', false).next).toBeUndefined();
+    expect(queues.sess_1).toEqual([{ ...queued, paused: 'payload_too_large' }, later]);
     expect(harness.pushToast).toHaveBeenCalledWith(STORE_TOAST_MESSAGES_ZH.toastPayloadTooLarge);
+  });
+
+  it('does not resubmit a queued HTTP 413 after a later successful run in the same session', async () => {
+    globalThis.fetch = vi.fn(async () => new Response('', { status: 413 })) as typeof fetch;
+    const harness = createRunActionsHarness();
+    const queued = { id: 'saved', sessionId: 'sess_1', text: 'Continue', createdAt: 1, documents: [makeExistingDocument('doc', 64)] };
+    harness.deps.setQueuedBySession({ sess_1: [queued] });
+    await harness.actions.sendPrompt(queued.text, queued.sessionId, { queuedId: queued.id, documents: queued.documents });
+    const queues = harness.getQueued();
+    expect(settleSessionQueue(queues, 'sess_1', false).next).toBeUndefined();
+    expect(queues.sess_1).toEqual([{ ...queued, paused: 'payload_too_large' }]);
+    const other = { ...queued, id: 'other', sessionId: 'sess_2' };
+    expect(settleSessionQueue({ ...queues, sess_2: [other] }, 'sess_1', false).next).toBe(other);
   });
 
   it('drops HTTP 413 steer without re-queuing, preserves composer inputs, and shows payload-too-large toast', async () => {

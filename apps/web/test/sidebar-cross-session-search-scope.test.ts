@@ -97,6 +97,7 @@ import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarSearchHits, type SidebarSearchHitsProps } from '../src/components/SidebarSearchHits';
 import type { RemoteRunnerInfo, RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
 import type { SessionSearchHit } from '../src/state/sessionSearchClient';
+import { DEFAULT_PRODUCT_SETTINGS } from '../src/state/productApiClient';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
 
@@ -277,6 +278,21 @@ describe('Sidebar cross-session search scope gating', () => {
     } as unknown as AgentHubGlobalStore;
     return { store, hub, clearRemoteTarget, jumpToSessionEntry, selectSession };
   }
+
+  it.each(['all', 'pinned'] as const)('renders empty folder controls only in the all tab: %s', sessionFilter => {
+    const { store, hub } = buildFixtures({
+      sessions: [makeLocalSession('last', { archived: true })],
+      settings: {
+        ...DEFAULT_PRODUCT_SETTINGS,
+        sessionGroups: [{ id: 'group', name: 'Workspace folder', order: 0, createdAt: '2026-12-30', updatedAt: '2026-12-30' }],
+      },
+      sessionFilter, sessionSearchQuery: '',
+    }, { sessions: [], activeTarget: null });
+    harnessBox.current = createHarness();
+    const html = renderToStaticMarkup(PanelFn({ store, agentHub: hub, isMobile: false }));
+    expect(html.includes('ah-sb-group-more-btn')).toBe(sessionFilter === 'all');
+    expect(html.includes('Workspace folder')).toBe(sessionFilter === 'all');
+  });
 
   it('disables SidebarSearchHits for remote device and non-Osmat agent filters, shows empty state, and preserves hub.activeTarget', () => {
     const { store, hub, clearRemoteTarget } = buildFixtures();

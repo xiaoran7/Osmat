@@ -267,7 +267,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
     () => buildGroupedSidebarEntries({
       items: model.items,
       pinned,
-      groups: sessionGroups,
+      groups: !model.items.length && (showPinned || tabPool.length > 0) ? [] : sessionGroups,
       collapsedGroupIds: groupCtl.collapsedIds,
       getRemoteGroupId: groupCtl.remoteGroups.getGroupId,
       batchMode,
@@ -275,7 +275,7 @@ export const SidebarAgentHubPanel = memo(function SidebarAgentHubPanel({
       showArchived,
       isEn,
     }),
-    [model.items, pinned, sessionGroups, groupCtl.collapsedIds, groupCtl.remoteGroups.getGroupId, batchMode, deferredSearchQuery, showArchived, isEn],
+    [model.items, pinned, sessionGroups, showPinned, tabPool.length, groupCtl.collapsedIds, groupCtl.remoteGroups.getGroupId, batchMode, deferredSearchQuery, showArchived, isEn],
   );
   const displayedPool = groupedModel.entries;
   const activeFiltered = useMemo(
