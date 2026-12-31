@@ -7,8 +7,9 @@ import type {
   RemoteSessionDetail,
 } from "./remote-types.js";
 import {
-  computeResumeStartCursor,
+  fetchSessionDetailWithEvents,
   fetchSessionEventsSince,
+  resolveSessionEventSyncPlan,
   type RemoteEventsBatchResponse,
 } from "./remote-sse-sync.js";
 
@@ -185,13 +186,17 @@ export async function preloadSingleWebSession({
   const hubSessionId = session.binding.hub_session_id;
   const sessionKey = `${runnerId}/${hubSessionId}`;
 
-  const detail = await requestWithIdentity<RemoteSessionDetail>(
-    `/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hubSessionId)}`,
-    undefined,
-    25000,
-    undefined,
-    signal,
-    "low",
+  const detail = await fetchSessionDetailWithEvents(
+    requestWithIdentity,
+    runnerId,
+    hubSessionId,
+    {
+      after: existingMeta?.cursor,
+      epoch: existingMeta?.replayEpoch,
+      timeoutMs: 25000,
+      signal,
+      priority: "low",
+    },
   );
   if (signal.aborted) return null;
 
@@ -220,20 +225,22 @@ export async function preloadSingleWebSession({
 
   if (
     detail.cursor > lastPolledGlobalCursor ||
-    (lastPolledGlobalCursor < 0 && httpCursor === 0)
+    (lastPolledGlobalCursor < 0 && httpCursor === 0) ||
+    detail.events_truncated === true
   ) {
     const epochQuery =
       detail.replay_epoch === undefined
         ? ""
         : `&epoch=${encodeURIComponent(detail.replay_epoch)}`;
-    const resumeStart = detail.resume
-      ? computeResumeStartCursor(detail.resume)
-      : 0;
-    const jumpToResume = resumeStart > httpCursor;
+    const { jumpToResume, embeddedTruncated, startCursor, initialBatch } =
+      resolveSessionEventSyncPlan(detail, httpCursor);
     if (jumpToResume) {
       accumulated = [];
+      if (embeddedTruncated) {
+        httpCursor = 0;
+        lastPolledGlobalCursor = -1;
+      }
     }
-    const startCursor = jumpToResume ? resumeStart : httpCursor;
     const result = await fetchSessionEventsSince({
       requestPage: (after) =>
         requestWithIdentity<RemoteEventsBatchResponse>(
@@ -255,11 +262,13 @@ export async function preloadSingleWebSession({
         httpCursor = 0;
         lastPolledGlobalCursor = -1;
       },
+      initialBatch,
     });
     if (signal.aborted) return null;
-    httpCursor = result.truncatedReset
-      ? result.nextHttpCursor
-      : Math.max(httpCursor, result.nextHttpCursor);
+    httpCursor =
+      result.truncatedReset || embeddedTruncated
+        ? result.nextHttpCursor
+        : Math.max(httpCursor, result.nextHttpCursor);
   }
 
   return {

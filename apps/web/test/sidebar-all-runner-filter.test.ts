@@ -37,6 +37,25 @@ function makeSession(
 }
 
 describe('buildAgentHubSidebarModel all-runner filter preservation', () => {
+  it('keeps repeated workspace ids scoped to the reporting workstation', () => {
+    const runners = ['east', 'west'].map(id => makeRunner({
+      id,
+      workspaceLabels: { 'ws-shared': `/work/${id}` },
+      candidates: ['first', 'second'].map(providerSessionId => ({
+        providerSessionId, workspacePath: 'ws-shared', title: providerSessionId, provider: 'codex',
+      })),
+    }));
+    const model = buildAgentHubSidebarModel({
+      runners, sessions: [], selectedRunnerId: 'all', selectedAgentId: 'all',
+      searchQuery: '', pendingCountForSession: () => 0,
+    });
+    expect(model.items).toHaveLength(4);
+    for (const item of model.items) {
+      expect(item.workspaceLeaf).toBe(item.runnerId);
+      expect(item.workspacePath).toBe(`/work/${item.runnerId}`);
+    }
+  });
+
   it('keeps online and offline/cached workstation sessions when only one runner is listed and selectedRunnerId is "all"', () => {
     const runnerA = makeRunner({ id: 'runner-a', deviceName: 'Office PC' });
     const onlineSession = makeSession({

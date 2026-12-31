@@ -422,10 +422,15 @@ pub(crate) static CLAUDE_CODE_GATEWAY_CACHE: RwLock<
     Option<(Instant, Option<ClaudeGatewayProfile>)>,
 > = RwLock::new(None);
 
-#[cfg(not(test))]
-pub(crate) static CLAUDE_DESKTOP_GATEWAY_CACHE: RwLock<
-    Option<(Instant, Option<ClaudeGatewayProfile>)>,
-> = RwLock::new(None);
+pub(crate) type DesktopGatewayCacheKey = (BuiltinMagpieFallback, u64);
+pub(crate) type DesktopGatewayCacheEntry = (
+    Instant,
+    DesktopGatewayCacheKey,
+    ClaudeGatewayDiscoveryOutcome,
+);
+
+pub(crate) static CLAUDE_DESKTOP_GATEWAY_CACHE: RwLock<Option<DesktopGatewayCacheEntry>> =
+    RwLock::new(None);
 
 /// Invalidate in-memory cached upstream models, forcing a fresh fetch on the next call.
 pub fn invalidate_claude_gateway_cache() {
@@ -440,7 +445,6 @@ pub fn invalidate_claude_gateway_cache() {
     if let Ok(mut guard) = CLAUDE_CODE_GATEWAY_CACHE.write() {
         *guard = None;
     }
-    #[cfg(not(test))]
     if let Ok(mut guard) = CLAUDE_DESKTOP_GATEWAY_CACHE.write() {
         *guard = None;
     }

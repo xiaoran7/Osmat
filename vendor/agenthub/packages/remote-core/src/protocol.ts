@@ -126,6 +126,7 @@ export interface RemoteReady {
   provider?: string;
   host_generation: string;
   device_name?: string;
+  runner_version?: string;
   workspaces: string[];
   workspace_labels?: Record<string, string>;
   sessions: RemoteBinding[];
