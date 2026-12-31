@@ -81,6 +81,23 @@ describe('@osmat/plugins model-discovery-pipeline', () => {
     ).toBe(true);
   });
 
+  it('filters speech synthesis models by model name, not by provider or substring', () => {
+    const models = parseDiscoveredModelsPayload([
+      'openai/tts-1-hd', 'gpt-4o-mini-tts', 'openai/gpt-4o-mini-tts-2025-12-15',
+      'openai/gpt-4o-mini', 'tts-provider/chat', 'watts-chat',
+    ]);
+    expect(models.map(m => m.id)).toEqual(['openai/gpt-4o-mini', 'tts-provider/chat', 'watts-chat']);
+  });
+
+  it('classifies partial gateway records even when they already carry a tier', () => {
+    const partial = { id: 'cloud-m', displayName: 'Cloud Model', provider: 'cloud', tier: 'workhorse' };
+    const [model] = parseDiscoveredModelsPayload({ data: [partial] });
+    expect(model).toEqual(parseDiscoveredModelsPayload([partial], { preservePreclassified: false })[0]);
+    expect(model?.modalities.input).toContain('text');
+    expect(model?.displayName).toBe('Cloud Model');
+    expect(model?.provider).toBe('cloud');
+  });
+
   it('backfills unknown capabilities from builtin catalog while preserving explicit upstream values', () => {
     const adapter = createMagpieGatewayAdapter();
     const catalog = getDefaultModelCatalog();

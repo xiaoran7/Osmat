@@ -83,7 +83,7 @@ export function isChatCapableDiscoveredModel(item: unknown): item is RawModelMet
     lower.includes('rerank') ||
     lower.includes('whisper') ||
     lower.includes('moderation') ||
-    lower.startsWith('tts-')
+    /(^|[-_])tts([-_]|$)/.test(lower.slice(lower.lastIndexOf('/') + 1))
   ) {
     return false;
   }
@@ -223,13 +223,22 @@ export function backfillModelDescriptorFromBuiltin(
 
 function isPreclassifiedModelDescriptor(item: unknown): item is ModelDescriptor {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
-  const rec = item as Record<string, unknown>;
+  const rec = item as Partial<ModelDescriptor>;
   return (
     typeof rec.id === 'string' &&
     rec.id.trim().length > 0 &&
     typeof rec.tier === 'string' &&
     typeof rec.displayName === 'string' &&
-    typeof rec.provider === 'string'
+    typeof rec.provider === 'string' &&
+    Number.isFinite(rec.tierScore) &&
+    Array.isArray(rec.tierReasons) &&
+    Number.isFinite(rec.contextWindow) &&
+    Number.isFinite(rec.maxOutputTokens) &&
+    typeof rec.reasoning === 'boolean' &&
+    Array.isArray(rec.supportedEfforts) &&
+    Array.isArray(rec.modalities?.input) &&
+    Array.isArray(rec.modalities?.output) &&
+    typeof rec.preferredWireApi === 'string'
   );
 }
 
