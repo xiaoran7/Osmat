@@ -22,6 +22,53 @@ struct ProviderSlice {
     zst: Vec<u8>,
 }
 
+struct PluginSlice {
+    plugin_state_gen: u64,
+    scanned_at: Instant,
+    has_running: bool,
+    digest: [u8; 32],
+    structural_digest: [u8; 32],
+    zst: Vec<u8>,
+}
+
+fn running_recheck_window(has_subs: bool) -> Duration {
+    if has_subs {
+        SCAN_RUNNING_RECHECK_WINDOW
+    } else {
+        SCAN_RUNNING_BG_RECHECK_WINDOW
+    }
+}
+
+fn plugin_slice_ttl(has_running: bool, has_subs: bool) -> Duration {
+    if has_running {
+        running_recheck_window(has_subs)
+    } else {
+        SCAN_IDLE_SKIP_WINDOW
+    }
+}
+
+fn build_provider_slice(
+    fs_seq: u64,
+    items: Vec<Value>,
+) -> ([u8; 32], [u8; 32], Option<ProviderSlice>) {
+    let has_running = slice_has_running(&items);
+    let sd = structural_slice_digest(&items);
+    let (d, zst) = compress_sessions_with_digest(&items);
+    drop(items);
+    (
+        d,
+        sd,
+        Some(ProviderSlice {
+            fs_seq,
+            scanned_at: Instant::now(),
+            has_running,
+            digest: d,
+            structural_digest: sd,
+            zst,
+        }),
+    )
+}
+
 #[derive(Default)]
 struct LocalStoreCache {
     /// Timestamp and combined SHA-256 digest across all provider slices.
@@ -33,7 +80,7 @@ struct LocalStoreCache {
     /// re-walks Claude (zero DOM allocations for unchanged providers).
     claude_slice: Option<ProviderSlice>,
     antigravity_slice: Option<ProviderSlice>,
-    plugins_slice: Option<([u8; 32], Vec<u8>)>,
+    plugins_slice: Option<PluginSlice>,
     /// Short-lived decoded snapshot shared across burst readers and evicted when idle.
     decoded_items: Option<(Instant, Arc<Vec<Value>>)>,
     /// `live_watcher::fs_change_seq()` observed when the last scan started.
@@ -220,138 +267,198 @@ fn structural_slice_digest(items: &[Value]) -> [u8; 32] {
     h.finalize().into()
 }
 
-fn run_scan_pass() {
-    let mut reset_guard = ScanResetGuard { completed: false };
-    loop {
-        let scan_fs_seq = crate::live_watcher::fs_change_seq();
-        let claude_seq = crate::live_watcher::fs_change_seq_claude();
-        let ag_seq = crate::live_watcher::fs_change_seq_antigravity();
-        let claude_watched = crate::live_watcher::is_watching_claude();
-        let ag_watched = crate::live_watcher::is_watching_antigravity();
-        let has_subs = crate::live::has_subscribers();
-        let unwatched_ttl = if has_subs {
-            SCAN_UNWATCHED_SUBSCRIBER_WINDOW
-        } else {
-            SCAN_BG_DEBOUNCE_WINDOW
-        };
-        let (claude_reuse_digest, ag_reuse_digest, force_all, first_scan) = local_store_cache()
+struct ScanPassInputs {
+    scan_fs_seq: u64,
+    claude_seq: u64,
+    ag_seq: u64,
+    plugin_state_gen: u64,
+    claude_watched: bool,
+    ag_watched: bool,
+    has_subs: bool,
+}
+
+struct ScanPassOutcome {
+    should_repeat: bool,
+    rescanned_any: bool,
+    sessions_changed: bool,
+}
+
+fn reusable_provider_digest(
+    slice: Option<&ProviderSlice>,
+    expected_seq: u64,
+    ttl: Duration,
+) -> Option<([u8; 32], [u8; 32])> {
+    slice.and_then(|s| {
+        (s.fs_seq == expected_seq && s.scanned_at.elapsed() < ttl)
+            .then_some((s.digest, s.structural_digest))
+    })
+}
+
+fn run_scan_pass_once<FC, FA, FP>(
+    cache_lock: &Mutex<LocalStoreCache>,
+    inputs: ScanPassInputs,
+    collect_claude: FC,
+    collect_ag: FA,
+    collect_plugins: FP,
+) -> Option<ScanPassOutcome>
+where
+    FC: FnOnce() -> Vec<Value>,
+    FA: FnOnce() -> Vec<Value>,
+    FP: FnOnce() -> Vec<Value>,
+{
+    let unwatched_ttl = if inputs.has_subs {
+        SCAN_UNWATCHED_SUBSCRIBER_WINDOW
+    } else {
+        SCAN_BG_DEBOUNCE_WINDOW
+    };
+    let (claude_reuse_digest, ag_reuse_digest, plugins_reuse_digest, force_all, first_scan) =
+        cache_lock
             .lock()
             .map(|mut c| {
                 let force = c.force_all;
                 c.force_all = false;
                 let first = c.snapshot_meta.is_none();
-                let cl_d = (!force)
-                    .then(|| {
-                        c.claude_slice.as_ref().and_then(|s| {
-                            let ttl = if s.has_running {
-                                if has_subs {
-                                    SCAN_RUNNING_RECHECK_WINDOW
-                                } else {
-                                    SCAN_RUNNING_BG_RECHECK_WINDOW
-                                }
-                            } else if claude_watched {
-                                SCAN_IDLE_SKIP_WINDOW
-                            } else {
-                                unwatched_ttl
-                            };
-                            (s.fs_seq == claude_seq && s.scanned_at.elapsed() < ttl)
-                                .then_some((s.digest, s.structural_digest))
-                        })
-                    })
-                    .flatten();
-                let ag_d = (!force)
-                    .then(|| {
-                        c.antigravity_slice.as_ref().and_then(|s| {
-                            // `live.rs` polls `antigravity_live_digest()` and bumps
-                            // `FS_CHANGE_ANTIGRAVITY` on any Running <-> Idle change,
-                            // so watched Antigravity never needs blind 15s re-walks.
-                            let ttl = if ag_watched {
-                                SCAN_IDLE_SKIP_WINDOW
-                            } else if s.has_running {
-                                if has_subs {
-                                    SCAN_RUNNING_RECHECK_WINDOW
-                                } else {
-                                    SCAN_RUNNING_BG_RECHECK_WINDOW
-                                }
-                            } else {
-                                unwatched_ttl
-                            };
-                            (s.fs_seq == ag_seq && s.scanned_at.elapsed() < ttl)
-                                .then_some((s.digest, s.structural_digest))
-                        })
-                    })
-                    .flatten();
-                (cl_d, ag_d, force, first)
+                if force {
+                    return (None, None, None, true, first);
+                }
+                let cl_ttl = c.claude_slice.as_ref().map_or(unwatched_ttl, |s| {
+                    if s.has_running {
+                        running_recheck_window(inputs.has_subs)
+                    } else if inputs.claude_watched {
+                        SCAN_IDLE_SKIP_WINDOW
+                    } else {
+                        unwatched_ttl
+                    }
+                });
+                let cl_d =
+                    reusable_provider_digest(c.claude_slice.as_ref(), inputs.claude_seq, cl_ttl);
+                let ag_ttl = c.antigravity_slice.as_ref().map_or(unwatched_ttl, |s| {
+                    if inputs.ag_watched {
+                        SCAN_IDLE_SKIP_WINDOW
+                    } else if s.has_running {
+                        running_recheck_window(inputs.has_subs)
+                    } else {
+                        unwatched_ttl
+                    }
+                });
+                let ag_d =
+                    reusable_provider_digest(c.antigravity_slice.as_ref(), inputs.ag_seq, ag_ttl);
+                let pl_d = c.plugins_slice.as_ref().and_then(|s| {
+                    let ttl = plugin_slice_ttl(s.has_running, inputs.has_subs);
+                    (s.plugin_state_gen == inputs.plugin_state_gen && s.scanned_at.elapsed() < ttl)
+                        .then_some((s.digest, s.structural_digest))
+                });
+                (cl_d, ag_d, pl_d, false, first)
             })
-            .unwrap_or((None, None, true, true));
+            .unwrap_or((None, None, None, true, true));
 
-        // Cleared before the stores are read, so only a store that reported a
-        // change during this pass can make it publish.
+    let (claude_digest, claude_struct_digest, new_claude_slice) = match claude_reuse_digest {
+        Some((d, sd)) if !force_all => (d, sd, None),
+        _ => build_provider_slice(inputs.claude_seq, collect_claude()),
+    };
+    let (ag_digest, ag_struct_digest, new_ag_slice) = match ag_reuse_digest {
+        Some((d, sd)) if !force_all => (d, sd, None),
+        _ => build_provider_slice(inputs.ag_seq, collect_ag()),
+    };
+    let (plugins_digest, plugins_struct_digest, new_plugins_slice) = match plugins_reuse_digest {
+        Some((d, sd)) if !force_all => (d, sd, None),
+        _ => {
+            let plugin_items = collect_plugins();
+            let has_running = slice_has_running(&plugin_items);
+            let (d, sd, zst) = if plugin_items.is_empty() {
+                ([0u8; 32], [0u8; 32], Vec::new())
+            } else {
+                let sd = structural_slice_digest(&plugin_items);
+                let (d, zst) = compress_sessions_with_digest(&plugin_items);
+                (d, sd, zst)
+            };
+            let slice = PluginSlice {
+                plugin_state_gen: inputs.plugin_state_gen,
+                scanned_at: Instant::now(),
+                has_running,
+                digest: d,
+                structural_digest: sd,
+                zst,
+            };
+            (d, sd, Some(slice))
+        }
+    };
+
+    let digest = combine_digests(&claude_digest, &ag_digest, &plugins_digest);
+    let structural_digest = combine_digests(
+        &claude_struct_digest,
+        &ag_struct_digest,
+        &plugins_struct_digest,
+    );
+    let mut cache = cache_lock.lock().ok()?;
+    let rescanned_any = first_scan
+        || new_claude_slice.is_some()
+        || new_ag_slice.is_some()
+        || new_plugins_slice.is_some();
+    if new_claude_slice.is_some() {
+        cache.claude_slice = new_claude_slice;
+    }
+    if new_ag_slice.is_some() {
+        cache.antigravity_slice = new_ag_slice;
+    }
+    if new_plugins_slice.is_some() {
+        cache.plugins_slice = new_plugins_slice;
+    }
+    let sessions_changed = cache
+        .snapshot_meta
+        .as_ref()
+        .is_none_or(|(_, prev)| prev != &digest);
+    let structural_changed = cache
+        .structural_meta
+        .as_ref()
+        .is_none_or(|prev| prev != &structural_digest);
+    cache.snapshot_meta = Some((Instant::now(), digest));
+    cache.structural_meta = Some(structural_digest);
+    if sessions_changed {
+        cache.decoded_items = None;
+        cache.generation = cache.generation.wrapping_add(1).max(1);
+    }
+    if structural_changed {
+        cache.structural_generation = cache.structural_generation.wrapping_add(1).max(1);
+    }
+    cache.last_fs_seq = inputs.scan_fs_seq;
+    let should_repeat = std::mem::replace(&mut cache.again, false);
+    if !should_repeat {
+        cache.scanning = false;
+    }
+    Some(ScanPassOutcome {
+        should_repeat,
+        rescanned_any,
+        sessions_changed,
+    })
+}
+
+fn run_scan_pass() {
+    let mut reset_guard = ScanResetGuard { completed: false };
+    loop {
+        let inputs = ScanPassInputs {
+            scan_fs_seq: crate::live_watcher::fs_change_seq(),
+            claude_seq: crate::live_watcher::fs_change_seq_claude(),
+            ag_seq: crate::live_watcher::fs_change_seq_antigravity(),
+            plugin_state_gen: crate::plugins::state_generation(),
+            claude_watched: crate::live_watcher::is_watching_claude(),
+            ag_watched: crate::live_watcher::is_watching_antigravity(),
+            has_subs: crate::live::has_subscribers(),
+        };
         let _ = crate::collectors::take_store_change();
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let (claude_digest, claude_struct_digest, new_claude_slice) = match claude_reuse_digest {
-            Some((d, sd)) if !force_all => (d, sd, None),
-            _ => {
-                let items = collect_claude_store_items(now_ms);
-                let has_running = slice_has_running(&items);
-                let sd = structural_slice_digest(&items);
-                let (d, zst) = compress_sessions_with_digest(&items);
-                drop(items);
-                (
-                    d,
-                    sd,
-                    Some(ProviderSlice {
-                        fs_seq: claude_seq,
-                        scanned_at: Instant::now(),
-                        has_running,
-                        digest: d,
-                        structural_digest: sd,
-                        zst,
-                    }),
-                )
-            }
+        let Some(outcome) = run_scan_pass_once(
+            local_store_cache(),
+            inputs,
+            || collect_claude_store_items(now_ms),
+            collect_antigravity_store_items,
+            crate::plugins::discover_all_plugin_sessions,
+        ) else {
+            return;
         };
-        let (ag_digest, ag_struct_digest, new_ag_slice) = match ag_reuse_digest {
-            Some((d, sd)) if !force_all => (d, sd, None),
-            _ => {
-                let items = collect_antigravity_store_items();
-                let has_running = slice_has_running(&items);
-                let sd = structural_slice_digest(&items);
-                let (d, zst) = compress_sessions_with_digest(&items);
-                drop(items);
-                (
-                    d,
-                    sd,
-                    Some(ProviderSlice {
-                        fs_seq: ag_seq,
-                        scanned_at: Instant::now(),
-                        has_running,
-                        digest: d,
-                        structural_digest: sd,
-                        zst,
-                    }),
-                )
-            }
-        };
-        let plugin_items = crate::plugins::discover_all_plugin_sessions();
-        let (plugins_digest, plugins_struct_digest, plugins_zst) = if plugin_items.is_empty() {
-            ([0u8; 32], [0u8; 32], Vec::new())
-        } else {
-            let sd = structural_slice_digest(&plugin_items);
-            let (d, zst) = compress_sessions_with_digest(&plugin_items);
-            (d, sd, zst)
-        };
-        drop(plugin_items);
-
-        let digest = combine_digests(&claude_digest, &ag_digest, &plugins_digest);
-        let structural_digest = combine_digests(
-            &claude_struct_digest,
-            &ag_struct_digest,
-            &plugins_struct_digest,
-        );
         let stores_changed = crate::collectors::take_store_change();
         // Only walk the usage ledger in the background when a live console
         // subscriber is connected AND usage was recently queried; prevents
@@ -363,53 +470,20 @@ fn run_scan_pass() {
         } else {
             false
         };
-        let Ok(mut cache) = local_store_cache().lock() else {
-            return;
-        };
-        let rescanned_any = first_scan || new_claude_slice.is_some() || new_ag_slice.is_some();
-        if let Some(updated) = new_claude_slice {
-            cache.claude_slice = Some(updated);
-        }
-        if let Some(updated) = new_ag_slice {
-            cache.antigravity_slice = Some(updated);
-        }
-        cache.plugins_slice = Some((plugins_digest, plugins_zst));
-        let sessions_changed = match &cache.snapshot_meta {
-            Some((_, previous_digest)) => previous_digest != &digest,
-            None => true,
-        };
-        let structural_changed = match &cache.structural_meta {
-            Some(previous) => previous != &structural_digest,
-            None => true,
-        };
-        let now = Instant::now();
-        cache.snapshot_meta = Some((now, digest));
-        cache.structural_meta = Some(structural_digest);
-        if sessions_changed {
-            cache.decoded_items = None;
-            cache.generation = cache.generation.wrapping_add(1).max(1);
-        }
-        if structural_changed {
-            cache.structural_generation = cache.structural_generation.wrapping_add(1).max(1);
-        }
-        cache.last_fs_seq = scan_fs_seq;
-        if !cache.again {
-            cache.scanning = false;
+        if !outcome.should_repeat {
             reset_guard.completed = true;
-            drop(cache);
-            if rescanned_any {
+            if outcome.rescanned_any {
                 crate::collectors::meta_disk_cache::clear_all_transcript_meta_ram_caches();
                 crate::memory_trim::trim_os_allocator();
             }
             // Published only now, once the snapshot is in place: a subscriber
             // that wakes up and reads /api/dashboard sees the pass that
             // notified it, not the one before.
-            if sessions_changed || stores_changed || usage_changed {
+            if outcome.sessions_changed || stores_changed || usage_changed {
                 crate::live::publish();
             }
             return;
         }
-        cache.again = false;
     }
 }
 
@@ -434,6 +508,7 @@ pub(crate) fn release_idle_decoded_cache(idle_for: Duration) -> bool {
 /// Skips redundant walks when OS filesystem watchers report zero changes.
 pub fn wake_scan() {
     let cur_fs_seq = crate::live_watcher::fs_change_seq();
+    let cur_plugin_gen = crate::plugins::state_generation();
     let all_watched =
         crate::live_watcher::is_watching_claude() && crate::live_watcher::is_watching_antigravity();
     let has_subs = crate::live::has_subscribers();
@@ -444,18 +519,22 @@ pub fn wake_scan() {
         let Some((ts, _)) = cache.snapshot_meta.as_ref() else {
             return false;
         };
+        if cache
+            .plugins_slice
+            .as_ref()
+            .is_some_and(|s| s.plugin_state_gen != cur_plugin_gen)
+        {
+            return false;
+        }
         let claude_running = cache.claude_slice.as_ref().is_some_and(|s| s.has_running);
         let ag_unwatched_running = !crate::live_watcher::is_watching_antigravity()
             && cache
                 .antigravity_slice
                 .as_ref()
                 .is_some_and(|s| s.has_running);
-        let idle_window = if claude_running || ag_unwatched_running {
-            if has_subs {
-                SCAN_RUNNING_RECHECK_WINDOW
-            } else {
-                SCAN_RUNNING_BG_RECHECK_WINDOW
-            }
+        let plugins_running = cache.plugins_slice.as_ref().is_some_and(|s| s.has_running);
+        let idle_window = if claude_running || ag_unwatched_running || plugins_running {
+            running_recheck_window(has_subs)
         } else if all_watched {
             SCAN_IDLE_SKIP_WINDOW
         } else if has_subs {
@@ -593,7 +672,7 @@ pub(crate) fn cached_local_store_sessions() -> Arc<Vec<Value>> {
         let pl = cache
             .plugins_slice
             .as_ref()
-            .map(|(_, z)| z.clone())
+            .map(|s| s.zst.clone())
             .unwrap_or_default();
         (cl, ag, pl, cache.generation)
     };
@@ -713,50 +792,5 @@ fn collect_antigravity_store_items() -> Vec<Value> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn structural_slice_digest_ignores_tokens_and_detects_status_change() {
-        let base = vec![json!({
-            "id": "antigravity_abc",
-            "provider": "antigravity",
-            "cwd": "/repo",
-            "name": "Chat",
-            "model": "gemini-3",
-            "status": { "type": "running" },
-            "prompt_tokens": 100,
-            "last_activity_at_ms": 1000
-        })];
-        let token_tick = vec![json!({
-            "id": "antigravity_abc",
-            "provider": "antigravity",
-            "cwd": "/repo",
-            "name": "Chat",
-            "model": "gemini-3",
-            "status": { "type": "running" },
-            "prompt_tokens": 999_999,
-            "last_activity_at_ms": 9999
-        })];
-        let status_idle = vec![json!({
-            "id": "antigravity_abc",
-            "provider": "antigravity",
-            "cwd": "/repo",
-            "name": "Chat",
-            "model": "gemini-3",
-            "status": { "type": "idle" },
-            "prompt_tokens": 999_999,
-            "last_activity_at_ms": 9999
-        })];
-        assert_eq!(
-            structural_slice_digest(&base),
-            structural_slice_digest(&token_tick)
-        );
-        assert_ne!(
-            structural_slice_digest(&base),
-            structural_slice_digest(&status_idle)
-        );
-        let (_, encoded) = compress_sessions_with_digest(&base);
-        assert_eq!(decompress_sessions(&encoded), base);
-    }
-}
+#[path = "local_store_scanner_tests.rs"]
+mod tests;
