@@ -13,7 +13,7 @@ import {
   type DynamicPresetId,
   type OsmatUiPreferences,
 } from '../state/uiPreferences';
-import { setRuntimeBackdropMediaUnavailable } from '../state/uiPrefsAppearance';
+import { isExternalVideoUrl, setRuntimeBackdropMediaUnavailable } from '../state/uiPrefsAppearance';
 
 export const DYNAMIC_PRESET_COLORS: Record<DynamicPresetId, [string, string, string]> = {
   aurora: ['#267861', '#0ea5e9', '#64b596'],
@@ -110,7 +110,7 @@ export const DynamicBackdrop = memo(function DynamicBackdrop({
   const isVideoMedia =
     background.mode === 'media' &&
     Boolean(mediaSrc) &&
-    (background.mediaKind === 'video' || /\.(mp4|webm|mov)(\?.*)?$/i.test(mediaSrc));
+    (background.mediaKind === 'video' || isExternalVideoUrl(mediaSrc));
 
   const [c1, c2, c3] =
     background.mode === 'diy'

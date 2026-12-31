@@ -28,7 +28,7 @@ import {
   type OsmatUiPreferences,
   type UpdateUiPrefsFn,
 } from '../state/uiPreferences';
-import { isLightUltraGlassActive, probeCustomMediaLoadable } from '../state/uiPrefsAppearance';
+import { isExternalVideoUrl, isLightUltraGlassActive, probeCustomMediaLoadable } from '../state/uiPrefsAppearance';
 import { IconClose, IconPlus } from './Icons';
 import { BottomSheet, SegmentedControl } from './Primitives';
 
@@ -332,7 +332,7 @@ export function SettingsBackgroundSheet({
       );
       return;
     }
-    const isVideo = /\.(mp4|webm|mov)(\?.*)?$/i.test(clean);
+    const isVideo = isExternalVideoUrl(clean);
     abortPendingBlobSave();
     const seq = ++probeSeqRef.current;
     setVerifyingMedia(true);
@@ -396,8 +396,7 @@ export function SettingsBackgroundSheet({
     }));
   };
 
-  const isVideoPreview =
-    bg.mediaKind === 'video' || /\.(mp4|webm|mov)(\?.*)?$/i.test(activeMediaPreview);
+  const isVideoPreview = bg.mediaKind === 'video' || isExternalVideoUrl(activeMediaPreview);
   const isDarkDom = resolvedTheme
     ? resolvedTheme === 'dark'
     : typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark';

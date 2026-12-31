@@ -15,15 +15,24 @@ export { ACCENT_PALETTES, type AccentPaletteTokens };
 
 export const DEFAULT_MEDIA_PROBE_TIMEOUT_MS = 8000;
 
-export function isValidExternalMediaUrl(raw: string): boolean {
+function parseExternalMediaUrl(raw: string): URL | null {
   const trimmed = raw.trim();
-  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return false;
+  if (!/^https?:\/\//i.test(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+export function isValidExternalMediaUrl(raw: string): boolean {
+  return parseExternalMediaUrl(raw) !== null;
+}
+
+export function isExternalVideoUrl(raw: string): boolean {
+  const url = parseExternalMediaUrl(raw);
+  return url !== null && /\.(mp4|webm|mov)$/i.test(url.pathname);
 }
 
 let runtimeMediaBackdropUnavailable = false;

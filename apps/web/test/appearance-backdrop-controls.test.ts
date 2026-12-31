@@ -630,6 +630,28 @@ describe('probeCustomMediaLoadable and SettingsBackgroundSheet pre-apply validat
     await expect(errPromise).resolves.toBe(false);
   });
 
+  it.each([
+    ['https://example.com/clip.MP4#t=5', 'video'],
+    ['https://example.com/poster.jpg?source=movie.mp4', 'img'],
+  ])('uses the path to select the probe, preview, and backdrop for %s', async (mediaExternalUrl, tag) => {
+    const prefs = makePrefs({ background: { ...DEFAULT_UI_PREFS.background, mode: 'media', mediaExternalUrl } });
+    const probe = vi.spyOn(await import('../src/state/uiPrefsAppearance'), 'probeCustomMediaLoadable').mockResolvedValue(false);
+    let sheet: ReactNode = null;
+    function Inspector() {
+      sheet = SettingsBackgroundSheet({
+        open: true, inline: true, prefs, customMediaObjectUrl: '', onClose: vi.fn(),
+        updateUiPrefs: vi.fn(), setCustomMediaObjectUrl: vi.fn(), onToast: vi.fn(),
+      });
+      return createElement(DynamicBackdrop, { prefs, customMediaObjectUrl: '' });
+    }
+    const html = renderToStaticMarkup(createElement(Inspector));
+    const input = collectElements(sheet, (el) => el.props.type === 'url')[0]!;
+    (input.props.onKeyDown as (e: unknown) => void)({ key: 'Enter', preventDefault: vi.fn() });
+    expect(probe).toHaveBeenCalledWith(mediaExternalUrl, tag === 'img' ? 'image' : 'video');
+    expect(collectElements(sheet, (el) => el.type === tag)[0]?.props.src).toBe(mediaExternalUrl);
+    expect(html).toContain(`<${tag} class="osmat-backdrop-media" src="${mediaExternalUrl}"`);
+  });
+
   it('submits URL on Enter (respecting IME composition) and rejects unreachable URL without overwriting backdrop', async () => {
     const probedUrls: string[] = [];
     let shouldSucceed = false;
