@@ -5,6 +5,7 @@
  * `questionAttemptKey`, `removeQuestion`) while isolating approvals by composite key.
  * Author: Tanner
  */
+import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import {
   deliveredQuestionId,
   mapCoreApproval,
@@ -232,6 +233,90 @@ export function reconcileSnapshotInterventions<
     }
   }
   return next;
+}
+
+export function recordAuthoritativeInterventionCursors(
+  prev: ReadonlyMap<string, number>,
+  prevRunners: ReadonlyArray<RemoteRunnerInfo>,
+  incomingRunners: ReadonlyArray<RemoteRunnerInfo>,
+  nextRunners: ReadonlyArray<RemoteRunnerInfo>,
+  snapCursor: number,
+  opts: { snapshotStale: boolean; gatewayPartial: boolean; cursorReset?: boolean },
+): Map<string, number> {
+  const next = opts.cursorReset ? new Map<string, number>() : new Map(prev);
+  const prevById = new Map(prevRunners.map((r) => [r.id, r]));
+  const rawById = new Map(incomingRunners.map((r) => [r.id, r]));
+  const nextById = new Map(nextRunners.map((r) => [r.id, r]));
+  const validSnapCursor = Number.isFinite(snapCursor) && snapCursor > 0 ? snapCursor : 0;
+  if (!opts.gatewayPartial) {
+    for (const runnerId of next.keys()) {
+      if (!nextById.has(runnerId)) next.delete(runnerId);
+    }
+  }
+  for (const runner of nextRunners) {
+    const prevR = prevById.get(runner.id);
+    const rawR = rawById.get(runner.id);
+    const genChanged = Boolean(
+      prevR?.hostGeneration && runner.hostGeneration && prevR.hostGeneration !== runner.hostGeneration,
+    );
+    if (genChanged || (!opts.gatewayPartial && !runner.online)) {
+      next.delete(runner.id);
+      continue;
+    }
+    if (!opts.gatewayPartial && !opts.snapshotStale && rawR?.hasFullDiscovery && validSnapCursor > 0) {
+      const prevCursor = next.get(runner.id) ?? 0;
+      if (validSnapCursor > prevCursor) next.set(runner.id, validSnapCursor);
+    }
+  }
+  return next;
+}
+
+export function shouldSkipStaleInterventionFrame(
+  frame: { cursor?: number; runner_id?: string; payload?: Record<string, unknown> },
+  authoritativeCursors: ReadonlyMap<string, number>,
+): boolean {
+  if (authoritativeCursors.size === 0) return false;
+  const cursor = frame.cursor;
+  if (typeof cursor !== 'number' || !Number.isFinite(cursor) || cursor <= 0) return false;
+  const payload = frame.payload;
+  const native = payload?.event && typeof payload.event === 'object'
+    ? (payload.event as Record<string, unknown>)
+    : undefined;
+  const binding = native?.binding && typeof native.binding === 'object'
+    ? (native.binding as Record<string, unknown>)
+    : undefined;
+  const runnerId =
+    frame.runner_id ||
+    (typeof payload?.runner_id === 'string' ? payload.runner_id : '') ||
+    (typeof binding?.runner_id === 'string' ? binding.runner_id : '');
+  if (!runnerId) return false;
+  const authoritativeCursor = authoritativeCursors.get(runnerId);
+  return authoritativeCursor !== undefined && authoritativeCursor > 0 && cursor <= authoritativeCursor;
+}
+
+export function syncSnapshotInterventions(params: {
+  prevRunners: ReadonlyArray<RemoteRunnerInfo>;
+  nextRunners: ReadonlyArray<RemoteRunnerInfo>;
+  snap: { runners: ReadonlyArray<RemoteRunnerInfo>; cursor: number };
+  snapOpts: { snapshotStale: boolean; gatewayPartial: boolean };
+  cursorReset?: boolean;
+  authoritativeCursorsRef: MutableRefObject<Map<string, number>>;
+  stabilize: <T extends object>(prev: Record<string, T>, next: Record<string, T>) => Record<string, T>;
+  setGlobalApprovals: Dispatch<SetStateAction<Record<string, GlobalRemoteApproval>>>;
+  setGlobalQuestions: Dispatch<SetStateAction<Record<string, GlobalRemoteQuestion>>>;
+}): void {
+  const {
+    prevRunners, nextRunners, snap, snapOpts, cursorReset,
+    authoritativeCursorsRef, stabilize, setGlobalApprovals, setGlobalQuestions,
+  } = params;
+  setGlobalApprovals((prev) => stabilize(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
+    (r) => (r.pendingApprovals ?? []).map((app) => [interventionKey(r.id, app.hubSessionId, app.approvalId), { ...app, runnerId: r.id }]))));
+  setGlobalQuestions((prev) => stabilize(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
+    (r) => (r.pendingQuestions ?? []).map((q) => [questionKey(r.id, q), { ...q, runnerId: r.id }]))));
+  authoritativeCursorsRef.current = recordAuthoritativeInterventionCursors(
+    authoritativeCursorsRef.current, prevRunners, snap.runners, nextRunners, snap.cursor,
+    { ...snapOpts, cursorReset },
+  );
 }
 
 function readRawCreatedAtMs(raw: Record<string, unknown>): number | undefined {

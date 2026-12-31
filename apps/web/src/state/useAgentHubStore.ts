@@ -24,9 +24,8 @@ import { syncRemoteArchives, formatArchiveSyncFailureToast } from './archivedSes
 import { syncRemoteGroupScope } from './sessionGroupsStore';
 import { resetRemoteComposerCapabilities, syncPendingChoices } from './remoteSessionPreferences';
 import {
-  applyBindingUpdatesToSessions, interventionKey, questionKey,
-  deriveGatewayPhase, mergeGlobalPendingApprovals, mergeGlobalPendingQuestions,
-  mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, reconcileSnapshotInterventions,
+  applyBindingUpdatesToSessions, deriveGatewayPhase, mergeGlobalPendingApprovals, mergeGlobalPendingQuestions,
+  mergeOptimisticTranscript, pruneReconciledOptimisticPrompts, syncSnapshotInterventions,
   type AgentHubControlPhase, type AgentHubGatewayPhase, type GlobalRemoteApproval,
   type GlobalRemoteQuestion, type MergedRemoteTranscriptItem, type OptimisticRemotePrompt,
 } from './agentHubFsm';
@@ -144,6 +143,7 @@ export function useAgentHubStore(params: {
 
   const globalCursorRef = useRef<number>(resolveInitialStreamAfterCursor(cached?.cachedAt, cached?.cursor));
   const snapshotCursorRef = useRef<number>(0);
+  const authoritativeCursorsRef = useRef<Map<string, number>>(new Map());
   const cursorRegressionRef = useRef<{ armed: boolean; regressedWatermark: number | null }>({ armed: false, regressedWatermark: null });
   useEffect(() => () => snapshotRunner.current.abort(), []);
   const historyRequest = useRef<AbortController | null>(null);
@@ -233,6 +233,7 @@ export function useAgentHubStore(params: {
     backoffAttemptRef.current = 0;
     globalCursorRef.current = 0;
     snapshotCursorRef.current = 0;
+    authoritativeCursorsRef.current.clear();
     cursorRegressionRef.current = { armed: false, regressedWatermark: null };
     activeTargetRef.current = null;
     lastSyncedAtRef.current = null;
@@ -341,10 +342,10 @@ export function useAgentHubStore(params: {
 
       if (feedback.cursorReset) globalCursorRef.current = feedback.nextGlobalCursor;
       const snapOpts = { snapshotStale: snap.cursor < globalCursorRef.current, gatewayPartial: Boolean(snap.gateway) };
-      setGlobalApprovals((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
-        (r) => (r.pendingApprovals ?? []).map((app) => [interventionKey(r.id, app.hubSessionId, app.approvalId), { ...app, runnerId: r.id }]))));
-      setGlobalQuestions((prev) => stabilizeRecordMap(prev, reconcileSnapshotInterventions(prev, prevRunners, snap.runners, nextRunners, snapOpts,
-        (r) => (r.pendingQuestions ?? []).map((q) => [questionKey(r.id, q), { ...q, runnerId: r.id }]))));
+      syncSnapshotInterventions({
+        prevRunners, nextRunners, snap, snapOpts, cursorReset: feedback.cursorReset,
+        authoritativeCursorsRef, stabilize: stabilizeRecordMap, setGlobalApprovals, setGlobalQuestions,
+      });
 
       const now = Date.now();
       const completeLiveSnapshot = !snap.gateway && !snap.error;
@@ -590,7 +591,7 @@ export function useAgentHubStore(params: {
 
     return startAgentHubStreamSync({
       endpointKey, activeEndpointKeyRef,
-      globalCursorRef, snapshotCursorRef, cursorRegressionRef,
+      globalCursorRef, snapshotCursorRef, authoritativeInterventionCursorsRef: authoritativeCursorsRef, cursorRegressionRef,
       activeTargetRef, activeEventsRef, activeEventsOwnerKeyRef,
       streamStateRef, backoffAttemptRef, authGuardRef, rateLimitRef, timersRef, preloader,
       applyBindings, onTurnFailed, commitActiveEvents, hydrateRunnerHello,
