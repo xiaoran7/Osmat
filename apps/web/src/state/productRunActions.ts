@@ -134,10 +134,10 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
   );
 
   const promoting = useRef<Promise<boolean> | null>(null);
-  const dequeueAndSendNext = useCallback(async (sid: string, paused: boolean, myEpoch: number) => {
+  const dequeueAndSendNext = useCallback(async (sid: string, paused: boolean, myEpoch: number, oversizedId?: string) => {
     if (promoting.current) await promoting.current;
     if (myEpoch !== runEpochRef.current || streamingRunRef.current) return;
-    const { queues, next } = settleSessionQueue(queuedBySessionRef.current, sid, paused);
+    const { queues, next } = settleSessionQueue(queuedBySessionRef.current, sid, paused, oversizedId);
     queuedBySessionRef.current = queues;
     setQueuedBySession(queues);
     if (next) void sendPromptRef.current(next.text, next.sessionId, { images: next.images, documents: next.documents, queuedId: next.id });
@@ -386,6 +386,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     });
 
     let sawTerminal = false;
+    let oversizedId: string | undefined;
     let streamError: unknown = null;
     try {
       await streamProductRun({
@@ -419,6 +420,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
             fetchPromptSuggestion(sid, event.runId || processor.getState().effectiveRunId, myEpoch);
           }
           if (event.type === 'run_done' || event.type === 'run_error') sawTerminal = true;
+          if (event.type === 'run_error' && event.statusCode === 413) oversizedId = opts?.queuedId;
           if (opts?.queuedId && (event.type === 'run_start' || event.type === 'run_done')) {
             removeQueuedPrompt(opts.queuedId);
           }
@@ -456,7 +458,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       }
       if (myEpoch === runEpochRef.current) {
         const paused = keepActiveState || abortedAfterProbe || effectiveSawRunError || (!!opts?.queuedId && queuedBySessionRef.current[sid]?.[0]?.id === opts.queuedId);
-        await dequeueAndSendNext(sid, paused, myEpoch);
+        await dequeueAndSendNext(sid, paused, myEpoch, oversizedId);
       }
     }
     return true;
@@ -697,7 +699,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const current = queuedBySessionRef.current[sid] ?? [];
       if (outcome === 'payload_too_large') {
         updateQueue(queuedId
-          ? current.map(entry => matchesPending(entry) ? { ...item, paused: true } : entry)
+          ? current.map(entry => matchesPending(entry) ? { ...item, paused: 'payload_too_large' } : entry)
           : current.filter(entry => !matchesPending(entry)));
         pushToast(getActiveStoreMessages().toastPayloadTooLarge);
         return false;
