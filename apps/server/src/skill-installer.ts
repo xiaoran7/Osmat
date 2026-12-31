@@ -196,7 +196,7 @@ export class SkillInstaller {
       });
       // Nothing else runs between the check above and the last replacement.
       for (const { dir, candidate } of chosen) {
-        await this.place(skillsDir, dir, candidate, { repo, path: candidate.path, commit: head, installedAt: new Date().toISOString(), digest: await digestOf(dir) });
+        await this.place(skillsDir, dir, candidate, { repo, path: candidate.path, commit: head, installedAt: new Date().toISOString() });
       }
       await this.host.reload();
       return chosen.map(({ candidate }) => candidate.id);
@@ -272,7 +272,7 @@ export class SkillInstaller {
     });
   }
 
-  private async place(skillsDir: string, from: string, { id }: SkillInstallCandidate, origin: StoredOrigin): Promise<void> {
+  private async place(skillsDir: string, from: string, { id }: SkillInstallCandidate, origin: Omit<StoredOrigin, 'digest'>): Promise<void> {
     await mkdir(skillsDir, { recursive: true });
     // Dot folders are ignored by the skill loader, so a half-copied skill is never picked up.
     const staging = await mkdtemp(join(skillsDir, '.installing-'));
@@ -289,7 +289,8 @@ export class SkillInstaller {
       const skill = parseSkillMarkdownFile(await readFile(join(from, 'SKILL.md'), 'utf8'), id, '')!;
       // A repository must not be able to put its skill into every conversation by itself.
       await writeFile(join(next, 'SKILL.md'), formatSkillMarkdown({ ...skill, id, enabled: before?.enabled ?? true, autoLoad: before?.autoLoad ?? false }), 'utf8');
-      await writeFile(join(next, SKILL_ORIGIN_FILE), `${JSON.stringify(origin, null, 2)}\n`);
+      const digest = await digestOf(next);
+      await writeFile(join(next, SKILL_ORIGIN_FILE), `${JSON.stringify({ ...origin, digest }, null, 2)}\n`);
       const previous = join(staging, '.previous');
       let movedPrevious = false;
       try {

@@ -111,6 +111,15 @@ describe('SkillInstaller', () => {
     expect(parseSkillMarkdownFile(raw, 'x', '')).toMatchObject({ id: 'weekly', name: '周报' });
   });
 
+  it('does not count a name derived from the folder as a local edit', async () => {
+    write('skills/report/SKILL.md', 'Prepare the weekly report.\n');
+    await installer.install(REPO, commit(), ['skills/report']);
+    expect((await installer.preview(REPO)).skills).toMatchObject([{ id: 'report', installed: true, modified: false }]);
+
+    writeFileSync(join(store.skillsDir!, 'report', 'SKILL.md'), 'Prepare the monthly report.\n');
+    expect((await installer.preview(REPO)).skills[0]?.modified).toBe(true);
+  });
+
   it('updates in place, keeps the switch, and reports local edits', async () => {
     const head = commit();
     await installer.install(REPO, head, ['skills/report']);
