@@ -41,6 +41,7 @@
 - 修复服务端 `edit_file` 对带 UTF-8 BOM（`\uFEFF`）文件的两处问题：`checkPostEditSyntaxAndLines` 在调用 `JSON.parse` 前剥离文件首字符 BOM，消除合法 Windows UTF-8 BOM `.json` 文件的误报 `syntaxWarning` 并让非法 JSON 报告真实语法错误；`applySmartEdit` 在多档模糊匹配前后暂拆并还原文件级 BOM（兼容 hunk 携带或省略前导 BOM 且不动正文内 `\uFEFF`），避免 Tier 3（`indent-fuzzy`）首行编辑静默剥离磁盘 `EF BB BF` 字节。
 - 修复已确认的 Codex 接管、释放及 `releasing_control` 过渡态在更早发起的高游标历史刷新或预加载快照到达时被回滚的问题：在 `shouldRejectBindingUpdate` 的 `incomingCursor > curCursor` 分支补齐 `observedAtMs !== undefined && curBindingAt > observedAtMs && isStaleControlFlip(cur, next)` 守卫（与 `reconcileSessionSnapshot` 对齐），同时保持同归属高游标 `running -> idle` 结算不受阻断，并补充行为回归单测。
 - 修复本机原生会话挂接本地 `osmat-runner` 镜像后，侧栏行复用对账（`areConversationsDisplayEqual`）遗漏 `mirror.childItems` 及远端运行态字段导致子代理数量、运行/审批状态徽标与子代理选中高亮卡滞的问题：在 `apps/web/src/lib/sidebarRowStability.ts` 抽离共享比较函数 `areRemoteDisplayFieldsEqual` 与 `areMirrorItemsEqual`，同时覆盖镜像挂接/断开与未变更行的精确对象引用复用，并补充回归单元测试。
+- 修复远端会话历史刷新与预加载采纳先应用已回落空闲的 `detail.binding`（`current_turn_id: null` 且 `detail.cursor >= failure.cursor`）再调用 `settleHistoryFailure` 导致终态失败 `failedTurnId` 被抑制的问题：在 `useAgentHubStore` 的两处提交路径均改为先结算失败轮次再应用绑定更新，确保 `preserveFinishedCodexTurn` 保留 `failedTurnId`、未回显乐观消息清掉发送态并位于错误提示之前，且迟到 `running` 快照不会复活失败轮次，补充行为回归单测。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
