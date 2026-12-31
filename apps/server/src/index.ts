@@ -7,7 +7,7 @@ import type { MobileScenarioId, WireStreamFn } from '@osmat/protocol';
 import { analyzeTaskPrompt, routeTaskAndModel, streamLiveOrSimulatedTurn } from '@osmat/harness';
 import {
   getDefaultMobileCapabilities, induceSkillFromTrace,
-  type InduceSkillFromTraceParams,
+  type InduceSkillFromTraceParams, type RawTraceEvent,
 } from '@osmat/mobile-bridge';
 import {
   classifyModel, getDefaultModelCatalog, getDefaultPluginManifests,
@@ -149,6 +149,16 @@ export interface OsmatServerHandle extends Server {
 }
 
 const VALID_SCENARIOS = new Set<MobileScenarioId>(['music_switch', 'course_watch', 'smart_shopping', 'termux_devops']);
+
+function isRawTraceEvent(value: unknown): value is RawTraceEvent {
+  if (!value || typeof value !== 'object') return false;
+  const { kind, x, y, timestampMs, uiLabel, isSoftKeyboard } = value as Partial<RawTraceEvent>;
+  return (kind === 'tap' || kind === 'swipe') &&
+    Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(timestampMs) &&
+    (uiLabel === undefined || typeof uiLabel === 'string') &&
+    (isSoftKeyboard === undefined || typeof isSoftKeyboard === 'boolean');
+}
+
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml',
@@ -641,7 +651,8 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
 
       if (req.method === 'POST' && pathname === '/v1/mobile/induce') {
         const body = (await readJsonBody(req)) as Partial<InduceSkillFromTraceParams>;
-        if (!body.scenarioId || !VALID_SCENARIOS.has(body.scenarioId) || !Array.isArray(body.rawEvents)) {
+        if (!body.scenarioId || !VALID_SCENARIOS.has(body.scenarioId) ||
+            !Array.isArray(body.rawEvents) || !body.rawEvents.every(isRawTraceEvent)) {
           sendJson(res, 400, { ok: false, error: 'invalid_trace', message: 'Invalid trace induction payload.' });
           return;
         }
