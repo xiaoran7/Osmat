@@ -275,9 +275,11 @@ export function induceSkillFromTrace(params: InduceSkillFromTraceParams): Induce
     });
   }
 
-  const fingerprint = sha256Hex(
-    `${scenarioId}|${targetPackage}|${name}|${steps.map((s) => `${s.op}:${s.target}`).join(',')}`,
-  ).slice(0, 10);
+  // Include normalized replay coordinates and duration without tying identity to the recording resolution.
+  const actions = steps.map(({ op, target, params }) =>
+    op === 'tap_norm_anchor' || op === 'swipe_norm_vector' ? JSON.stringify([op, target, params]) : `${op}:${target}`,
+  );
+  const fingerprint = sha256Hex(`${scenarioId}|${targetPackage}|${name}|${actions.join(',')}`).slice(0, 10);
 
   return {
     skillId: `skill.induced.${scenarioId}.${fingerprint}`,

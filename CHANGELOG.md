@@ -199,6 +199,7 @@
 - 修复 Android Shizuku `swipe` 动作解析不支持归一化小数坐标的问题：`ShizukuActionGuards` 抽离共享单轴坐标解析助手，使 `parseSwipeCommand` 与 `parseTapCoordinates` 统一支持 `0.0..1.0` 小数按屏幕宽高缩放、边界裁剪与非有限值拒绝，保障 VirtualDisplay 视觉滑动与既有整数像素滑动一致，并补充 JVM 单元测试。
 - 修复 Android `SessionDiskStore` 在读取待淘汰列表、旧版 `sessions.json`、单会话文件及写前校验时将瞬时文件 I/O 错误误判为 JSON 损坏并隔离改名（`.corrupt.<ts>.bak`）的问题：将 `readFileText` 与 `json.decodeFromString` 分离，仅对反序列化与参数解析异常执行隔离，`IOException` 快速失败且保留已加载的 `pendingEvictionIds`，防止已淘汰会话复活，并补充 JVM 回归单测。
 - `@osmat/protocol` 与 `@osmat/mobile-bridge` 为滑动轨迹补齐四点归一化向量（`swipe_norm_vector`、`scaledEndX`/`scaledEndY`、`durationMs`）与跨分辨率缩放/单次漂移修复，兼容旧版单点滑动事件；回放与闭环管线复用 `sanitizeDimension` 拦截 `NaN`/`Infinity`/非正尺寸，避免输出异常分辨率标签。
+- 录制同名手机技能时，点击位置、滑动起终点和时长不同的动作可以分别保存。按相同比例换屏录制或只改时间戳不会重复创建。
 - 统一 `ProductStore` 冷热会话读取的 `todos` 事实源：移除 `getOrLoadSessionRef` 冷加载时的 `syncBranchTodosToSessionAndMeta` 内存覆写、移除 `cloneSessionWithBranchTodos` 并让 `buildSessionPageFromFull` 与 `readColdBranchPage` 直接读取持久化 `full.todos` / `meta.todos`，确保通过 `PATCH /v1/sessions/:id` 与 `updateSessionTodosFast` 写入的待办更新及显式空数组清空在 SQLite 重开后的冷分页、摘要、完整会话与热分页读取中完全一致且不触发读路径修订号变更；保留写时分支待办同步与旧版 JSON 缺省 `todos` 的一次性兼容推导。
 - 修复工作区 Git 差异采集（`workspace-git-diff.ts`）对低相似度重命名并修改（`RM`）与敏感文件重命名的处理：跳过敏感状态项时同步标记新旧路径避免尾扫泄漏 `.env` 重命名内容，所有 `R` 重命名均消费 `oldPath` 并在主路径与超大仓库单文件回退路径合并拆分的新旧差异块（二进制双块输出单份重命名补丁，同时保持重建未跟踪 `oldPath` 独立展示），并补充回归测试。
 - 修复侧栏会话列表切换设备、Agent、状态标签、连接作用域或搜索词时保留旧滚动偏移的问题：在 `SidebarAgentHubPanel` 的 `resetListSelection` 及外部 `sessionSearchQuery` 变更时重置列表容器 `scrollTop = 0`，同时在后台状态刷新、展开更多与折叠切换时保持当前阅读位置，并补充行为回归测试。

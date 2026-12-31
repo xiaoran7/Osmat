@@ -4,6 +4,7 @@ import {
   getDefaultMobileCapabilities,
   getPresetMobileSkills,
   induceSkillFromTrace,
+  type RawTraceEvent,
   replaySkillWithBoundedRepair,
   runEndToEndSkillClosedLoop,
   sha256Hex,
@@ -566,6 +567,25 @@ describe('@osmat/mobile-bridge — Cross-Resolution Bounded Replay & Signed Migr
     expect(persistenceFailed.alarmsPersistedBeforeSchedule).toBe(false);
     expect(persistenceFailed.scheduledAlarmCount).toBe(0);
     expect(persistenceFailed.handoffCompleted).toBe(false);
+  });
+
+  it('distinguishes replay gestures but deduplicates equivalent normalized recordings', () => {
+    const id = (event: RawTraceEvent, scale = 1) => induceSkillFromTrace({
+      scenarioId: 'music_switch',
+      name: 'Browse',
+      targetPackage: 'com.example.music',
+      recordedWidth: 720 * scale,
+      recordedHeight: 1280 * scale,
+      rawEvents: [event],
+    }).skillId;
+    const swipe: RawTraceEvent = {
+      kind: 'swipe', x: 360, y: 640, endX: 360, endY: 128, durationMs: 220, timestampMs: 100,
+    };
+    expect(id(swipe)).not.toBe(id({ ...swipe, endY: 1152 }));
+    expect(id(swipe)).not.toBe(id({ ...swipe, durationMs: 500 }));
+    expect(id(swipe)).toBe(id({ ...swipe, x: 720, y: 1280, endX: 720, endY: 256, timestampMs: 900 }, 2));
+    const tap: RawTraceEvent = { kind: 'tap', x: 120, y: 640, timestampMs: 100 };
+    expect(id(tap)).not.toBe(id({ ...tap, x: 600 }));
   });
 
   it('compiles four-point swipe vectors, preserves legacy single-point swipes, and scales/repairs swipes across resolutions', () => {
