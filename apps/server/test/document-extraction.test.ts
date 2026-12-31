@@ -119,6 +119,26 @@ describe('@osmat/server document extraction, HTTP API validation & workspace rea
     while (tempDirs.length > 0) await rm(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   });
 
+  it('keeps reordered XLSX sheets paired with their actual values via workbook relationships', () => {
+    const sheet = (value: number) =>
+      `<worksheet><sheetData><row><c r="A1"><v>${value}</v></c></row></sheetData></worksheet>`;
+    const buffer = buildZip([
+      { name: 'xl/workbook.xml', content: `<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>
+        <sheet name="Revenue" sheetId="2" r:id="rev"/>
+        <sheet r:id="cost" name="Cost" sheetId="1"/>
+      </sheets></workbook>` },
+      { name: 'xl/_rels/workbook.xml.rels', content: `<Relationships>
+        <Relationship Id="cost" Target="worksheets/sheet1.xml"/>
+        <Relationship Target="/xl/worksheets/sheet2.xml" Id="rev"/>
+      </Relationships>` },
+      { name: 'xl/worksheets/sheet1.xml', content: sheet(100) },
+      { name: 'xl/worksheets/sheet2.xml', content: sheet(900) },
+    ]);
+    expect(extractDocumentText({ buffer, name: 'budget.xlsx' })).toMatchObject({
+      ok: true, text: '--- Sheet: Revenue ---\n900\n\n--- Sheet: Cost ---\n100',
+    });
+  });
+
   it('extracts text from .pdf (uncompressed, FlateDecode, ToUnicode CMap), .docx, .xlsx, .pptx with SHA-256 cache', () => {
     const flatePdf = buildSimplePdf([{ body: 'BT /F1 12 Tf (Hello Flate PDF & Co.) Tj ET', flate: true }]);
     const first = extractDocumentText({ buffer: flatePdf, name: 'report.pdf' });

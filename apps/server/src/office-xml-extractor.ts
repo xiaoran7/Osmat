@@ -222,14 +222,32 @@ function parseSharedStrings(xml: string): string[] {
   return strings;
 }
 
-function parseWorkbookSheetNames(xml: string): string[] {
-  const names: string[] = [];
-  const sheetRe = /<sheet\b[^>]*\bname="([^"]+)"[^>]*\/?>/g;
-  let match: RegExpExecArray | null;
-  while ((match = sheetRe.exec(xml)) !== null) {
-    names.push(decodeXmlEntities(match[1] ?? ''));
+function workbookSheets(entries: ReadonlyMap<string, Buffer>): Array<{ path: string; name: string }> {
+  const workbook = entries.get('xl/workbook.xml')?.toString('utf8') ?? '';
+  const sheets = Array.from(workbook.matchAll(/<sheet\b[^>]*>/g), ([tag]) => ({
+    name: decodeXmlEntities(/\bname\s*=\s*(["'])(.*?)\1/.exec(tag)?.[2] ?? ''),
+    id: /\br:id\s*=\s*["']([^"']+)["']/.exec(tag)?.[1],
+  }));
+  if (!sheets.some(sheet => sheet.id)) {
+    return Array.from(entries.keys()).filter(path => /^xl\/worksheets\/sheet\d+\.xml$/i.test(path))
+      .sort((a, b) => numericSuffix(a) - numericSuffix(b))
+      .map((path, index) => ({ path, name: sheets[index]?.name ?? '' }));
   }
-  return names;
+
+  const relationships = entries.get('xl/_rels/workbook.xml.rels')?.toString('utf8') ?? '';
+  const paths = new Map<string, string>();
+  for (const [tag] of relationships.matchAll(/<Relationship\b[^>]*>/g)) {
+    const id = /\bId\s*=\s*["']([^"']+)["']/.exec(tag)?.[1];
+    const target = /\bTarget\s*=\s*["']([^"']+)["']/.exec(tag)?.[1];
+    if (!id || !target || /\bTargetMode\s*=\s*["']External["']/.test(tag)) continue;
+    const path = target.startsWith('/') ? target.slice(1) : 'xl/' + target.replace(/^\.\//, '');
+    if (/^xl\/worksheets\//.test(path) && entries.has(path)) paths.set(id, path);
+  }
+  // Workbook order can differ from both sheet IDs and ZIP filenames.
+  return sheets.flatMap(({ name, id }) => {
+    const path = id && paths.get(id);
+    return path ? [{ name, path }] : [];
+  });
 }
 
 function xlsxColumn(attrs: string): number {
@@ -292,19 +310,18 @@ export function extractXlsx(buf: Buffer): OfficeExtractOutcome {
     (name) =>
       name === 'xl/sharedStrings.xml' ||
       name === 'xl/workbook.xml' ||
-      /^xl\/worksheets\/sheet\d+\.xml$/i.test(name),
+      name === 'xl/_rels/workbook.xml.rels' ||
+      /^xl\/worksheets\/[^/]+\.xml$/i.test(name),
   );
   if (!zip.ok) return zip;
-  const sheetPaths = Array.from(zip.entries.keys())
-    .filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k))
-    .sort((a, b) => numericSuffix(a) - numericSuffix(b));
+  const sheets = workbookSheets(zip.entries);
+  const sheetPaths = sheets.map(sheet => sheet.path);
   if (sheetPaths.length === 0) {
     return { ok: false, code: 'corrupted_document', message: 'Invalid .xlsx archive: no worksheets found.' };
   }
   const sharedBuf = zip.entries.get('xl/sharedStrings.xml');
   const sharedStrings = sharedBuf ? parseSharedStrings(sharedBuf.toString('utf8')) : [];
-  const wbBuf = zip.entries.get('xl/workbook.xml');
-  const sheetNames = wbBuf ? parseWorkbookSheetNames(wbBuf.toString('utf8')) : [];
+  const sheetNames = sheets.map(sheet => sheet.name);
 
   const blocks: string[] = [];
   let textBytes = 0;
