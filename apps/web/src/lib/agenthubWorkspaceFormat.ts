@@ -70,7 +70,7 @@ export interface FormattedBannerError {
 
 const LS_REMOTE_AGENT_KEY = 'osmat.v26.remote-launch-agent';
 const OPAQUE_WS_ID_RE = /^ws-(?:[a-z0-9_.-]+-[0-9a-f]{8,}|\d{4}-\d{2}-\d{2}-[a-z0-9_-]+|[0-9a-f]{8,})$/i;
-const SYNTHETIC_WS_ID_RE = /^ws-(?:\d{4}-\d{2}-\d{2}-new-chat|_?tmp|temp|agenthub-native|outputs-)/i;
+const SYNTHETIC_WS_ID_RE = /^ws-(?:\d{4}-\d{2}-\d{2}-new-chat|(?:_?tmp|temp)(?=-|$)|agenthub-native|outputs-)/i;
 const SYNTHETIC_TEMP_PATH_RE = /(?:^|\/)(?:appdata\/local\/temp|tmp|var\/folders|\.osmat-tmp)(?:\/|$)/i;
 
 const AGENT_SORT_ORDER: ReadonlyArray<string> = ['claude', 'codex', 'antigravity', 'osmat', 'gemini', 'opencode'];
