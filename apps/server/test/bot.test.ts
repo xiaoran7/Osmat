@@ -2,7 +2,7 @@
  * Standing assistants: persona, private memory, schedules and restarts (`bot.test.ts`).
  * Author: Tanner
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WireStreamFn } from '@osmat/protocol';
@@ -145,6 +145,22 @@ describe('standing assistants', () => {
     expect((await send('/v1/bots')).data.bots[0].memory).toEqual(['旧事']);
     expect((await forget()).data.bot.memory).toEqual([]);
     expect(JSON.stringify(JSON.parse(await chat(bot.sessionId, '再说')).systemBlocks)).not.toContain('旧事');
+  });
+
+  it.each(['PATCH', 'DELETE'])('retains the assistant when saving %s fails', async method => {
+    const bot = await create();
+    await send('/v1/schedules', 'POST', { prompt: 'x', kind: 'every', schedule: '1h', target: 'session', sessionId: bot.sessionId });
+    const file = join(dir, 'bots.json');
+    renameSync(file, file + '.bak');
+    mkdirSync(file);
+    const change = () => send('/v1/bots/' + bot.id, method, { persona: 'new' });
+    expect((await change()).status).toBeGreaterThanOrEqual(400);
+    expect((await send('/v1/bots')).data.bots).toMatchObject([{
+      id: bot.id, persona: bot.persona, sessionId: bot.sessionId, schedules: [{ enabled: true }],
+    }]);
+    rmSync(file, { recursive: true });
+    renameSync(file + '.bak', file);
+    expect((await change()).status).toBe(200);
   });
 
   it('edits, forgets and deletes; deleting switches its schedules off and keeps the conversation', async () => {

@@ -72,9 +72,10 @@ export class BotService {
 
   update(id: string, input: Record<string, unknown>): BotView {
     const bot = this.require(id);
-    Object.assign(bot, this.profile({ name: bot.name, persona: bot.persona, ...input }), { updatedAt: new Date().toISOString() });
-    this.save();
-    return this.view(bot);
+    const profile = this.profile({ name: bot.name, persona: bot.persona, ...input });
+    const updated = { ...bot, ...profile, updatedAt: new Date().toISOString() };
+    this.save(this.bots.map(item => item === bot ? updated : item));
+    return this.view(updated);
   }
 
   /**
@@ -106,8 +107,7 @@ export class BotService {
     const bot = this.require(id);
     if (bot.sessionId && this.host.session(bot.sessionId)?.running) throw new BotError('这个助手正在运行，请等它结束。');
     if (bot.sessionId) this.host.purgeDreamSession(bot.sessionId);
-    this.bots = this.bots.filter((item) => item !== bot);
-    this.save();
+    this.save(this.bots.filter((item) => item !== bot));
     if (bot.sessionId) {
       this.host.retargetSchedules(bot.sessionId, null);
       this.host.refreshPrompt(bot.sessionId);
@@ -186,7 +186,8 @@ export class BotService {
     }
   }
 
-  private save(): void {
-    if (this.filePath) writeAtomicUtf8Sync(this.filePath, `${JSON.stringify({ bots: this.bots }, null, 2)}\n`);
+  private save(bots = this.bots): void {
+    if (this.filePath) writeAtomicUtf8Sync(this.filePath, `${JSON.stringify({ bots }, null, 2)}\n`);
+    this.bots = bots;
   }
 }
