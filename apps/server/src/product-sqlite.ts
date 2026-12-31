@@ -69,6 +69,79 @@ export {
 const MAX_TRANSIENT_RETRIES = 8;
 const MAX_TRANSIENT_BACKOFF_MS = 2000;
 
+const STATIC_SQL = {
+  upsertSession: `
+    INSERT INTO sessions (
+      session_id, title, pinned, archived, group_id, workspace_label, workspace_path,
+      agent_id, assistant_id, assistant_instruction, strength_profile, effort, generation_params_json, model_id, harness_mode, permission_policy, execution_plane,
+      created_at, updated_at, parent_session_id, branched_from_entry_id,
+      active_leaf_id, allowed_tools_json,
+      todos_json, entry_count, last_preview, has_branches
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id) DO UPDATE SET
+      title=excluded.title, pinned=excluded.pinned, archived=excluded.archived,
+      group_id=excluded.group_id,
+      workspace_label=excluded.workspace_label, workspace_path=excluded.workspace_path,
+      agent_id=excluded.agent_id, assistant_id=excluded.assistant_id, assistant_instruction=excluded.assistant_instruction,
+      strength_profile=excluded.strength_profile, effort=excluded.effort,
+      generation_params_json=excluded.generation_params_json,
+      model_id=excluded.model_id, harness_mode=excluded.harness_mode, permission_policy=excluded.permission_policy,
+      execution_plane=excluded.execution_plane, updated_at=excluded.updated_at,
+      active_leaf_id=excluded.active_leaf_id, allowed_tools_json=excluded.allowed_tools_json,
+      todos_json=excluded.todos_json, entry_count=excluded.entry_count, last_preview=excluded.last_preview,
+      has_branches=excluded.has_branches
+  `,
+  deleteSession: `DELETE FROM sessions WHERE session_id = ?`,
+  deleteCheckpointsBySession: `DELETE FROM checkpoints WHERE session_id = ?`,
+  selectSessionsAll: `SELECT * FROM sessions`,
+  selectSessionsActive: `SELECT * FROM sessions WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC`,
+  selectSessionMeta: `SELECT * FROM sessions WHERE session_id = ?`,
+  selectSessionEntries: `SELECT payload_json FROM session_entries WHERE session_id = ? ORDER BY seq ASC`,
+  selectSessionEntriesFromSeq: `SELECT payload_json FROM session_entries WHERE session_id = ? AND seq >= ? ORDER BY seq ASC LIMIT ?`,
+  selectSessionEntriesTail: `SELECT payload_json FROM session_entries WHERE session_id = ? ORDER BY seq DESC LIMIT ? OFFSET ?`,
+  selectLatestEntryId: `SELECT entry_id FROM session_entries WHERE session_id = ? ORDER BY seq DESC LIMIT 1`,
+  upsertEntry: `
+    INSERT INTO session_entries (session_id, entry_id, seq, kind, payload_json)
+    VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(session_id, entry_id) DO UPDATE SET
+      seq=excluded.seq, kind=excluded.kind, payload_json=excluded.payload_json
+  `,
+  selectEntryRowId: `SELECT row_id FROM session_entries WHERE session_id = ? AND entry_id = ?`,
+  selectSessionEntryRowIds: `SELECT row_id FROM session_entries WHERE session_id = ?`,
+  deleteSessionEntries: `DELETE FROM session_entries WHERE session_id = ?`,
+  updateSessionStats: `UPDATE sessions SET updated_at = ?, entry_count = ?, last_preview = ?, todos_json = ?, active_leaf_id = ?, has_branches = ? WHERE session_id = ?`,
+  updateSessionTodos: `UPDATE sessions SET updated_at = ?, todos_json = ? WHERE session_id = ?`,
+  updateSessionAllowedTools: `UPDATE sessions SET allowed_tools_json = ?, updated_at = COALESCE(?, updated_at) WHERE session_id = ?`,
+  searchFts: SQL_SEARCH_SESSIONS_FTS,
+  searchFtsPhrases: SQL_SEARCH_SESSIONS_FTS_PHRASES,
+  insertCheckpoint: `
+    INSERT OR REPLACE INTO checkpoints (
+      checkpoint_id, session_id, workspace_path, turn_id, entry_id, file_path, existed_before, exists_after,
+      additions, deletions, diff_patch, created_at, rolled_back, truncated
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  upsertCheckpointBlob: `
+    INSERT OR REPLACE INTO checkpoint_blobs (
+      checkpoint_id, before_content, before_compressed, after_content, after_compressed
+    ) VALUES (?, ?, ?, ?, ?)
+  `,
+  selectCheckpointsAll: `SELECT * FROM checkpoints ORDER BY seq DESC`,
+  selectCheckpointsBySession: `SELECT * FROM checkpoints WHERE session_id = ? ORDER BY seq DESC`,
+  selectCheckpointById: `SELECT * FROM checkpoints WHERE checkpoint_id = ?`,
+  selectCheckpointBlob: `SELECT before_content, before_compressed, after_content, after_compressed FROM checkpoint_blobs WHERE checkpoint_id = ?`,
+  markCheckpointRolledBack: `UPDATE checkpoints SET rolled_back = 1 WHERE checkpoint_id = ?`,
+  pruneCheckpoints: `
+    DELETE FROM checkpoints WHERE seq NOT IN (
+      SELECT seq FROM checkpoints ORDER BY seq DESC LIMIT ?
+    )
+  `,
+  getKv: `SELECT v FROM kv_store WHERE k = ?`,
+  setKv: `INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)`,
+  dropPageSummary: `DELETE FROM kv_store WHERE k = 'page_context_v1:' || ?`,
+} as const;
+
+type StaticSqlKey = keyof typeof STATIC_SQL;
+
 interface PendingSqliteOp {
   label: string;
   run: () => void;
@@ -81,43 +154,9 @@ export class ProductSqliteEngine {
   private ftsMode: 'trigram' | 'unicode61' | 'none' = 'none';
   private hasUnicodeLower = false;
 
-  // Prepared statements (compiled once, reused O(1))
-  private stUpsertSession!: SqliteStatementLike;
-  private stDeleteSession!: SqliteStatementLike;
-  private stDeleteCheckpointsBySession!: SqliteStatementLike;
-  private stSelectSessionsAll!: SqliteStatementLike;
-  private stSelectSessionsActive!: SqliteStatementLike;
-  private stSelectSessionMeta!: SqliteStatementLike;
-  private stSelectSessionEntries!: SqliteStatementLike;
-  private stSelectSessionEntriesFromSeq!: SqliteStatementLike;
-  private stSelectSessionEntriesTail!: SqliteStatementLike;
-  private stSelectLatestEntryId!: SqliteStatementLike;
-  private stUpsertEntry!: SqliteStatementLike;
-  private stSelectEntryRowId!: SqliteStatementLike;
-  private stSelectSessionEntryRowIds!: SqliteStatementLike;
-  private stDeleteSessionEntries!: SqliteStatementLike;
-  private stUpdateSessionStats!: SqliteStatementLike;
-  private stUpdateSessionTodos!: SqliteStatementLike;
-  private stUpdateSessionAllowedTools!: SqliteStatementLike;
+  // Lazily prepared statements (compiled on first use, reused O(1))
+  private readonly stmtCache = new Map<string, SqliteStatementLike>();
   private ftsWriter: SessionFtsIndexWriter | null = null;
-  private stSearchFts!: SqliteStatementLike;
-  private stSearchFtsPhrases!: SqliteStatementLike;
-  private stSearchFtsLike!: SqliteStatementLike;
-  private stSearchFtsLikeExact!: SqliteStatementLike;
-  private stSearchFtsLikeUnicode!: SqliteStatementLike;
-  private stSearchLike!: SqliteStatementLike;
-  private stSearchLikeUnicode!: SqliteStatementLike;
-  private stInsertCheckpoint!: SqliteStatementLike;
-  private stUpsertCheckpointBlob!: SqliteStatementLike;
-  private stSelectCheckpointsAll!: SqliteStatementLike;
-  private stSelectCheckpointsBySession!: SqliteStatementLike;
-  private stSelectCheckpointById!: SqliteStatementLike;
-  private stSelectCheckpointBlob!: SqliteStatementLike;
-  private stMarkCheckpointRolledBack!: SqliteStatementLike;
-  private stPruneCheckpoints!: SqliteStatementLike;
-  private stGetKv!: SqliteStatementLike;
-  private stSetKv!: SqliteStatementLike;
-  private stDropPageSummary!: SqliteStatementLike;
 
   // Coalesced async batcher for write-behind durability
   private readonly pendingOps: PendingSqliteOp[] = [];
@@ -143,13 +182,13 @@ export class ProductSqliteEngine {
         this.initSchema();
         runStartupQuickCheckIfNeeded(this.db, this.dbPath, { recoveryPending });
         this.hasUnicodeLower = this.registerUnicodeLower();
-        this.prepareStatements();
         this.migrateLegacyJsonIfNeeded(maxCheckpoints, skipLegacyMigration);
-        if (recoveryPending) clearSqliteRecoveryPendingIfConfirmed(this.dbPath, this.db, this.stGetKv);
+        if (recoveryPending) clearSqliteRecoveryPendingIfConfirmed(this.dbPath, this.db, this.stmt('getKv'));
         return;
       } catch (err) {
         if (attempt === 0 && isCorruptSqliteError(err)) {
           const { backupPath } = beginCorruptSqliteQuarantine(this.dbPath, () => this.closeWithoutCheckpoint());
+          this.resetPreparedStatements();
           this.closed = false;
           console.error(
             `[ProductSqliteEngine] Quarantined corrupt SQLite database to "${backupPath}" (${sanitizeSqliteErrorMessage(err)}); initializing clean database (skipping legacy JSON auto-import).`,
@@ -176,96 +215,70 @@ export class ProductSqliteEngine {
     return true;
   }
 
-  private prepareStatements(): void {
-    this.stUpsertSession = this.db.prepare(`
-      INSERT INTO sessions (
-        session_id, title, pinned, archived, group_id, workspace_label, workspace_path,
-        agent_id, assistant_id, assistant_instruction, strength_profile, effort, generation_params_json, model_id, harness_mode, permission_policy, execution_plane,
-        created_at, updated_at, parent_session_id, branched_from_entry_id,
-        active_leaf_id, allowed_tools_json,
-        todos_json, entry_count, last_preview, has_branches
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(session_id) DO UPDATE SET
-        title=excluded.title, pinned=excluded.pinned, archived=excluded.archived,
-        group_id=excluded.group_id,
-        workspace_label=excluded.workspace_label, workspace_path=excluded.workspace_path,
-        agent_id=excluded.agent_id, assistant_id=excluded.assistant_id, assistant_instruction=excluded.assistant_instruction,
-        strength_profile=excluded.strength_profile, effort=excluded.effort,
-        generation_params_json=excluded.generation_params_json,
-        model_id=excluded.model_id, harness_mode=excluded.harness_mode, permission_policy=excluded.permission_policy,
-        execution_plane=excluded.execution_plane, updated_at=excluded.updated_at,
-        active_leaf_id=excluded.active_leaf_id, allowed_tools_json=excluded.allowed_tools_json,
-        todos_json=excluded.todos_json, entry_count=excluded.entry_count, last_preview=excluded.last_preview,
-        has_branches=excluded.has_branches
-    `);
-    this.stDeleteSession = this.db.prepare(`DELETE FROM sessions WHERE session_id = ?`);
-    this.stDeleteCheckpointsBySession = this.db.prepare(`DELETE FROM checkpoints WHERE session_id = ?`);
-    this.stSelectSessionsAll = this.db.prepare(`SELECT * FROM sessions ORDER BY pinned DESC, updated_at DESC`);
-    this.stSelectSessionsActive = this.db.prepare(`SELECT * FROM sessions WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC`);
-    this.stSelectSessionMeta = this.db.prepare(`SELECT * FROM sessions WHERE session_id = ?`);
-    this.stSelectSessionEntries = this.db.prepare(`SELECT payload_json FROM session_entries WHERE session_id = ? ORDER BY seq ASC`);
-    this.stSelectSessionEntriesFromSeq = this.db.prepare(`SELECT payload_json FROM session_entries WHERE session_id = ? AND seq >= ? ORDER BY seq ASC LIMIT ?`);
-    this.stSelectSessionEntriesTail = this.db.prepare(`SELECT payload_json FROM session_entries WHERE session_id = ? ORDER BY seq DESC LIMIT ? OFFSET ?`);
-    this.stSelectLatestEntryId = this.db.prepare(`SELECT entry_id FROM session_entries WHERE session_id = ? ORDER BY seq DESC LIMIT 1`);
-    this.stUpsertEntry = this.db.prepare(`
-      INSERT INTO session_entries (session_id, entry_id, seq, kind, payload_json)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(session_id, entry_id) DO UPDATE SET
-        seq=excluded.seq, kind=excluded.kind, payload_json=excluded.payload_json
-    `);
-    this.stSelectEntryRowId = this.db.prepare(`SELECT row_id FROM session_entries WHERE session_id = ? AND entry_id = ?`);
-    this.stSelectSessionEntryRowIds = this.db.prepare(`SELECT row_id FROM session_entries WHERE session_id = ?`);
-    this.stDeleteSessionEntries = this.db.prepare(`DELETE FROM session_entries WHERE session_id = ?`);
-    this.stUpdateSessionStats = this.db.prepare(`UPDATE sessions SET updated_at = ?, entry_count = ?, last_preview = ?, todos_json = ?, active_leaf_id = ?, has_branches = ? WHERE session_id = ?`);
-    this.stUpdateSessionTodos = this.db.prepare(`UPDATE sessions SET updated_at = ?, todos_json = ? WHERE session_id = ?`);
-    this.stUpdateSessionAllowedTools = this.db.prepare(`UPDATE sessions SET allowed_tools_json = ?, updated_at = COALESCE(?, updated_at) WHERE session_id = ?`);
-
-    const unicodeLowerFn = this.hasUnicodeLower ? 'unicode_lower' : 'lower';
-    if (this.ftsMode !== 'none') {
-      this.ftsWriter = createSessionFtsIndexWriter(this.db);
-      this.stSearchFts = this.db.prepare(SQL_SEARCH_SESSIONS_FTS);
-      this.stSearchFtsPhrases = this.db.prepare(SQL_SEARCH_SESSIONS_FTS_PHRASES);
-      this.stSearchFtsLike = this.db.prepare(buildSearchSessionsFtsLikeSql('lower', { rawJsonPrefilter: true }));
-      this.stSearchFtsLikeExact = this.db.prepare(buildSearchSessionsFtsLikeSql('lower', { rawJsonPrefilter: false }));
-      this.stSearchFtsLikeUnicode = this.hasUnicodeLower
-        ? this.db.prepare(buildSearchSessionsFtsLikeSql(unicodeLowerFn, { rawJsonPrefilter: false }))
-        : this.stSearchFtsLikeExact;
-    } else {
-      this.ftsWriter = null;
+  private stmt(key: StaticSqlKey): SqliteStatementLike {
+    let st = this.stmtCache.get(key);
+    if (!st) {
+      st = this.db.prepare(STATIC_SQL[key]);
+      this.stmtCache.set(key, st);
     }
-    this.stSearchLike = this.db.prepare(buildSearchSessionsLikeSql('lower'));
-    this.stSearchLikeUnicode = this.hasUnicodeLower
-      ? this.db.prepare(buildSearchSessionsLikeSql(unicodeLowerFn))
-      : this.stSearchLike;
+    return st;
+  }
 
-    this.stInsertCheckpoint = this.db.prepare(`
-      INSERT OR REPLACE INTO checkpoints (
-        checkpoint_id, session_id, workspace_path, turn_id, entry_id, file_path, existed_before, exists_after,
-        additions, deletions, diff_patch, created_at, rolled_back, truncated
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-    this.stUpsertCheckpointBlob = this.db.prepare(`
-      INSERT OR REPLACE INTO checkpoint_blobs (
-        checkpoint_id, before_content, before_compressed, after_content, after_compressed
-      ) VALUES (?, ?, ?, ?, ?)
-    `);
-    this.stSelectCheckpointsAll = this.db.prepare(`SELECT * FROM checkpoints ORDER BY seq DESC`);
-    this.stSelectCheckpointsBySession = this.db.prepare(`SELECT * FROM checkpoints WHERE session_id = ? ORDER BY seq DESC`);
-    this.stSelectCheckpointById = this.db.prepare(`SELECT * FROM checkpoints WHERE checkpoint_id = ?`);
-    this.stSelectCheckpointBlob = this.db.prepare(`SELECT before_content, before_compressed, after_content, after_compressed FROM checkpoint_blobs WHERE checkpoint_id = ?`);
-    this.stMarkCheckpointRolledBack = this.db.prepare(`UPDATE checkpoints SET rolled_back = 1 WHERE checkpoint_id = ?`);
-    this.stPruneCheckpoints = this.db.prepare(`
-      DELETE FROM checkpoints WHERE seq NOT IN (
-        SELECT seq FROM checkpoints ORDER BY seq DESC LIMIT ?
-      )
-    `);
-    this.stGetKv = this.db.prepare(`SELECT v FROM kv_store WHERE k = ?`);
-    this.stSetKv = this.db.prepare(`INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)`);
-    this.stDropPageSummary = this.db.prepare(`DELETE FROM kv_store WHERE k = 'page_context_v1:' || ?`);
+  private dynamicStmt(key: string, buildSql: () => string): SqliteStatementLike {
+    let st = this.stmtCache.get(key);
+    if (!st) {
+      st = this.db.prepare(buildSql());
+      this.stmtCache.set(key, st);
+    }
+    return st;
+  }
+
+  private getFtsWriter(): SessionFtsIndexWriter | null {
+    if (this.ftsMode === 'none') return null;
+    if (!this.ftsWriter) this.ftsWriter = createSessionFtsIndexWriter(this.db);
+    return this.ftsWriter;
+  }
+
+  private resetPreparedStatements(): void {
+    this.stmtCache.clear();
+    this.ftsWriter = null;
+  }
+
+  private get stSetKv(): SqliteStatementLike {
+    return this.stmt('setKv');
+  }
+
+  private get stSearchFtsLike(): SqliteStatementLike | undefined {
+    return this.ftsMode !== 'none'
+      ? this.dynamicStmt('searchFtsLike', () => buildSearchSessionsFtsLikeSql('lower', { rawJsonPrefilter: true }))
+      : undefined;
+  }
+
+  private get stSearchFtsLikeExact(): SqliteStatementLike | undefined {
+    return this.ftsMode !== 'none'
+      ? this.dynamicStmt('searchFtsLikeExact', () => buildSearchSessionsFtsLikeSql('lower', { rawJsonPrefilter: false }))
+      : undefined;
+  }
+
+  private get stSearchFtsLikeUnicode(): SqliteStatementLike | undefined {
+    if (this.ftsMode === 'none') return undefined;
+    return this.hasUnicodeLower
+      ? this.dynamicStmt('searchFtsLikeUnicode', () => buildSearchSessionsFtsLikeSql('unicode_lower', { rawJsonPrefilter: false }))
+      : this.stSearchFtsLikeExact;
+  }
+
+  private get stSearchLike(): SqliteStatementLike {
+    return this.dynamicStmt('searchLike', () => buildSearchSessionsLikeSql('lower'));
+  }
+
+  private get stSearchLikeUnicode(): SqliteStatementLike {
+    return this.hasUnicodeLower
+      ? this.dynamicStmt('searchLikeUnicode', () => buildSearchSessionsLikeSql('unicode_lower'))
+      : this.stSearchLike;
   }
 
   private migrateLegacyJsonIfNeeded(maxCheckpoints: number, skipLegacyMigration = false): void {
-    const migrated = this.stGetKv.get('legacy_json_migrated');
+    const migrated = this.stmt('getKv').get('legacy_json_migrated');
     if (migrated) {
       if (migrated.v !== LEGACY_JSON_SKIPPED) cleanupLegacySessionsFile(this.dataDir);
       return;
@@ -411,13 +424,13 @@ export class ProductSqliteEngine {
   }
 
   private clearSessionFtsByRowIds(sessionId: string): void {
-    if (this.ftsMode === 'none' || !this.ftsWriter) return;
-    this.ftsWriter.clearSession(sessionId, this.stSelectSessionEntryRowIds.all(sessionId));
+    const ftsWriter = this.getFtsWriter();
+    if (!ftsWriter) return;
+    ftsWriter.clearSession(sessionId, this.stmt('selectSessionEntryRowIds').all(sessionId));
   }
 
   private upsertSessionTitleFts(sessionId: string, title: string): void {
-    if (this.ftsMode === 'none' || !this.ftsWriter) return;
-    this.ftsWriter.upsertTitle(sessionId, title);
+    this.getFtsWriter()?.upsertTitle(sessionId, title);
   }
 
   private runUpsertSession(
@@ -427,7 +440,7 @@ export class ProductSqliteEngine {
     lastPreview: string,
   ): string {
     const title = s.title ?? '新建对话';
-    this.stUpsertSession.run(
+    this.stmt('upsertSession').run(
       s.sessionId,
       title,
       s.pinned ? 1 : 0,
@@ -467,17 +480,20 @@ export class ProductSqliteEngine {
     const preview = deriveBranchPreview(entries, s.activeLeafId);
     if (this.ftsMode !== 'none') this.clearSessionFtsByRowIds(s.sessionId);
     const title = this.runUpsertSession({ ...s, hasBranches: hasSessionBranches(entries) }, todos, entries.length, preview);
-    this.stDropPageSummary.run(s.sessionId);
-    this.stDeleteSessionEntries.run(s.sessionId);
-    if (this.ftsMode !== 'none') this.upsertSessionTitleFts(s.sessionId, title);
+    this.stmt('dropPageSummary').run(s.sessionId);
+    this.stmt('deleteSessionEntries').run(s.sessionId);
+    const ftsWriter = this.getFtsWriter();
+    if (ftsWriter) ftsWriter.upsertTitle(s.sessionId, title);
+    const stUpsertEntry = this.stmt('upsertEntry');
+    const stSelectEntryRowId = ftsWriter ? this.stmt('selectEntryRowId') : undefined;
     for (let i = 0; i < entries.length; i += 1) {
       const e = entries[i]!;
       const entryId = e.id ?? `entry_${i}`;
       const entryKind = e.kind ?? 'system';
-      const existingRow = this.ftsMode !== 'none' ? this.stSelectEntryRowId.get(s.sessionId, entryId) : undefined;
-      const res = this.stUpsertEntry.run(s.sessionId, entryId, i, entryKind, JSON.stringify(e));
-      if (this.ftsMode !== 'none' && this.ftsWriter) {
-        this.ftsWriter.upsertEntry(
+      const existingRow = stSelectEntryRowId ? stSelectEntryRowId.get(s.sessionId, entryId) : undefined;
+      const res = stUpsertEntry.run(s.sessionId, entryId, i, entryKind, JSON.stringify(e));
+      if (ftsWriter) {
+        ftsWriter.upsertEntry(
           s.sessionId,
           existingRow?.row_id !== undefined ? Number(existingRow.row_id) : undefined,
           res.lastInsertRowid,
@@ -489,7 +505,7 @@ export class ProductSqliteEngine {
 
   private writeCheckpointSync(cp: FileCheckpointRecord & { blobCorrupt?: boolean }, maxCheckpoints: number): void {
     const isTruncated = (cp as { truncated?: boolean }).truncated === true ? 1 : 0;
-    this.stInsertCheckpoint.run(
+    this.stmt('insertCheckpoint').run(
       cp.checkpointId,
       cp.sessionId ?? '',
       cp.workspacePath ?? null,
@@ -508,9 +524,9 @@ export class ProductSqliteEngine {
     if (!cp.blobCorrupt) {
       const bEnc = encodeBlob(cp.beforeContent ?? '');
       const aEnc = encodeBlob(cp.afterContent ?? '');
-      this.stUpsertCheckpointBlob.run(cp.checkpointId, bEnc.data, bEnc.compressed, aEnc.data, aEnc.compressed);
+      this.stmt('upsertCheckpointBlob').run(cp.checkpointId, bEnc.data, bEnc.compressed, aEnc.data, aEnc.compressed);
     }
-    this.stPruneCheckpoints.run(maxCheckpoints);
+    this.stmt('pruneCheckpoints').run(maxCheckpoints);
   }
 
   // ---- Public read APIs (flush pending writes first only if needed, keeping memory+DB coherent) ----
@@ -518,7 +534,7 @@ export class ProductSqliteEngine {
   getKvJson<T>(key: string): T | null {
     this.flushBeforeRead();
     if (this.closed) return null;
-    const row = this.stGetKv.get(key);
+    const row = this.stmt('getKv').get(key);
     if (!row || typeof row.v !== 'string') return null;
     try {
       return JSON.parse(row.v) as T;
@@ -538,14 +554,14 @@ export class ProductSqliteEngine {
   listSessionMeta(includeArchived: boolean): SessionSummaryRow[] {
     this.flushBeforeRead();
     if (this.closed) return [];
-    const rows = includeArchived ? this.stSelectSessionsAll.all() : this.stSelectSessionsActive.all();
+    const rows = includeArchived ? this.stmt('selectSessionsAll').all() : this.stmt('selectSessionsActive').all();
     return rows.map(rowToSessionMeta);
   }
 
   getSessionMeta(sessionId: string): SessionSummaryRow | undefined {
     this.flushBeforeRead();
     if (this.closed) return undefined;
-    const row = this.stSelectSessionMeta.get(sessionId);
+    const row = this.stmt('selectSessionMeta').get(sessionId);
     return row ? rowToSessionMeta(row) : undefined;
   }
 
@@ -554,9 +570,9 @@ export class ProductSqliteEngine {
     if (this.closed) return [];
     const rows = opts && typeof opts.limit === 'number'
       ? (opts.tail
-        ? this.stSelectSessionEntriesTail.all(sessionId, Math.max(1, opts.limit), Math.max(0, opts.offset ?? 0)).reverse()
-        : this.stSelectSessionEntriesFromSeq.all(sessionId, Math.max(0, opts.offset ?? 0), Math.max(1, opts.limit)))
-      : this.stSelectSessionEntries.all(sessionId);
+        ? this.stmt('selectSessionEntriesTail').all(sessionId, Math.max(1, opts.limit), Math.max(0, opts.offset ?? 0)).reverse()
+        : this.stmt('selectSessionEntriesFromSeq').all(sessionId, Math.max(0, opts.offset ?? 0), Math.max(1, opts.limit)))
+      : this.stmt('selectSessionEntries').all(sessionId);
     return parseSessionEntryRows(sessionId, rows);
   }
 
@@ -581,7 +597,7 @@ export class ProductSqliteEngine {
   getLatestSessionEntryId(sessionId: string): string | undefined {
     this.flushBeforeRead();
     if (this.closed) return undefined;
-    const row = this.stSelectLatestEntryId.get(sessionId);
+    const row = this.stmt('selectLatestEntryId').get(sessionId);
     return typeof row?.entry_id === 'string' ? row.entry_id : undefined;
   }
 
@@ -634,13 +650,16 @@ export class ProductSqliteEngine {
     const encodedActiveLeafId = encodeActiveLeafId(stats.activeLeafId);
     const hasBranchesFlag = stats.hasBranches === false ? 0 : 1;
     this.enqueue('appendEntries', () => {
-      this.stDropPageSummary.run(sessionId);
+      this.stmt('dropPageSummary').run(sessionId);
+      const ftsWriter = this.getFtsWriter();
+      const stUpsertEntry = this.stmt('upsertEntry');
+      const stSelectEntryRowId = ftsWriter ? this.stmt('selectEntryRowId') : undefined;
       for (let i = 0; i < rows.length; i += 1) {
         const r = rows[i]!;
-        const existingRow = this.ftsMode !== 'none' ? this.stSelectEntryRowId.get(sessionId, r.id) : undefined;
-        const res = this.stUpsertEntry.run(sessionId, r.id, r.seq, r.kind, r.json);
-        if (this.ftsMode !== 'none' && this.ftsWriter) {
-          this.ftsWriter.upsertEntry(
+        const existingRow = stSelectEntryRowId ? stSelectEntryRowId.get(sessionId, r.id) : undefined;
+        const res = stUpsertEntry.run(sessionId, r.id, r.seq, r.kind, r.json);
+        if (ftsWriter) {
+          ftsWriter.upsertEntry(
             sessionId,
             existingRow?.row_id !== undefined ? Number(existingRow.row_id) : undefined,
             res.lastInsertRowid,
@@ -648,30 +667,30 @@ export class ProductSqliteEngine {
           );
         }
       }
-      this.stUpdateSessionStats.run(stats.updatedAt, stats.entryCount, stats.lastPreview, todosJson, encodedActiveLeafId, hasBranchesFlag, sessionId);
+      this.stmt('updateSessionStats').run(stats.updatedAt, stats.entryCount, stats.lastPreview, todosJson, encodedActiveLeafId, hasBranchesFlag, sessionId);
     });
   }
 
   scheduleUpdateTodos(sessionId: string, updatedAt: string, todos: TodoChecklistItem[]): void {
     const todosJson = JSON.stringify(todos);
     this.enqueue('updateTodos', () => {
-      this.stUpdateSessionTodos.run(updatedAt, todosJson, sessionId);
+      this.stmt('updateSessionTodos').run(updatedAt, todosJson, sessionId);
     });
   }
 
   scheduleUpdateAllowedTools(sessionId: string, allowedTools: readonly string[] | undefined, updatedAt?: string): void {
     const allowedToolsJson = encodeAllowedTools(allowedTools);
     this.enqueue('updateAllowedTools', () => {
-      this.stUpdateSessionAllowedTools.run(allowedToolsJson, updatedAt ?? null, sessionId);
+      this.stmt('updateSessionAllowedTools').run(allowedToolsJson, updatedAt ?? null, sessionId);
     });
   }
 
   scheduleDeleteSession(sessionId: string): void {
     this.enqueue('deleteSession', () => {
-      this.stDropPageSummary.run(sessionId);
+      this.stmt('dropPageSummary').run(sessionId);
       this.clearSessionFtsByRowIds(sessionId);
-      this.stDeleteCheckpointsBySession.run(sessionId);
-      this.stDeleteSession.run(sessionId);
+      this.stmt('deleteCheckpointsBySession').run(sessionId);
+      this.stmt('deleteSession').run(sessionId);
     });
   }
 
@@ -682,13 +701,14 @@ export class ProductSqliteEngine {
     if (!clean) return [];
     const capped = Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 20)));
     const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
+    const ftsEnabled = this.ftsMode !== 'none';
     return executeSqliteSessionSearch(
       {
         db: this.db,
-        ftsEnabled: this.ftsMode !== 'none',
+        ftsEnabled,
         hasUnicodeLower: this.hasUnicodeLower,
-        stSearchFts: this.stSearchFts,
-        stSearchFtsPhrases: this.stSearchFtsPhrases,
+        stSearchFts: ftsEnabled ? this.stmt('searchFts') : undefined,
+        stSearchFtsPhrases: ftsEnabled ? this.stmt('searchFtsPhrases') : undefined,
         stSearchFtsLike: this.stSearchFtsLike,
         stSearchFtsLikeExact: this.stSearchFtsLikeExact,
         stSearchFtsLikeUnicode: this.stSearchFtsLikeUnicode,
@@ -709,7 +729,7 @@ export class ProductSqliteEngine {
 
   scheduleMarkCheckpointRolledBack(checkpointId: string): void {
     this.enqueue('markCheckpointRolledBack', () => {
-      this.stMarkCheckpointRolledBack.run(checkpointId);
+      this.stmt('markCheckpointRolledBack').run(checkpointId);
     });
   }
 
@@ -717,18 +737,18 @@ export class ProductSqliteEngine {
     this.flushBeforeRead();
     if (this.closed) return [];
     const rows = sessionId?.trim()
-      ? this.stSelectCheckpointsBySession.all(sessionId.trim())
-      : this.stSelectCheckpointsAll.all();
+      ? this.stmt('selectCheckpointsBySession').all(sessionId.trim())
+      : this.stmt('selectCheckpointsAll').all();
     return rows.map(rowToCheckpointMeta);
   }
 
   getCheckpointWithBlobs(checkpointId: string): FileCheckpointRecord | undefined {
     this.flushBeforeRead();
     if (this.closed) return undefined;
-    const row = this.stSelectCheckpointById.get(checkpointId.trim());
+    const row = this.stmt('selectCheckpointById').get(checkpointId.trim());
     if (!row) return undefined;
     const base = rowToCheckpointMeta(row);
-    const blob = this.stSelectCheckpointBlob.get(base.checkpointId);
+    const blob = this.stmt('selectCheckpointBlob').get(base.checkpointId);
     if (!blob) {
       if (Number(row.truncated) === 1) return base;
       throw new Error(
@@ -743,7 +763,7 @@ export class ProductSqliteEngine {
   checkpointExists(checkpointId: string): boolean {
     this.flushBeforeRead();
     if (this.closed) return false;
-    return this.stSelectCheckpointById.get(checkpointId.trim()) !== undefined;
+    return this.stmt('selectCheckpointById').get(checkpointId.trim()) !== undefined;
   }
 
   close(): void {
@@ -756,6 +776,7 @@ export class ProductSqliteEngine {
     }
     this.closed = true;
     this.clearFlushTimer();
+    this.resetPreparedStatements();
     closeSqliteWithWalTruncate(this.db, flushOk ? this.dbPath : undefined);
     if (!flushOk) clearCleanSqliteClose(this.dbPath);
   }
@@ -764,6 +785,7 @@ export class ProductSqliteEngine {
   closeWithoutCheckpoint(): void {
     this.closed = true;
     this.clearFlushTimer();
+    this.resetPreparedStatements();
     try {
       this.db.close();
     } catch { /* ignore */ }
