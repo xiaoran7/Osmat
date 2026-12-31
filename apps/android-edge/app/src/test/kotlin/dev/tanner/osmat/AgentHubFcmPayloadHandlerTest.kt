@@ -683,6 +683,37 @@ class AgentHubFcmPayloadHandlerTest {
     }
 
     @Test
+    fun `server hub question event id can repeat across turns and sessions`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+        val delivered = mutableListOf<Int>()
+        fun post(turn: String, session: String = "ah:pc-1::hub-7") = AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf(
+                "type" to "question", "event_id" to "osmat:question:q-42",
+                "question_id" to "q-42", "sessionId" to session, "turn_id" to turn, "body" to "Continue?",
+            ),
+            deliverNotification = { _, id, _, _, _, _, _ -> delivered.add(id) },
+        )
+        assertTrue(post("one"))
+        assertFalse(post("one"))
+        AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf(
+                "type" to "cancel_question", "question_id" to "q-42",
+                "sessionId" to "ah:pc-1::hub-7", "turn_id" to "one",
+            ),
+            onRemoteQuestionCancelled = { _, _, _ -> },
+            cancelNotification = { _, _ -> true },
+        )
+        assertFalse(post("one"))
+        assertTrue(post("two"))
+        assertFalse(post("two"))
+        assertTrue(post("two", "ah:pc-1::hub-8"))
+        assertEquals(3, delivered.toSet().size)
+    }
+
+    @Test
     fun `handleIncoming dispatches cancel_question with targetId, sessionKey, and turnId and records tombstone`() {
         val ctx = TestPrefsContext(TestInMemoryPrefs())
         val cancelled = mutableListOf<Triple<String, String?, String>>()

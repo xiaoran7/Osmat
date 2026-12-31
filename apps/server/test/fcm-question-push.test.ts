@@ -237,6 +237,23 @@ describe('Osmat server-hub FCM question & cancel_question push contract', () => 
     expect(sentPayloads).toHaveLength(1);
   });
 
+  it('keeps cancellation of a reused question ID distinct by session and turn', async () => {
+    const { url, sentPayloads } = await startMockFcmServer();
+    const cancel = async (sessionId: string, turnId: string) => {
+      const res = await fetch(url + '/v1/notifications/fcm/send', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'cancel_question', questionId: 'q-reused', sessionId, turnId }),
+      });
+      expect(res.status).toBe(200);
+      return (await res.json() as { sent: number }).sent;
+    };
+    expect(await cancel('ah:pc::s1', 'one')).toBe(1);
+    expect(await cancel('ah:pc::s1', 'one')).toBe(0);
+    expect(await cancel('ah:pc::s1', 'two')).toBe(1);
+    expect(await cancel('ah:pc::s2', 'two')).toBe(1);
+    expect(sentPayloads.map(({ message }) => message.data.turn_id)).toEqual(['one', 'two', 'two']);
+  });
+
   it('distinguishes concurrent questions with different questionIds in the same session', async () => {
     const { url, sentPayloads } = await startMockFcmServer();
 

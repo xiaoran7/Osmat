@@ -462,13 +462,14 @@ export class FcmPushService {
     if (!cleanBody && !isCancel) {
       return { ok: false, sent: 0, failed: 0, pruned: 0, error: 'EMPTY_BODY', message: '推送内容不能为空。' };
     }
+    const cancelQuestionKey = isCancelQuestion ? JSON.stringify([pushType, cleanSessionId, cleanQuestionId, cleanDeviceId]) : '';
     let dedupKey: string | null = null;
     if (pushType !== 'test') {
       const normalizedBody = cleanBody.replace(/\s+/g, ' ').trim();
       dedupKey = isCancelApproval
         ? `cancel_approval|${cleanApprovalId}|${cleanDeviceId}`
         : isCancelQuestion
-          ? `cancel_question|${cleanQuestionId}|${cleanDeviceId}`
+          ? (cleanTurnId ? `${cancelQuestionKey}|${cleanTurnId}` : cancelQuestionKey)
           : `${pushType}|${cleanSessionId}|${cleanTurnId}|${cleanApprovalId}|${cleanQuestionId}|${cleanTitle}|${normalizedBody}|${cleanDeviceId}`;
       if (this.hasRecentDispatch(dedupKey)) {
         return {
@@ -664,6 +665,8 @@ export class FcmPushService {
         if (pruned > 0) this.persistDevices();
         if (sent > 0) {
           if (dedupKey) this.recordRecentDispatch(dedupKey);
+          // Legacy retries can omit turnId. Do not let that alias suppress a different explicit turn.
+          if (cancelQuestionKey && cleanTurnId) this.recordRecentDispatch(cancelQuestionKey);
           console.log(`[osmat-fcm] dispatched type=${input.type ?? 'alert'} sent=${sent} failed=${failed} pruned=${pruned}`);
         }
 

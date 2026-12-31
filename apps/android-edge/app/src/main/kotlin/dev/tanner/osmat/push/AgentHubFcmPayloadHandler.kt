@@ -686,7 +686,8 @@ internal object AgentHubFcmPayloadHandler {
                     if (!allowed) return false
                 } else {
                     if (!allowed) return false
-                    if (shouldDropDuplicate(action.eventId)) return false
+                    // Hub question event IDs omit the session and turn. Use duplicateQuestion below.
+                    if (action.kind != "question" && shouldDropDuplicate(action.eventId)) return false
                 }
                 val isApproval = action.kind == "approval" && !action.targetId.isNullOrBlank()
                 val isQuestion = action.kind == "question" && !action.targetId.isNullOrBlank()
