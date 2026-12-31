@@ -310,6 +310,31 @@ describe('@osmat/web timelineFindIndex pure match indexer', () => {
     expect(locateActiveFindMark(root, { ...repeatedIndex.matches[1]!, localOccurrenceIndex: 2 })).toBeNull();
   });
 
+  it.each(['.md-code-card pre', '.remote-md-table-wrapper'])('reveals clipped matches in %s at non-default zoom', (selector) => {
+    const inner = {
+      clientHeight: 200, scrollHeight: 1000, scrollTop: 0,
+      clientWidth: 300, scrollWidth: 900, scrollLeft: 0, clientLeft: 1,
+      getBoundingClientRect: () => ({ top: 100, left: 50 }),
+    };
+    const mark = {
+      closest: (sel: string) => sel.includes(selector) ? inner : null,
+      getBoundingClientRect: () => ({
+        top: 100 + (620 - inner.scrollTop) * 2, left: 50 + (601 - inner.scrollLeft) * 2, height: 40, width: 80,
+      }),
+    } as unknown as HTMLElement;
+    const host = {
+      clientHeight: 600, scrollHeight: 2000, scrollTop: 0, getBoundingClientRect: () => ({ top: 0 }),
+    } as unknown as HTMLElement;
+
+    expect(scrollFindMarkIntoHost(mark, host, 2)).toBe(true);
+    expect(inner.scrollTop).toBe(530);
+    expect(inner.scrollLeft).toBe(470);
+    expect(host.scrollTop).toBe(0);
+    inner.scrollLeft = 500;
+    scrollFindMarkIntoHost(mark, host, 2);
+    expect(inner.scrollLeft).toBe(500);
+  });
+
   it('reveals only collapsed ancestor Markdown <details> on demand before measuring and scrolling, keeping siblings and manual collapse intact', () => {
     const markdown = [
       '<details>',

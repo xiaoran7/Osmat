@@ -393,12 +393,20 @@ export function scrollFindMarkIntoHost(
 ): boolean {
   if (!host.clientHeight) return false;
   const inner = typeof mark.closest === 'function'
-    ? mark.closest<HTMLElement>('.ah-output-pre, .ah-code-pre')
+    ? mark.closest<HTMLElement>('.ah-output-pre, .ah-code-pre, .md-code-card pre, .remote-md-table-wrapper')
     : null;
-  if (inner && inner !== host && inner.clientHeight > 0 && inner.scrollHeight > inner.clientHeight) {
+  if (inner && inner !== host && inner.clientHeight > 0) {
     const innerRect = inner.getBoundingClientRect();
     const innerMarkRect = mark.getBoundingClientRect();
-    if (innerMarkRect.height > 0 || innerMarkRect.width > 0) {
+    if (innerMarkRect.height <= 0 && innerMarkRect.width <= 0) return false;
+    if (inner.scrollWidth > inner.clientWidth) {
+      const left = (innerMarkRect.left - innerRect.left) / zoom - inner.clientLeft;
+      const width = innerMarkRect.width / zoom;
+      if (left < 0 || left + width > inner.clientWidth) {
+        inner.scrollLeft += left - Math.max(0, (inner.clientWidth - width) / 2);
+      }
+    }
+    if (inner.scrollHeight > inner.clientHeight) {
       const innerMaxTop = Math.max(0, inner.scrollHeight - inner.clientHeight);
       const topInInner = inner.scrollTop + (innerMarkRect.top - innerRect.top) / zoom;
       const centeredInner = topInInner - Math.max(0, (inner.clientHeight - innerMarkRect.height / zoom) / 2);

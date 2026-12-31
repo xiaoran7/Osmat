@@ -411,6 +411,7 @@
 - Android 端保存、读取及公开序列化 AgentHub 网关地址（`/v1/config`、`/v1/agenthub/status` 与超时错误文案）时统一剥离 URL 内嵌凭据，防止回环接口暴露明文凭据并确保已存地址通过 `AgentHubGatewayClient` 校验。
 - 修复 Android 外链移交校验（`OverlayExternalLinkHandoff.isAllowedExternalUrl`）可被变体 IPv4/IPv6 回环与未指定地址字面量绕过的问题：复用 `DovetGuards.canonicalizeHost` 与 `DovetGuards.parseIpv6Words` 并补充纯 Kotlin 数值型 IPv4（1~4 段十进制/八进制/十六进制）解析，无 DNS 阻塞拦截 `127.0.0.0/8`、`0.0.0.0/8`、`::`/`::1` 及内嵌回环或未指定 IPv4 的 `::ffff:0:0/96`、`::/96`、SIIT `::ffff:0:0:0/96` 与畸形冒号/方括号主机，同时保持公网域名、公网 IP 与 `mailto:` 外链放行。
 - 右侧上下文侧栏（`OsmatContextSidebar`）与变更审查面板（`ContextReviewPanel`）复用 `diffAggregationCache.ts`（新增 `aggregateParsedDiffsCached` 与跳过非工具项的 `aggregateSessionDiffsCached`，并为 `extractNativeFallbackToolDiffs` 增加可选缓存参数），在流式文本/思考增量期间保持远端与原生差异数组及未变更文件 `lines` 引用稳定，避免重复克隆与审查面板及 `UnifiedDiffViewer` 无效重渲染。
+- 会话内查找长代码块和宽表格时，先滚动内容所在的区域，再定位外层对话。本机和工作站共用同一套定位逻辑。
 - 优化 `ProductStore` 冷会话分页与活跃叶流式追加性能：SQLite schema 升级至 v13 为 `sessions` 增加 `has_branches` 标记并在 v12->v13 迁移中回填，冷线性会话通过 `idx_entries_session_seq` 的有界尾页/范围查询在 O(limit) 返回且不写入 `hotSessions`（分支、非尾叶、显式根与异常 JSON 自动回退完整投影）；在 `@osmat/protocol` 抽离 `formatSessionEntryPreview` 与 `isValidTodoWriteEntry` 并在 `appendSessionEntriesFast` 中为严格活跃叶追加启用 O(k) 增量预览更新与待办保留，避免每条流式消息重复 O(N) 全树扫描。
 - 为后台进程（`BackgroundProcessManager`）补充会话归属（`ownerId`）与租约范围（`scopeKey`）隔离，在 HTTP 与 ACP 运行时按会话过滤 `list`/`logs`/`write_stdin`/`stop` 与 `@terminal:` 提及解析，并在 `write_stdin`/`stop` 上校验 `shellError`（保留 `READONLY_MODE` 快速失败及工作区/全局清理行为）。
 - 团队唤醒成员前先保存进度，写入失败时保留未读任务和运行额度，恢复后再派发。手动结束团队或删除协调者会话触发自动结束时，按结束顺序保留最近 20 支团队，避免刚结束的团队记录被误删（#1630、#1631）。
