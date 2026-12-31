@@ -124,6 +124,13 @@ vi.mock('react', async () => {
         h.pendingEffects.push(idx);
       }
     },
+    useId() {
+      return activeHarness ? 'test-id' : actual.useId();
+    },
+    useContext<T>(ctx: { _currentValue?: T }) {
+      if (!activeHarness) return actual.useContext(ctx as never);
+      return ctx._currentValue as T;
+    },
     useLayoutEffect(fn: () => void | (() => void), deps?: unknown[]) {
       const h = activeHarness;
       if (!h) return actual.useLayoutEffect(fn, deps);
@@ -137,16 +144,29 @@ vi.mock('react', async () => {
   };
 });
 
+vi.mock('../src/state/productApiClient', async () => {
+  const actual = await vi.importActual<typeof import('../src/state/productApiClient')>('../src/state/productApiClient');
+  return { ...actual, updateProductSession: vi.fn(async () => null) };
+});
+
 import { DEFAULT_PRODUCT_SETTINGS, normalizeProductSettings } from '../src/state/productSseClient';
 import { buildAndroidConfigUpdatePayload, mapAndroidRecordToSession } from '../src/state/productAndroidBridge';
 import { applyLocalSessionPatch } from '../src/state/productSessionTree';
+import { updateProductSession } from '../src/state/productApiClient';
+import {
+  consumePendingPromptsHubTab,
+  consumePendingRulesHubTab,
+  requestRulesHubTab,
+  subscribeRulesHubTabRequest,
+} from '../src/state/productRulesApi';
 import {
   ComposerPersonaToolbarControl,
   useComposerPersonaControl,
   WelcomePersonaSelector,
 } from '../src/components/ComposerPersonaPicker';
+import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
 import { IconCheck } from '../src/components/Icons';
-import { consumeTopOverlayBack } from '../src/components/Primitives';
+import { consumeTopOverlayBack, ZeroShiftTabs } from '../src/components/Primitives';
 import type { OsmatProductStore } from '../src/types/product';
 
 type AnyElement = ReactElement<Record<string, unknown>>;
@@ -217,7 +237,14 @@ function makeStore(overrides: {
             ...overrides.activeSession,
           },
     applySessionPatch: vi.fn(),
+    pushToast: vi.fn(),
     setActivePage: vi.fn(),
+    refreshCompiledPrompt: vi.fn().mockResolvedValue(undefined),
+    connectionMode: 'server-hub',
+    permissionPolicy: 'auto',
+    hostCapabilities: { platform: 'web' },
+    models: [],
+    skills: [],
   } as unknown as OsmatProductStore;
 }
 
@@ -612,5 +639,151 @@ describe('ComposerPersonaToolbarControl keyboard focus restoration', () => {
     expect(m.triggerNode.focusCalls).toBe(focusCallsBeforeManage);
 
     m.unmount();
+  });
+});
+
+function makeManyPersonas(count: number): AssistantPersona[] {
+  return Array.from({ length: count }, (_, idx) => ({
+    id: `p_${idx + 1}`,
+    name: `Persona ${idx + 1}`,
+    description: `Role ${idx + 1}`,
+    systemInstruction: `Instruction ${idx + 1}`,
+    order: idx,
+    createdAt: '2026-12-28T00:00:00.000Z',
+    updatedAt: '2026-12-28T00:00:00.000Z',
+  }));
+}
+
+const flushMicrotasks = async () => {
+  await Promise.resolve();
+  await Promise.resolve();
+};
+
+describe('ComposerPersonaPicker hub handoff, rollback, overflow, and empty state', () => {
+  afterEach(() => {
+    consumePendingPromptsHubTab();
+    vi.mocked(updateProductSession).mockReset();
+    vi.mocked(updateProductSession).mockResolvedValue(null);
+  });
+
+  it('hands off Manage to personas tab on initial mount and already-open sidebar, preserving rules handoff', () => {
+    const store = makeStore({ activeSession: {} });
+    const { config } = renderOpenPicker(store, true);
+    const rulesListener = vi.fn();
+    const unsubRules = subscribeRulesHubTabRequest(rulesListener);
+
+    config.onOpenManage?.();
+    expect(store.setActivePage).toHaveBeenCalledWith('prompts');
+    expect(rulesListener).not.toHaveBeenCalled();
+    expect(consumePendingRulesHubTab()).toBe(false);
+
+    const hubHarness = createHarness();
+    const renderHubTab = () => {
+      const tree = runWithHarness(hubHarness, () => PromptSkillsMemoryPage({ store }));
+      flushEffects(hubHarness);
+      return collectElements(tree, (el) => el.type === ZeroShiftTabs)[0]!.props.activeTab as string;
+    };
+    expect(renderHubTab()).toBe('personas');
+
+    requestRulesHubTab();
+    expect(rulesListener).toHaveBeenCalledTimes(1);
+    expect(renderHubTab()).toBe('rules');
+
+    config.onOpenManage?.();
+    expect(renderHubTab()).toBe('personas');
+
+    unsubRules();
+    unmountHarness(hubHarness);
+  });
+
+  it('rolls back optimistic persona patch and pushes bilingual toast on null return or rejection', async () => {
+    const personas = makeManyPersonas(2);
+    const storeEn = makeStore({
+      personas,
+      activeSession: { assistantId: 'p_1', assistantInstruction: 'Instruction 1' },
+    });
+    vi.mocked(updateProductSession).mockResolvedValueOnce(null);
+    const cfgEn = runWithHarness(createHarness(), () => useComposerPersonaControl({ store: storeEn, isEn: true }));
+    cfgEn!.onSelect('p_2');
+    await flushMicrotasks();
+
+    expect(storeEn.applySessionPatch).toHaveBeenNthCalledWith(1, 'sess_persona_ui', storeEn.activeSession, {
+      assistantId: 'p_2',
+      assistantInstruction: 'Instruction 2',
+    });
+    expect(storeEn.applySessionPatch).toHaveBeenNthCalledWith(2, 'sess_persona_ui', storeEn.activeSession, {
+      assistantId: 'p_1',
+      assistantInstruction: 'Instruction 1',
+    });
+    expect(storeEn.pushToast).toHaveBeenCalledWith('Failed to update session persona. Please retry.');
+
+    const storeZh = makeStore({ personas, activeSession: {} });
+    vi.mocked(updateProductSession).mockRejectedValueOnce(new Error('network down'));
+    const cfgZh = runWithHarness(createHarness(), () => useComposerPersonaControl({ store: storeZh, isEn: false }));
+    cfgZh!.onSelect('p_1');
+    await flushMicrotasks();
+
+    expect(storeZh.applySessionPatch).toHaveBeenNthCalledWith(2, 'sess_persona_ui', storeZh.activeSession, {
+      assistantId: undefined,
+      assistantInstruction: undefined,
+    });
+    expect(storeZh.pushToast).toHaveBeenCalledWith('切换会话角色失败，请重试');
+  });
+
+  it('ignores stale responses and errors when switching personas rapidly in the same session', async () => {
+    const personas = makeManyPersonas(2);
+    const store = makeStore({ personas, activeSession: {} });
+    let resolveFirst!: (val: null) => void;
+    let resolveSecond!: (val: NonNullable<OsmatProductStore['activeSession']>) => void;
+    vi.mocked(updateProductSession)
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r as (v: null) => void; }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r as (v: NonNullable<OsmatProductStore['activeSession']>) => void; }));
+
+    const cfg = runWithHarness(createHarness(), () => useComposerPersonaControl({ store, isEn: true }));
+    cfg!.onSelect('p_1');
+    cfg!.onSelect('p_2');
+
+    resolveFirst(null);
+    await flushMicrotasks();
+    expect(store.pushToast).not.toHaveBeenCalled();
+    expect(store.applySessionPatch).toHaveBeenCalledTimes(2);
+
+    const updated = { ...store.activeSession!, assistantId: 'p_2', assistantInstruction: 'Instruction 2' };
+    resolveSecond(updated);
+    await flushMicrotasks();
+    expect(store.applySessionPatch).toHaveBeenNthCalledWith(3, 'sess_persona_ui', updated);
+  });
+
+  it('surfaces +N overflow chip in WelcomePersonaSelector, keeps active persona beyond index 8 visible, and stays null when empty', () => {
+    expect(WelcomePersonaSelector({ store: makeStore({ personas: [] }), isEn: true })).toBeNull();
+
+    const store = makeStore({ personas: makeManyPersonas(10), selectedAssistantId: 'p_10' });
+    const buttons = collectElements(WelcomePersonaSelector({ store, isEn: true }), (el) => el.type === 'button');
+    expect(buttons).toHaveLength(10);
+    const activeChip = buttons.find((b) => textContent(b) === 'Persona 10');
+    expect(activeChip?.props['aria-pressed']).toBe(true);
+
+    const overflowChip = buttons.find((b) => b.props['data-welcome-persona-overflow'] === 2)!;
+    expect(textContent(overflowChip)).toBe('+2');
+    (overflowChip.props.onClick as () => void)();
+    expect(consumePendingPromptsHubTab()).toBe('personas');
+    expect(store.setActivePage).toHaveBeenCalledWith('prompts');
+  });
+
+  it('keeps toolbar control accessible when 0 personas exist and renders empty-state Manage button', () => {
+    const store = makeStore({ personas: [], activeSession: {} });
+    const hook = createHarness();
+    let cfg = runWithHarness(hook, () => useComposerPersonaControl({ store, isEn: false }));
+    expect(cfg).toBeDefined();
+    cfg!.onToggle();
+    cfg = runWithHarness(hook, () => useComposerPersonaControl({ store, isEn: false }));
+    const tree = runWithHarness(createHarness(), () => ComposerPersonaToolbarControl({ config: cfg! }));
+
+    const emptyBox = collectElements(tree, (el) => el.type === 'div' && el.props['data-persona-empty'] === 'true')[0]!;
+    expect(textContent(emptyBox)).toContain('暂无已保存角色');
+    const manageBtn = collectElements(tree, (el) => el.type === 'button' && el.props['data-persona-empty-manage'] === 'true')[0]!;
+    (manageBtn.props.onClick as () => void)();
+    expect(consumePendingPromptsHubTab()).toBe('personas');
+    expect(store.setActivePage).toHaveBeenCalledWith('prompts');
   });
 });
