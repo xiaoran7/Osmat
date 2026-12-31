@@ -41,6 +41,32 @@ afterEach(async () => {
 });
 
 describe('Subdirectory workspace Git discovery & deleted workspace status', () => {
+  it('checks a Runner workspace diff without discovering historical sessions or models', async () => {
+    const root = makeTempDir();
+    const allowed = join(root, 'runner');
+    const sibling = join(root, 'runner-other');
+    const workspaceDir = join(root, 'primary');
+    for (const path of [allowed, sibling, workspaceDir]) mkdirSync(path);
+    const requests: string[] = [];
+    const server = createOsmatServer({
+      dataDir: join(root, 'data'), workspaceDir, port: 0, skipAdbProbe: true,
+      fetchImpl: async input => {
+        const path = new URL(String(input)).pathname;
+        requests.push(path);
+        if (path === '/api/status') return Response.json({ result: { host_generation: 'gen-1', workspaces: [allowed] } });
+        if (path === '/api/snapshot') return Response.json({ sessions: [] });
+        return new Response(null, { status: 404 });
+      },
+    });
+    servers.push(server);
+    const { url } = await server.start(0);
+    const diff = (path: string) => fetch(`${url}/v1/workspaces/diff?workspacePath=${encodeURIComponent(path)}`);
+    expect((await diff(allowed)).status).toBe(200);
+    expect((await diff(sibling)).status).toBe(403);
+    expect(requests).not.toContain('/api/discover');
+    expect(requests).not.toContain('/api/models');
+  });
+
   it('discovers ancestor Git metadata and scopes dirty counts for monorepo subdirectories with spaces and Chinese characters', async () => {
     const root = makeTempDir();
     const dataDir = join(root, 'data');
