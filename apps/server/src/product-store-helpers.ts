@@ -60,10 +60,20 @@ export interface PendingRunApprovalState {
   resolve: (decision: ToolApprovalDecision) => void;
 }
 
+export interface RegisterRunOptions {
+  compareGroupId?: string;
+  modelId?: string;
+  targetIndex?: number;
+  userEntryId?: string;
+}
+
 export interface ActiveRunSummary {
   runId: string;
   sessionId: string;
   compareGroupId?: string;
+  modelId?: string;
+  targetIndex?: number;
+  userEntryId?: string;
   status: 'running' | 'awaiting_approval' | 'completed' | 'failed';
   startedAt: string;
   lastSeq: number;
@@ -74,6 +84,9 @@ export interface ActiveRunController {
   runId: string;
   sessionId: string;
   compareGroupId?: string;
+  modelId?: string;
+  targetIndex?: number;
+  userEntryId?: string;
   startedAt: string;
   status: 'running' | 'awaiting_approval' | 'completed' | 'failed';
   abortController: AbortController;

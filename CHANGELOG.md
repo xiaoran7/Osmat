@@ -25,6 +25,7 @@
 - 修复 `POST /v1/runs/compare` 绕过当前模型配置 API Key 池的问题：在 `routes-compare-runtime.ts` 中解析 `activeProfile` 并向 `resolveUpstreamApiKey` 传入 `storedApiKeys` 与 `profileId`，在非显式覆盖且同源场景下接入 `attachKeyPoolToStreamTurn`，使多模型并行对比支持健康密钥轮询、`401`/`429` 自动故障切换以及与 `POST /v1/runs/stream` 共享冷却期（保持显式 `apiKey` 覆盖、跨源隔离与单密钥配置回退不变），并补充 HTTP 集成回归测试。
 - 修复 `@osmat/harness` 在 `PreToolUse` 钩子中止时未结算已启动工具调用的问题：`runPreToolUseHook` 在执行前已中止、钩子返回后中止、记录警告期间中止及抛错中止分支统一通过 `settleAbortedToolCall` 补发配对 `tool_call` / `tool_result` / `tool_end`，并在 `runAdaptiveAgentLoop` 钩子出口区分 `'aborted'`、`'blocked'` 与 `'proceed'` 竞态中止，避免遗留未闭合工具调用或对已拦截调用重复结算。
 - 修复 `POST /v1/runs/stream` 将未包装的 `baseWorkspace` 传给 `createServerHostToolHandlers` 导致协作模式下 `termux_exec`（`builtin-shell`）绕过 `ArbiterWorkspaceOps.runGuardedShell` 路径锁、锁内预检与变更台账记录的问题，改为传入 `guardedWorkspace` 并移除未使用的 `effectiveWorkspace` 变量，补充 `scoped_shared` 回归测试。
+- 修复 `server-hub` 模式下多模型并行对比在超过 4 秒、窗口唤醒或冷重载后被单模型重连劫持及停止不完整的问题：服务端 `ProductRunRegistry` 与 `POST /v1/runs/compare` 在活跃运行摘要中补充 `modelId`、`targetIndex` 与 `userEntryId`；Web 端共享 `activeCompareRunRef` 保护 4 秒后台轮询、唤醒监听与 `dequeueAndSendNext`，抽离 `compareRunReattach.ts` 按 `targetIndex` 并发重连整组对比流并在全部目标结束后刷新会话与清理状态，使重载后的停止按钮可中止整组对比同时保留单卡停止，并补充服务端与前端回归单测。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。

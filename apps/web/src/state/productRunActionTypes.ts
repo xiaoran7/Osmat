@@ -10,10 +10,12 @@ import type {
   WebSearchMode, WireDocumentAttachment, WireImageAttachment,
 } from '@osmat/protocol';
 import type {
-  ActiveStreamingRun, ComposerDocumentAttachment, ComposerImageAttachment, ConnectionRuntimeMode, LastRunOutcome, MainPageId,
+  ActiveCompareRun, ActiveStreamingRun, ComposerDocumentAttachment, ComposerImageAttachment, ConnectionRuntimeMode, LastRunOutcome, MainPageId,
   PendingRuntimeApproval, ProductEffortLevel, ProductSettingsState, QueuedFollowUpItem,
   QuotedSnippet,
 } from '../types/product';
+import type { ReattachCompareGroupParams } from './compareRunReattach';
+export { selectActiveCompareGroupRuns } from './compareRunReattach';
 import type { ActiveRunDescriptor, ExpectedSteerRunConfig } from './productSseClient';
 import { resolveRunModelAndEffort } from './composerPreferences';
 import { resolveStandaloneHarnessMode } from './androidToolCatalog';
@@ -82,6 +84,8 @@ export interface ProductRunActionsDeps {
   promptCompileSeqRef?: MutableRefObject<number>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
+  activeCompareRunRef?: MutableRefObject<ActiveCompareRun | null>;
+  reattachCompareGroup?: (params: ReattachCompareGroupParams) => Promise<boolean>;
   queuedBySessionRef: MutableRefObject<Record<string, QueuedFollowUpItem[]>>;
   runAbortRef: MutableRefObject<AbortController | null>;
   manualAbortedRef: MutableRefObject<boolean>;

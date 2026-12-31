@@ -249,6 +249,7 @@ export function registerWakeFreshnessListeners(params: {
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   activeSessionIdRef: MutableRefObject<string>;
   streamingRunRef: MutableRefObject<unknown>;
+  activeCompareRunRef?: MutableRefObject<unknown>;
   startingRunRef: MutableRefObject<boolean>;
   deletedSessionIdsRef: MutableRefObject<Set<string>>;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
@@ -269,9 +270,10 @@ export function registerWakeFreshnessListeners(params: {
     if (ev?.type !== 'online' && ev?.type !== OSMAT_POWER_RESUMED_EVENT && now - lastWakeAt < 1_000) return;
     lastWakeAt = now;
     const sid = params.activeSessionIdRef.current;
-    const reattachPromise = !(!ev && params.skipPeriodicReattach) && sid && !params.streamingRunRef.current
+    const hasLiveRun = Boolean(params.streamingRunRef.current || params.activeCompareRunRef?.current);
+    const reattachPromise = !(!ev && params.skipPeriodicReattach) && sid && !hasLiveRun
       ? params.reattachActiveSessionRun(sid)
-      : Promise.resolve(Boolean(params.streamingRunRef.current));
+      : Promise.resolve(hasLiveRun);
     if (refreshing) return;
     refreshing = true;
     const before = params.sessionsRef.current;
@@ -281,13 +283,13 @@ export function registerWakeFreshnessListeners(params: {
       .then(async (rows) => {
         if (disposed) return;
         if (rows) {
-          params.setSessions((prev) => (prev === before && !params.streamingRunRef.current
+          params.setSessions((prev) => (prev === before && !params.streamingRunRef.current && !params.activeCompareRunRef?.current
             ? mergeBootstrapSessionsPreservingEntries(prev, rows, { preserveEntriesSessionId: sid, deletedSessionIds: params.deletedSessionIdsRef.current })
             : prev));
         }
         const attached = await reattachPromise;
         if (disposed || attached || !sid || params.activeSessionIdRef.current !== sid || params.deletedSessionIdsRef.current.has(sid)) return;
-        if (params.streamingRunRef.current || params.startingRunRef.current) return;
+        if (params.streamingRunRef.current || params.startingRunRef.current || params.activeCompareRunRef?.current) return;
         const incomingActive = rows?.find((s) => s.sessionId === sid);
         const currentActive = params.sessionsRef.current.find((s) => s.sessionId === sid);
         if (shouldReloadActiveSessionOnWake(beforeActive, incomingActive, currentActive)) {

@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import { NON_SESSION_BYPASSABLE_APPROVAL_CODES } from '@osmat/harness/agent-loop-approval';
 import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
-import type { ActiveStreamingRun, ConnectionRuntimeMode, OsmatProductStore, PendingRuntimeApproval } from '../types/product';
+import type { ActiveCompareRun, ActiveStreamingRun, ConnectionRuntimeMode, OsmatProductStore, PendingRuntimeApproval } from '../types/product';
 import { getActiveConnectionInfo, resolveHubApiUrl } from './productApiClient';
 import { fetchActiveProductRuns, type ActiveRunDescriptor } from './productSseClient';
 import { useVisibleApprovals } from './useVisibleApprovals';
@@ -485,6 +485,7 @@ export interface ActiveRunsSnapshotHandoffDeps {
   connectionMode: ConnectionRuntimeMode;
   activeSessionIdRef: MutableRefObject<string>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
+  activeCompareRunRef?: MutableRefObject<ActiveCompareRun | null>;
   startingRunRef: MutableRefObject<boolean>;
   deletedSessionIdsRef: MutableRefObject<Set<string>>;
   reattachWithSnapshot: (sessionId: string, runs: readonly ActiveRunDescriptor[]) => Promise<unknown>;
@@ -498,7 +499,7 @@ export function handoffActiveRunsSnapshot(
   if (deps.connectionMode !== 'server-hub') return false;
   const sid = deps.activeSessionIdRef.current.trim();
   if (!sid || deps.deletedSessionIdsRef.current.has(sid)) return false;
-  if (deps.streamingRunRef.current || deps.startingRunRef.current) return false;
+  if (deps.streamingRunRef.current || deps.startingRunRef.current || deps.activeCompareRunRef?.current) return false;
   void deps.reattachWithSnapshot(sid, runs);
   return true;
 }

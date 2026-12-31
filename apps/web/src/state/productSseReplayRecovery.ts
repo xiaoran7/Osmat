@@ -353,6 +353,10 @@ export async function abortActiveProductRun(baseUrl: string, mode: ConnectionRun
 export interface ActiveRunDescriptor {
   runId: string;
   sessionId: string;
+  compareGroupId?: string;
+  modelId?: string;
+  targetIndex?: number;
+  userEntryId?: string;
   startedAt: string;
   finished: boolean;
   lastSeq: number;

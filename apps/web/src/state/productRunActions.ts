@@ -54,6 +54,7 @@ import {
 import { captureGatewayScopeGuard } from './productGatewaySwitch';
 import {
   buildExpectedSteerRunConfig,
+  selectActiveCompareGroupRuns,
   type ProductRunActionsDeps,
   type ReattachActiveSessionRunOptions,
   type SteerActiveRunOptions,
@@ -72,7 +73,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     pendingApproval, pendingApprovals, setPendingApprovals, setActivePageState,
     setSessions, markSessionHistoryComplete, setStreamingRun, setLastRunAborted, setLastRunOutcome, setQueuedBySession, setCheckpoints,
     setCompiledPrompt, setActiveSessionId, enqueuePrompt, removeQueuedPrompt, pushToast, onOpenModelSettings, refreshAgentHub,
-    refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, queuedBySessionRef,
+    refreshBootstrap, activeSessionIdRef, promptCompileSeqRef, sessionsRef, streamingRunRef, activeCompareRunRef, reattachCompareGroup, queuedBySessionRef,
     runAbortRef, manualAbortedRef, startingRunRef, runEpochRef, gatewayScopeSeqRef, activeRunSettledRef,
     deletedSessionIdsRef, sendPromptRef, commandsRef, captureRunPage,
   } = deps;
@@ -136,12 +137,12 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
   const promoting = useRef<Promise<boolean> | null>(null);
   const dequeueAndSendNext = useCallback(async (sid: string, paused: boolean, myEpoch: number, oversizedId?: string) => {
     if (promoting.current) await promoting.current;
-    if (myEpoch !== runEpochRef.current || streamingRunRef.current) return;
+    if (myEpoch !== runEpochRef.current || streamingRunRef.current || activeCompareRunRef?.current) return;
     const { queues, next } = settleSessionQueue(queuedBySessionRef.current, sid, paused, oversizedId);
     queuedBySessionRef.current = queues;
     setQueuedBySession(queues);
     if (next) void sendPromptRef.current(next.text, next.sessionId, { images: next.images, documents: next.documents, queuedId: next.id });
-  }, [queuedBySessionRef, runEpochRef, sendPromptRef, setQueuedBySession, streamingRunRef]);
+  }, [activeCompareRunRef, queuedBySessionRef, runEpochRef, sendPromptRef, setQueuedBySession, streamingRunRef]);
 
   const resolveRun = useCallback((session?: PersistentChatSession, overrideId?: string) => resolveRunModelAndEffort({
     models, sessionModelId: overrideId?.trim() || session?.modelId, sessionEffort: session?.effort,
@@ -484,8 +485,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     const cleanId = sessionId.trim();
     if (!cleanId || (connectionMode !== 'server-hub' && connectionMode !== 'android-standalone')) return false;
     if (deletedSessionIdsRef.current.has(cleanId)) return false;
-    if (streamingRunRef.current?.sessionId === cleanId) return false;
-    const anotherRunBusy = Boolean(streamingRunRef.current || startingRunRef.current);
+    if (streamingRunRef.current?.sessionId === cleanId || activeCompareRunRef?.current?.sessionId === cleanId) return false;
+    const anotherRunBusy = Boolean(streamingRunRef.current || startingRunRef.current || activeCompareRunRef?.current);
     const entryEpoch = runEpochRef.current;
     const base = getActiveConnectionInfo().hubOrigin || resolveHubApiUrl('').replace(/\/$/, '');
     const prefetchedRuns = opts?.prefetchedRuns;
@@ -515,6 +516,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         runEpochRef.current !== entryEpoch
         || deletedSessionIdsRef.current.has(cleanId)
         || streamingRunRef.current?.sessionId === cleanId
+        || activeCompareRunRef?.current?.sessionId === cleanId
       ) return false;
       if (queuedBySessionRef.current[cleanId]?.some(item => item.steerRunId && !item.paused)) {
         const { queues } = settleSessionQueue(queuedBySessionRef.current, cleanId, true);
@@ -535,11 +537,13 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         clearRunApproval([live.runId], cleanId);
       }
     }
-    if (anotherRunBusy || streamingRunRef.current || startingRunRef.current) return false;
+    if (anotherRunBusy || streamingRunRef.current || startingRunRef.current || activeCompareRunRef?.current) return false;
     if (activeSessionIdRef.current !== cleanId) return false;
 
     const myEpoch = ++runEpochRef.current;
     setPromptSuggestion(undefined);
+    const compareRuns = reattachCompareGroup ? selectActiveCompareGroupRuns(activeRuns, cleanId) : [];
+    if (compareRuns.length > 0) return reattachCompareGroup!({ sessionId: cleanId, baseUrl: base, runs: compareRuns, myEpoch });
     const abortCtrl = new AbortController();
     runAbortRef.current = abortCtrl;
     manualAbortedRef.current = false;
@@ -652,8 +656,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
     }
     return true;
   }, [
-    activeSessionIdRef, approvalSnapshotRef, clearRunApproval, clearSessionApproval, connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, executionPlane, harnessMode, pushToast,
-    fetchPromptSuggestion, refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, selectedWorkspacePath, sessionsRef, setLastRunAborted, setLastRunOutcome, setPendingApprovals, setSessions, markSessionHistoryComplete,
+    activeCompareRunRef, activeSessionIdRef, approvalSnapshotRef, clearRunApproval, clearSessionApproval, connectionMode, createStreamEventProcessor, deletedSessionIdsRef, dequeueAndSendNext, executionPlane, harnessMode, pushToast,
+    fetchPromptSuggestion, reattachCompareGroup, refreshBootstrap, runAbortRef, runEpochRef, selectedModelId, selectedWorkspacePath, sessionsRef, setLastRunAborted, setLastRunOutcome, setPendingApprovals, setSessions, markSessionHistoryComplete,
     queuedBySessionRef, setQueuedBySession, setStreamingRun, startingRunRef, streamingRunRef, strengthProfile, upsertApproval, activeRunSettledRef, manualAbortedRef, captureRunPage,
   ]);
 

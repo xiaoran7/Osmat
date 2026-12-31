@@ -40,7 +40,7 @@ import {
   sortedSessionMeta, stripCheckpointBlobs, summaryRowToSession, syncBranchTodosToSessionAndMeta, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState, type SessionRunSettings,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
-  type PublicProductSettings, type UpdateSessionPatch,
+  type PublicProductSettings, type RegisterRunOptions, type UpdateSessionPatch,
 } from './product-store-helpers.js';
 import {
   ProductStoreAsyncWriter, loadPersistedCheckpoints, loadPersistedSessions,
@@ -720,7 +720,7 @@ export class ProductStore {
     return this.getSettings();
   }
 
-  registerRun(runId: string | undefined, sessionId: string, opts?: { compareGroupId?: string }): ActiveRunController {
+  registerRun(runId: string | undefined, sessionId: string, opts?: RegisterRunOptions): ActiveRunController {
     return this.runRegistry.registerRun(runId, sessionId, opts);
   }
 

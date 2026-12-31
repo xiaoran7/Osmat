@@ -45,6 +45,7 @@ import {
 import { resolveAttachmentScopeKey } from './productSessionTree';
 import { abortActiveProductRun, withAndroidLoopbackAuth } from './productSseClient';
 import { normalizeSseChunk, parseSseBlock } from './productSseFraming';
+import { reattachCompareGroupRuns, type ReattachCompareGroupParams } from './compareRunReattach';
 
 export interface CompareRunActionsDeps {
   connectionMode: ConnectionRuntimeMode;
@@ -72,13 +73,14 @@ export interface CompareRunActionsDeps {
   activeSessionIdRef: MutableRefObject<string>;
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
+  activeCompareRunRef?: MutableRefObject<ActiveCompareRun | null>;
   startingRunRef: MutableRefObject<boolean>;
   runEpochRef: MutableRefObject<number>;
   deletedSessionIdsRef: MutableRefObject<Set<string>>;
   commandsRef?: MutableRefObject<ReadonlyArray<{ id: string; body: string }>>;
 }
 
-interface CompareSsePayload {
+export interface CompareSsePayload {
   type?: string;
   sessionId?: string;
   compareGroupId?: string;
@@ -385,7 +387,8 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     setCompareModelIdsState((prev) => pruneCompareModelIds(prev, catalog));
   }, []);
   const [activeCompareRun, setActiveCompareRun] = useState<ActiveCompareRun | null>(null);
-  const activeCompareRunRef = useRef<ActiveCompareRun | null>(null);
+  const fallbackCompareRunRef = useRef<ActiveCompareRun | null>(null);
+  const activeCompareRunRef = deps.activeCompareRunRef ?? fallbackCompareRunRef;
   activeCompareRunRef.current = activeCompareRun;
   const modelsRef = useRef<ModelDescriptor[]>(models);
   modelsRef.current = models;
@@ -396,7 +399,7 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     const resolved = typeof next === 'function' ? next(activeCompareRunRef.current) : next;
     activeCompareRunRef.current = resolved;
     setActiveCompareRun(resolved);
-  }, []);
+  }, [activeCompareRunRef]);
 
   const resetCompareRun = useCallback(() => {
     for (const ctrl of compareStreamAbortsRef.current) {
@@ -723,6 +726,20 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     }
   }, []);
 
+  const reattachCompareGroup = useCallback(
+    (params: ReattachCompareGroupParams) => reattachCompareGroupRuns(params, {
+      runEpochRef,
+      deletedSessionIdsRef,
+      sessionsRef,
+      modelsRef,
+      fallbackModelId: selectedModelId,
+      compareStreamAbortsRef,
+      updateActiveCompareRun,
+      setSessions,
+    }),
+    [deletedSessionIdsRef, runEpochRef, selectedModelId, sessionsRef, setSessions, updateActiveCompareRun],
+  );
+
   const retryCompareTarget = useCallback(async (params: RetryCompareTargetParams): Promise<boolean> => {
     return sendComparePrompt([params.modelId], {
       overrideText: params.prompt ?? '',
@@ -738,6 +755,8 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     setCompareModelIds,
     reconcileCompareModels,
     activeCompareRun,
+    activeCompareRunRef,
+    reattachCompareGroup,
     sendComparePrompt,
     abortCompareTarget,
     abortCompareGroup,

@@ -449,7 +449,9 @@ export async function handleCompareRuntimeRoute(
   // Register all N target runs under compareGroupId before launching so they execute concurrently.
   const targetCtrls: Array<{ runCtrl: ActiveRunController; modelId: string; targetIndex: number }> = modelIds.map(
     (modelId, targetIndex) => ({
-      runCtrl: productStore.registerRun(`${compareGroupId}_m${targetIndex}_${randomUUID().slice(0, 6)}`, session!.sessionId, { compareGroupId }),
+      runCtrl: productStore.registerRun(`${compareGroupId}_m${targetIndex}_${randomUUID().slice(0, 6)}`, session!.sessionId, {
+        compareGroupId, modelId, targetIndex, userEntryId: sharedUserEntryId,
+      }),
       modelId,
       targetIndex,
     }),
