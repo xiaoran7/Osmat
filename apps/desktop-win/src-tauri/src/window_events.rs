@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use tauri::{Manager, WebviewWindow, Window, WindowEvent};
 
 use crate::win32_shell::{scale_factor_to_dpi, sync_window_dpi};
@@ -8,6 +8,38 @@ const MAXIMIZED_STATE_FALSE: u8 = 1;
 const MAXIMIZED_STATE_TRUE: u8 = 2;
 
 static LAST_EMITTED_MAXIMIZED: AtomicU8 = AtomicU8::new(MAXIMIZED_STATE_UNKNOWN);
+static WEBVIEW_MINIMIZED: AtomicBool = AtomicBool::new(false);
+
+fn sync_webview_memory(webview: &WebviewWindow, minimized: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    };
+    use windows::core::Interface;
+
+    if WEBVIEW_MINIMIZED.load(Ordering::Relaxed) == minimized {
+        return;
+    }
+    let _ = webview.with_webview(move |view| unsafe {
+        let controller = view.controller();
+        if let Err(err) = controller.SetIsVisible(!minimized) {
+            eprintln!("Osmat WebView2 visibility change failed: {err}");
+            return;
+        }
+        WEBVIEW_MINIMIZED.store(minimized, Ordering::Relaxed);
+        if let Ok(core) = controller
+            .CoreWebView2()
+            .and_then(|core| core.cast::<ICoreWebView2_19>())
+        {
+            let level = if minimized {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            };
+            let _ = core.SetMemoryUsageTargetLevel(level);
+        }
+    });
+}
 
 pub(crate) fn reset_emitted_maximized_state() {
     LAST_EMITTED_MAXIMIZED.store(MAXIMIZED_STATE_UNKNOWN, Ordering::SeqCst);
@@ -76,12 +108,16 @@ pub(crate) fn handle_main_window_metric_event(window: &Window, event: &WindowEve
             }
         }
         WindowEvent::Resized(_) => {
-            if let Ok(is_max) = window.is_maximized() {
-                if let Some(webview) = window.app_handle().get_webview_window("main") {
+            if let Some(webview) = window.app_handle().get_webview_window("main") {
+                if let Ok(minimized) = window.is_minimized() {
+                    sync_webview_memory(&webview, minimized);
+                }
+                if let Ok(is_max) = window.is_maximized() {
                     notify_maximized_state_if_changed(&webview, is_max);
                 }
             }
         }
+        WindowEvent::Destroyed => WEBVIEW_MINIMIZED.store(false, Ordering::Relaxed),
         _ => {}
     }
 }

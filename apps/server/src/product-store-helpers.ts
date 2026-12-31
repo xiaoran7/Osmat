@@ -81,7 +81,8 @@ export interface ActiveRunController {
   steerClosed?: boolean;
   acceptsSteerImages?: boolean;
   lockedConfig?: SteerRunConfig;
-  events: Array<{ seq: number; event: RunStreamSseEvent }>;
+  events: Array<{ seq: number; event: RunStreamSseEvent; bytes: number }>;
+  bufferedBytes: number;
   lastSeq: number;
   maxEvictedSeq: number;
   subscribers: Set<(seq: number, event: RunStreamSseEvent) => void>;
