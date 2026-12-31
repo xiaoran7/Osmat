@@ -14,6 +14,7 @@ import {
   AsyncDrainScheduler,
   readJsonFileStrict,
   renameWithRetry,
+  validatePlainJsonObject,
   type StrictJsonValidator,
 } from './disk-persistence-helpers.js';
 
@@ -129,6 +130,38 @@ export const validateSessionJsonObject: StrictJsonValidator<PersistentChatSessio
   return { ok: true, value: parsed as PersistentChatSession };
 };
 
+function readJsonFileOrQuarantine<T>(
+  filePath: string,
+  validate: StrictJsonValidator<T>,
+  label: string,
+): T | null {
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, 'utf8').trim();
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return null;
+    quarantineCorruptJsonFile(filePath, 'malformed JSON or unreadable file', label);
+    return null;
+  }
+  if (!raw) {
+    quarantineCorruptJsonFile(filePath, 'empty file', label);
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    quarantineCorruptJsonFile(filePath, 'malformed JSON or unreadable file', label);
+    return null;
+  }
+  const checked = validate(parsed);
+  if (!checked.ok) {
+    quarantineCorruptJsonFile(filePath, checked.reason, label);
+    return null;
+  }
+  return checked.value;
+}
+
 export function loadPersistedSessions(
   dataDir: string,
   options?: { cleanupLegacy?: boolean; strictSessionFiles?: boolean },
@@ -140,36 +173,13 @@ export function loadPersistedSessions(
   const hadLegacyFile = existsSync(legacyPath);
   let hasValidLegacyArray = false;
   if (hadLegacyFile) {
-    if (strictSessionFiles) {
-      const parsed = readJsonFileStrict(
-        legacyPath,
-        validateJsonArray<PersistentChatSession>,
-        'legacy product-sessions.json',
-      );
-      if (parsed) {
-        hasValidLegacyArray = true;
-        for (const s of parsed) {
-          if (typeof s?.sessionId === 'string' && s.sessionId.trim()) byId.set(s.sessionId, s);
-        }
-      }
-    } else {
-      try {
-        const raw = readFileSync(legacyPath, 'utf8').trim();
-        if (!raw) {
-          quarantineCorruptJsonFile(legacyPath, 'empty file', 'legacy product-sessions.json');
-        } else {
-          const parsed: unknown = JSON.parse(raw);
-          if (Array.isArray(parsed)) {
-            hasValidLegacyArray = true;
-            for (const s of parsed as PersistentChatSession[]) {
-              if (typeof s?.sessionId === 'string' && s.sessionId.trim()) byId.set(s.sessionId, s);
-            }
-          } else {
-            quarantineCorruptJsonFile(legacyPath, 'expected JSON array', 'legacy product-sessions.json');
-          }
-        }
-      } catch {
-        quarantineCorruptJsonFile(legacyPath, 'malformed JSON or unreadable file', 'legacy product-sessions.json');
+    const parsed = strictSessionFiles
+      ? readJsonFileStrict(legacyPath, validateJsonArray<PersistentChatSession>, 'legacy product-sessions.json')
+      : readJsonFileOrQuarantine(legacyPath, validateJsonArray<PersistentChatSession>, 'legacy product-sessions.json');
+    if (parsed) {
+      hasValidLegacyArray = true;
+      for (const s of parsed) {
+        if (typeof s?.sessionId === 'string' && s.sessionId.trim()) byId.set(s.sessionId, s);
       }
     }
   }
@@ -183,8 +193,8 @@ export function loadPersistedSessions(
       if (!file.endsWith('.json')) continue;
       const sessionPath = join(sessionsDir, file);
       const s = strictSessionFiles
-        ? readJsonFileStrict(sessionPath, validateSessionJsonObject, `legacy sessions/${file}`)
-        : readJsonFileSafe<PersistentChatSession>(sessionPath);
+        ? readJsonFileStrict(sessionPath, validateSessionJsonObject, `sessions/${file}`)
+        : readJsonFileOrQuarantine(sessionPath, validateSessionJsonObject, `sessions/${file}`);
       if (!s?.sessionId?.trim()) continue;
       const prev = byId.get(s.sessionId);
       if (!prev || (s.updatedAt ?? '') >= (prev.updatedAt ?? '')) {
@@ -255,6 +265,32 @@ export function loadPersistedCheckpoints(
       afterContent: typeof blob.afterContent === 'string' ? blob.afterContent : (rest.afterContent ?? ''),
     };
   });
+}
+
+export interface JsonFallbackBootSnapshot<TSettings = Record<string, unknown>> {
+  settings: TSettings | null;
+  skills: SkillDocument[] | null;
+  sessions: PersistentChatSession[];
+  checkpoints: PersistedCheckpointRecord[];
+}
+
+export function loadJsonFallbackBootSnapshot<TSettings = Record<string, unknown>>(
+  dataDir: string,
+  maxCheckpoints: number,
+): JsonFallbackBootSnapshot<TSettings> {
+  const settings = readJsonFileStrict(
+    join(dataDir, 'product-settings.json'),
+    validatePlainJsonObject,
+    'product-settings.json',
+  ) as TSettings | null;
+  const skills = readJsonFileStrict(
+    join(dataDir, 'product-skills.json'),
+    validateJsonArray<SkillDocument>,
+    'product-skills.json',
+  );
+  const checkpoints = loadPersistedCheckpoints(dataDir, maxCheckpoints, { strict: true });
+  const sessions = loadPersistedSessions(dataDir, { strictSessionFiles: true });
+  return { settings, skills, sessions, checkpoints };
 }
 
 export interface ProductStorePersistProviders {

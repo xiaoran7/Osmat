@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `ProductStore` 在无 `node:sqlite` 的 JSON 降级模式启动时静默丢弃损坏文件的问题：在 `product-store-io.ts` 新增 `loadJsonFallbackBootSnapshot` 并接入 `ProductStore` 降级启动路径，对 `product-settings.json`、`product-skills.json`、`product-checkpoints.json`、旧版 `product-sessions.json` 及 `sessions/*.json` 统一走 `readJsonFileStrict` 校验，损坏时幂等保留 `0o600` `.corrupt.<ts>.bak` 备份并抛出 `CorruptJsonFileError`（避免后续异步刷盘覆盖未备份原文件）；非严格模式 `loadPersistedSessions` 遇到损坏的 `sessions/*.json` 时改为告警并隔离备份，空目录冷启动与正常 UTF-8 中文/Emoji 会话行为不变。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
