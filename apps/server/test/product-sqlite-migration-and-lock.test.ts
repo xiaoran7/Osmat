@@ -360,4 +360,162 @@ describe('ProductSqliteEngine legacy migration idempotency, optional bindings, a
     expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('[product-sqlite] Malformed kv_store JSON for key "broken_kv"'));
     expect(warnSpy.mock.calls.flat().join('\n')).not.toMatch(/private-history|private-settings/);
   });
+
+  it('rebuilds FTS5 index and backfills has_branches for populated user_version = 0 databases', async () => {
+    const sqliteMod = tryLoadNodeSqlite();
+    if (!sqliteMod) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-v0-populated-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    const dbPath = join(dataDir, 'osmat-product.db');
+
+    const raw = new sqliteMod.DatabaseSync(dbPath);
+    try {
+      raw.exec(`
+        CREATE TABLE sessions (
+          session_id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          pinned INTEGER NOT NULL DEFAULT 0,
+          archived INTEGER NOT NULL DEFAULT 0,
+          workspace_label TEXT NOT NULL DEFAULT '.osmat-workspace',
+          workspace_path TEXT,
+          agent_id TEXT NOT NULL DEFAULT 'osmat',
+          strength_profile TEXT NOT NULL DEFAULT 'auto',
+          model_id TEXT NOT NULL DEFAULT '',
+          harness_mode TEXT NOT NULL DEFAULT 'auto',
+          execution_plane TEXT NOT NULL DEFAULT 'hybrid-auto',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          parent_session_id TEXT,
+          branched_from_entry_id TEXT,
+          todos_json TEXT NOT NULL DEFAULT '[]',
+          entry_count INTEGER NOT NULL DEFAULT 0,
+          last_preview TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE session_entries (
+          row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+          entry_id TEXT NOT NULL,
+          seq INTEGER NOT NULL,
+          kind TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          UNIQUE (session_id, entry_id)
+        );
+      `);
+      raw.prepare(
+        `INSERT INTO sessions (session_id, title, created_at, updated_at, entry_count, last_preview)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run('sess_v0_linear', 'Unversioned Linear Title', '2026-01-01T00:00:00Z', '2026-01-01T00:00:02Z', 2, 'linear reply');
+      raw.prepare(
+        `INSERT INTO sessions (session_id, title, created_at, updated_at, entry_count, last_preview)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      ).run('sess_v0_branched', 'Unversioned Branched Title', '2026-01-01T00:00:00Z', '2026-01-01T00:00:03Z', 3, 'branch b');
+
+      const insertEntry = raw.prepare(
+        `INSERT INTO session_entries (session_id, entry_id, seq, kind, payload_json) VALUES (?, ?, ?, ?, ?)`,
+      );
+      insertEntry.run('sess_v0_linear', 'lin_1', 0, 'user', JSON.stringify({ id: 'lin_1', parentId: null, kind: 'user', content: 'quantum nebula prompt' }));
+      insertEntry.run('sess_v0_linear', 'lin_2', 1, 'assistant', JSON.stringify({ id: 'lin_2', parentId: 'lin_1', kind: 'assistant', content: 'linear reply' }));
+      insertEntry.run('sess_v0_branched', 'br_root', 0, 'user', JSON.stringify({ id: 'br_root', parentId: null, kind: 'user', content: 'forked root prompt' }));
+      insertEntry.run('sess_v0_branched', 'br_a', 1, 'assistant', JSON.stringify({ id: 'br_a', parentId: 'br_root', kind: 'assistant', content: 'branch alpha cobalt' }));
+      insertEntry.run('sess_v0_branched', 'br_b', 2, 'assistant', JSON.stringify({ id: 'br_b', parentId: 'br_root', kind: 'assistant', content: 'branch beta crimson' }));
+      raw.exec('PRAGMA user_version = 0;');
+    } finally {
+      raw.close();
+    }
+
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { engine.close(); });
+
+    const internal = engine as unknown as {
+      db: { prepare: (sql: string) => { get: () => Record<string, unknown> | undefined } };
+    };
+    expect(Number(internal.db.prepare('PRAGMA user_version').get()?.user_version)).toBe(14);
+    expect(Number(internal.db.prepare('SELECT COUNT(*) AS cnt FROM session_fts_map').get()?.cnt)).toBeGreaterThan(0);
+    expect(Number(internal.db.prepare('SELECT COUNT(*) AS cnt FROM session_title_fts_map').get()?.cnt)).toBe(2);
+
+    expect(engine.searchSessions('nebula').map((h) => h.sessionId)).toEqual(['sess_v0_linear']);
+    expect(engine.searchSessions('crimson').map((h) => h.sessionId)).toEqual(['sess_v0_branched']);
+    expect(engine.searchSessions('Unversioned Linear').map((h) => h.sessionId)).toEqual(['sess_v0_linear']);
+
+    expect(engine.getSessionMeta('sess_v0_linear')?.hasBranches).toBe(false);
+    expect(engine.getSessionMeta('sess_v0_branched')?.hasBranches).toBe(true);
+  });
+
+  it('clears stale FTS map rows and rebuilds cleanly for sqlite3 .dump restored user_version = 0 databases', async () => {
+    const sqliteMod = tryLoadNodeSqlite();
+    if (!sqliteMod) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-v0-dump-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const seed = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    seed.scheduleCreateSession({
+      sessionId: 'sess_dump_linear',
+      title: 'Dump Restored Session',
+      pinned: false,
+      archived: false,
+      workspaceLabel: 'ws',
+      modelId: 'openai/gpt-5.4',
+      harnessMode: 'auto',
+      executionPlane: 'hybrid-auto',
+      createdAt: '2026-01-01T00:00:00Z',
+      updatedAt: '2026-01-01T00:00:01Z',
+      todos: [],
+      entries: [
+        { id: 'd_1', parentId: null, kind: 'user', role: 'user', content: 'solstice archive token', timestamp: '2026-01-01T00:00:00Z', harnessMode: 'pi-sovereign' },
+        { id: 'd_2', parentId: 'd_1', kind: 'assistant', role: 'assistant', content: 'restored reply', timestamp: '2026-01-01T00:00:01Z', harnessMode: 'pi-sovereign' },
+      ],
+    });
+    seed.flushSync();
+    seed.close();
+
+    // Simulate a sqlite3 .dump restore: user_version resets to 0, has_branches defaults to 1,
+    // session_fts is missing/empty, and stale rows remain in session_fts_map / session_title_fts_map.
+    const raw = new sqliteMod.DatabaseSync(join(dataDir, 'osmat-product.db'));
+    try {
+      raw.exec(`
+        DROP TABLE IF EXISTS session_fts;
+        DELETE FROM session_fts_map;
+        DELETE FROM session_title_fts_map;
+        INSERT INTO session_fts_map (fts_rowid, session_id) VALUES (99999, 'sess_ghost_stale');
+        INSERT INTO session_title_fts_map (session_id, fts_rowid) VALUES ('sess_dump_linear', -99999);
+        UPDATE sessions SET has_branches = 1 WHERE session_id = 'sess_dump_linear';
+        PRAGMA user_version = 0;
+      `);
+    } finally {
+      raw.close();
+    }
+
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { engine.close(); });
+
+    const internal = engine as unknown as {
+      db: { prepare: (sql: string) => { get: () => Record<string, unknown> | undefined } };
+    };
+    expect(Number(internal.db.prepare('PRAGMA user_version').get()?.user_version)).toBe(14);
+    expect(
+      internal.db.prepare("SELECT 1 AS found FROM session_fts_map WHERE session_id = 'sess_ghost_stale'").get(),
+    ).toBeUndefined();
+    expect(Number(internal.db.prepare('SELECT COUNT(*) AS cnt FROM session_title_fts_map').get()?.cnt)).toBe(1);
+    expect(engine.searchSessions('solstice').map((h) => h.sessionId)).toEqual(['sess_dump_linear']);
+    expect(engine.getSessionMeta('sess_dump_linear')?.hasBranches).toBe(false);
+  });
+
+  it('keeps empty user_version = 0 databases fast and empty without populating FTS maps', async () => {
+    const sqliteMod = tryLoadNodeSqlite();
+    if (!sqliteMod) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-sqlite-v0-empty-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { engine.close(); });
+
+    const internal = engine as unknown as {
+      db: { prepare: (sql: string) => { get: () => Record<string, unknown> | undefined } };
+    };
+    expect(Number(internal.db.prepare('PRAGMA user_version').get()?.user_version)).toBe(14);
+    expect(Number(internal.db.prepare('SELECT COUNT(*) AS cnt FROM session_fts_map').get()?.cnt)).toBe(0);
+    expect(Number(internal.db.prepare('SELECT COUNT(*) AS cnt FROM session_title_fts_map').get()?.cnt)).toBe(0);
+    expect(engine.listSessionMeta(true)).toEqual([]);
+    expect(engine.searchSessions('anything')).toEqual([]);
+  });
 });
