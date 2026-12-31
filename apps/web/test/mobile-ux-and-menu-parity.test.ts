@@ -85,7 +85,8 @@ describe('typography, transparent menu button, and touch code scroll CSS invaria
     expect(markdownCss).toMatch(/\.remote-md-content\s*\{[^}]*font-size:\s*0\.90625rem;[^}]*line-height:\s*1\.78;/s);
     expect(markdownCss).toMatch(/\.remote-md-content\s*\{\s*font-size:\s*0\.875rem;\s*line-height:\s*1\.8;\s*\}/);
     expect(markdownCss).toMatch(/\.md-code-card pre\s*\{[^}]*max-height:\s*none;[^}]*overscroll-behavior-x:\s*contain;[^}]*overscroll-behavior-y:\s*auto;/s);
-    expect(markdownCss).toMatch(/@media\s*\(min-width:\s*701px\)\s+and\s+\(pointer:\s*fine\)\s*\{\s*\.md-code-card pre\s*\{[^}]*max-height:\s*14lh;[^}]*overflow-y:\s*auto;/s);
+    expect(markdownCss).toMatch(/@media\s*\(min-width:\s*701px\)\s+and\s+\(pointer:\s*fine\)\s*\{\s*\.md-code-card pre\s*\{[^}]*max-height:\s*14lh;[^}]*overflow-y:\s*auto;[^}]*overscroll-behavior-y:\s*contain;/s);
+    expect(markdownCss).toMatch(/@media\s*\(min-width:\s*701px\)\s+and\s+\(pointer:\s*fine\)\s*\{\s*\.remote-md-table-wrapper\s*\{[^}]*max-block-size:\s*min\(460px,\s*75vh\);[^}]*overscroll-behavior-y:\s*contain;/s);
   });
 
   it('keeps top-left .mobile-menu-btn transparent without pill background while preserving dark-scrim contrast (#5)', () => {
