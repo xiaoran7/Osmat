@@ -89,7 +89,9 @@ describe('Gateway cold-boot asset and preload diet', () => {
     vi.stubEnv('VITE_OSMAT_REMOTE_FONTS', '');
     expect(shouldLoadRemoteWebFonts()).toBe(true);
 
-    // Android WebView bridge always stays system-first
+    vi.stubGlobal('window', { location: { protocol: 'http:' }, __TAURI_INTERNALS__: { invoke: vi.fn() } });
+    expect(shouldLoadRemoteWebFonts()).toBe(false);
+
     vi.stubGlobal('window', { location: { protocol: 'https:' }, OsmatAndroidBridge: {} });
     expect(shouldLoadRemoteWebFonts()).toBe(false);
   });

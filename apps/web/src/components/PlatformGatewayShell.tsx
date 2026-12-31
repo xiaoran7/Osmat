@@ -572,8 +572,8 @@ export function PlatformGatewayShell({ children, onBootPreload }: { children: Re
 
   useEffect(() => {
     if (!enabled || isVerifyEmailRoute || isResetPasswordRoute) return;
-    maybeStartGatewayBootPreload(pathname, onBootPreload);
     void loadBootAccount();
+    maybeStartGatewayBootPreload(pathname, onBootPreload);
   }, [enabled, isResetPasswordRoute, isVerifyEmailRoute, loadBootAccount, onBootPreload, pathname]);
 
   useEffect(() => {
