@@ -119,8 +119,7 @@ function applySingleSmartHunk(
   // Tier 1: Exact substring match
   const exactIdx = currentLf.indexOf(oldLf);
   if (exactIdx !== -1) {
-    const secondIdx = currentLf.indexOf(oldLf, exactIdx + oldLf.length);
-    if (secondIdx !== -1 && !hunk.replaceAll) {
+    if (!hunk.replaceAll && currentLf.indexOf(oldLf, exactIdx + 1) !== -1) {
       return {
         ok: false,
         error: `oldText matched multiple locations in "${relPath}". Provide more surrounding context lines or set replaceAll=true.`,

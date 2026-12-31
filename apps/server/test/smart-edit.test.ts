@@ -111,6 +111,33 @@ describe('smart edits', () => {
     }
   });
 
+  it('rejects overlapping exact matches unless replaceAll is explicit', () => {
+    const edit = { oldText: 'aa', newText: 'z' };
+    expect(applySmartEdit('aaa', 'a.txt', [edit]))
+      .toMatchObject({ ok: false, error: expect.stringContaining('replaceAll=true') });
+    expect(applySmartEdit('aaa', 'a.txt', [{ ...edit, replaceAll: true }]))
+      .toEqual({ ok: true, nextLf: 'za' });
+  });
+
+  it('leaves disk intact when overlapping lines make a single edit or a later hunk ambiguous', async ({ onTestFinished }) => {
+    const root = await mkdtemp(join(tmpdir(), 'osmat-edit-'));
+    onTestFinished(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const ws = new NodeWorkspaceOperations(root);
+    const path = 'a.txt';
+    const source = 'x\nx\nx\n';
+    await writeFile(join(root, path), source);
+    const single = await ws.editFile({ path, oldText: 'x\nx\n', newText: 'y\n' });
+    expect(single).toMatchObject({ ok: false, error: expect.stringContaining('replaceAll=true') });
+    expect(await readFile(join(root, path), 'utf8')).toBe(source);
+
+    const batch = await ws.editFile({ path, edits: [
+      { oldText: 'x', newText: 'y', replaceAll: true },
+      { oldText: 'y\ny\n', newText: 'z\n' },
+    ] });
+    expect(batch).toMatchObject({ ok: false, error: expect.stringContaining('Atomic edit aborted at hunk #2/2') });
+    expect(await readFile(join(root, path), 'utf8')).toBe(source);
+  });
+
   it('replaces non-overlapping fuzzy hits left to right without spreading large arrays', () => {
     const gap = 'keep\n'.repeat(160_000);
     const edit = { oldText: 'x\nx\n', newText: 'y\n', replaceAll: true };
