@@ -714,13 +714,14 @@ describe('AgentHub UI, Session Tree, Diff Rollups & Timeline Grouping', () => {
     expect(codePreBlock).toContain('overscroll-behavior-y: auto;');
     expect(codePreBlock).toContain('max-height: none;');
     expect(codePreBlock).toContain('touch-action: pan-x pan-y;');
+    expect(markdownCss).toMatch(/@media \(min-width: 701px\) and \(pointer: fine\)\s*\{\s*\.md-code-card pre\s*\{[^}]*max-height: 14lh;[^}]*overflow-y: auto;[^}]*overscroll-behavior-y: contain;/s);
 
     const tableBlock = extractBlock(markdownCss, '.remote-md-table-wrapper');
     expect(tableBlock).toContain('overscroll-behavior-x: contain;');
     expect(tableBlock).not.toContain('overscroll-behavior: contain;');
     expect(tableBlock).toContain('overflow-x: auto;');
     expect(tableBlock).toContain('touch-action: pan-x pan-y;');
-    expect(markdownCss).toMatch(/@media \(min-width: 701px\) and \(pointer: fine\)\s*\{\s*\.remote-md-table-wrapper\s*\{\s*max-block-size: min\(460px, 75vh\);/);
+    expect(markdownCss).toMatch(/@media \(min-width: 701px\) and \(pointer: fine\)\s*\{\s*\.remote-md-table-wrapper\s*\{[^}]*max-block-size: min\(460px, 75vh\);[^}]*overscroll-behavior-y: contain;/s);
     expect(markdownCss).toContain('.remote-md-table thead {\n  position: sticky;');
 
     const tabpanelBlock = extractBlock(hubCss, '.ah-activity-panels > [role="tabpanel"]');

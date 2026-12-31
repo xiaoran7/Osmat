@@ -272,6 +272,7 @@ dialog.osmat-dialog:has(.session-link-detail) {
   .md-code-card pre {
     max-height: 14lh;
     overflow-y: auto;
+    overscroll-behavior-y: contain;
   }
 }
 
@@ -315,7 +316,10 @@ dialog.osmat-dialog:has(.session-link-detail) {
 
 /* Touch readers scroll the conversation vertically, even over long tables. */
 @media (min-width: 701px) and (pointer: fine) {
-  .remote-md-table-wrapper { max-block-size: min(460px, 75vh); }
+  .remote-md-table-wrapper {
+    max-block-size: min(460px, 75vh);
+    overscroll-behavior-y: contain;
+  }
 }
 
 .remote-md-table {

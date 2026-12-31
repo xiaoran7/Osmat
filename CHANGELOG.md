@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复桌面端（`min-width: 701px` 且 `pointer: fine`）长 Markdown 代码块（`.md-code-card pre`）与表格（`.remote-md-table-wrapper`）滚轮触界后穿透滚动外层对话时间线的问题：在两处桌面媒体查询内补齐 `overscroll-behavior-y: contain`，保持移动端触屏无高度封顶与纵向直接滚动行为不变，并补充回归测试。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
