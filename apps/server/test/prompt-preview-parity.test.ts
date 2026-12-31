@@ -744,22 +744,34 @@ describe('Side-effect-free /v1/prompt/compile parity with /v1/runs/stream', () =
       expect(planPreview.activeToolNames).not.toContain(mutating);
     }
 
-    // Default mode preview (omitting permissionPolicy) stays backward-compatible and does not pollute live Plan cache
-    const defaultPreview = (await (await fetch(`${url}/v1/prompt/compile`, {
+    // Omitting permissionPolicy inherits the session's persisted Plan policy and hits the live Plan cache
+    const inheritedPlanPreview = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: JSON_HEADERS,
       body: JSON.stringify({
         sessionId, modelId: 'anthropic/claude-opus-4-6', strengthProfile: 'strong-pi',
         harnessMode: 'pi-sovereign', tieredTools: true,
       }),
     })).json()) as CompiledSystemPrompt & { ok: boolean; fromCache: boolean };
+    expect(inheritedPlanPreview.ok).toBe(true);
+    expect(inheritedPlanPreview.fromCache).toBe(true);
+    expect(inheritedPlanPreview.configurationHash).toBe(liveCompiled!.prompt.configurationHash);
 
-    expect(defaultPreview.ok).toBe(true);
-    expect(defaultPreview.fromCache).toBe(false);
-    expect(defaultPreview.combinedText).not.toContain('<plan_mode_readonly>');
-    expect(defaultPreview.activeToolNames).toContain('write_file');
-    expect(defaultPreview.activeToolNames).toContain('edit_file');
-    expect(defaultPreview.activeToolNames).toContain('exec_shell');
-    expect(defaultPreview.toolSchemaTokens!).toBeGreaterThan(planPreview.toolSchemaTokens!);
+    // Explicit full-mode preview overrides session policy without polluting the live Plan cache
+    const fullPreview = (await (await fetch(`${url}/v1/prompt/compile`, {
+      method: 'POST', headers: JSON_HEADERS,
+      body: JSON.stringify({
+        sessionId, modelId: 'anthropic/claude-opus-4-6', strengthProfile: 'strong-pi',
+        harnessMode: 'pi-sovereign', permissionPolicy: 'full', tieredTools: true,
+      }),
+    })).json()) as CompiledSystemPrompt & { ok: boolean; fromCache: boolean };
+
+    expect(fullPreview.ok).toBe(true);
+    expect(fullPreview.fromCache).toBe(false);
+    expect(fullPreview.combinedText).not.toContain('<plan_mode_readonly>');
+    expect(fullPreview.activeToolNames).toContain('write_file');
+    expect(fullPreview.activeToolNames).toContain('edit_file');
+    expect(fullPreview.activeToolNames).toContain('exec_shell');
+    expect(fullPreview.toolSchemaTokens!).toBeGreaterThan(planPreview.toolSchemaTokens!);
 
     const planPreviewAgain = (await (await fetch(`${url}/v1/prompt/compile`, {
       method: 'POST', headers: JSON_HEADERS,
