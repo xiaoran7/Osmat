@@ -70,6 +70,12 @@ export const STORE_TOAST_MESSAGES_ZH = {
   toastSkillDeleteFailed: '删除失败',
   toastSkillDeleted: '已删除自定义技能',
 
+  // Hook mutations
+  toastHookCreated: (name: string) => `已创建钩子 ${name}`,
+  toastHookDeleted: '已删除钩子',
+  toastHookTrusted: '已信任该工作区钩子脚本',
+  toastHookUntrusted: '已撤销该工作区钩子信任',
+
   // Workspace selection
   toastWorkspaceCleared: '已切换为不使用工作区',
   toastWorkspaceUnavailable: '目录不可用',

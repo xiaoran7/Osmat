@@ -461,7 +461,7 @@ export interface OsmatProductStore {
   patchRule?: (input: ProjectRulePatchInput) => Promise<{ ok: boolean; error?: string }>;
   deleteRule?: (id: string) => Promise<{ ok: boolean; error?: string }>;
   hooksSummary?: HooksSummary;
-  refreshHooks?: () => Promise<void>;
+  refreshHooks?: () => Promise<{ ok: boolean; error?: string }>;
   createHook?: (input: HookCreateInput) => Promise<{ ok: boolean; error?: string }>;
   patchHook?: (input: HookPatchInput) => Promise<{ ok: boolean; error?: string }>;
   deleteHook?: (id: string) => Promise<{ ok: boolean; error?: string }>;
