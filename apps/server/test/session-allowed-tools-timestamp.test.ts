@@ -60,6 +60,11 @@ describe('ProductStore.allowToolInSession updatedAt monotonicity', () => {
     // Reopen SQLite store and verify updated_at and allowed_tools_json persisted
     const reopened = new ProductStore({ dataDir: dir });
     try {
+      const tools = reopened.getSessionAllowedTools(created.sessionId);
+      expect(tools).toEqual(['exec_shell']);
+      tools.length = 0;
+      expect(reopened.getSessionAllowedTools(created.sessionId)).toEqual(['exec_shell']);
+      expect(reopened['history'].sessions.size).toBe(0);
       const reloaded = reopened.getSession(created.sessionId);
       expect(reloaded?.allowedTools).toEqual(['exec_shell']);
       expect(reloaded?.updatedAt).toBe('2026-12-26T10:00:05.000Z');

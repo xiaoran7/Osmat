@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PersistentChatSession, SessionTreeEntry } from '@osmat/protocol';
+import type { SessionTreeEntry } from '@osmat/protocol';
 import { ProductStore } from '../src/product-store.js';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
 import { buildSessionPageFromFull, hasSessionBranches, isStrictlyLinearSessionEntries } from '../src/session-page-helpers.js';
@@ -54,17 +54,11 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
   }
 
   function clearHotCache(store: ProductStore): void {
-    const internal = store as unknown as {
-      hotSessions: Map<string, PersistentChatSession>;
-      sessionEntryIndex: Map<string, Map<string, number>>;
-    };
-    internal.hotSessions.clear();
-    internal.sessionEntryIndex.clear();
+    for (const id of store['history'].sessions.keys()) store['history'].evict(id);
   }
 
   function getHotSessionIds(store: ProductStore): string[] {
-    const internal = store as unknown as { hotSessions: Map<string, PersistentChatSession> };
-    return Array.from(internal.hotSessions.keys());
+    return Array.from(store['history'].sessions.keys());
   }
 
   it('classifies strict linearity consistently with protocol session-tree semantics', () => {
@@ -149,6 +143,33 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
         store.getSession(sessionId);
         expect(store.getSessionPage(sessionId, opts)).toEqual(expected);
       }
+    }
+  });
+
+  it('bounds large SQLite histories, counts edits once and preserves active runs and persisted attachments', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const store = new ProductStore({ dataDir: await makeTempDir('osmat-history-budget-') });
+    const photo = mkEntry('photo', null, 'user', 'image', {
+      images: [{ mediaType: 'image/png', dataBase64: 'a'.repeat(3 * 1024 * 1024) }],
+    });
+    try {
+      store.createSession({ sessionId: 'active', entries: [photo] });
+      store.registerRun('run', 'active');
+      store.createSession({ sessionId: 'old', entries: [photo] });
+      store.appendSessionEntriesFast('old', [photo, photo]);
+      expect(getHotSessionIds(store)).toEqual(['active', 'old']);
+      store.createSession({ sessionId: 'next' });
+      store.appendSessionEntriesFast('next', [photo]);
+      expect(getHotSessionIds(store)).toEqual(['active', 'next']);
+      expect(store['history'].indexes.has('old')).toBe(false);
+      expect(store.getSession('old')?.entries[0]?.images).toEqual(photo.images);
+      expect(getHotSessionIds(store)).toEqual(['active', 'old']);
+      store.finishRun('run');
+      store.appendSessionEntriesFast('old', [mkEntry('photo', null, 'user', 'edited')]);
+      store.getSession('next');
+      expect(getHotSessionIds(store)).toEqual(['active', 'old', 'next']);
+    } finally {
+      store.close();
     }
   });
 

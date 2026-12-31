@@ -27,6 +27,8 @@ export interface ResolvePendingApprovalResult {
 }
 
 const MAX_BUFFERED_EVENTS_PER_RUN = 1024;
+const ACTIVE_REPLAY_BYTES = 1024 * 1024;
+const FINISHED_REPLAY_BYTES = 256 * 1024;
 const MAX_DELTA_EVICTION_PREFIX = 64;
 const FINISHED_RUN_TTL_MS = 60_000;
 const MAX_RECENT_FINISHED_RUNS = 32;
@@ -102,23 +104,48 @@ export class ProductRunRegistry {
     return ctrl;
   }
 
-  private appendBufferedEvent(ctrl: ActiveRunController, seq: number, event: RunStreamSseEvent): void {
-    while (ctrl.events.length >= MAX_BUFFERED_EVENTS_PER_RUN) {
-      const prefixLimit = Math.min(MAX_DELTA_EVICTION_PREFIX, ctrl.events.length);
+  private trimReplay(ctrl: ActiveRunController, budget: number): void {
+    const latest = ctrl.events.at(-1);
+    if (latest && latest.bytes > budget) {
+      ctrl.events.length = 0;
+      ctrl.bufferedBytes = 0;
+      ctrl.maxEvictedSeq = latest.seq;
+      return;
+    }
+    while (ctrl.events.length > 1 && (ctrl.events.length > MAX_BUFFERED_EVENTS_PER_RUN || ctrl.bufferedBytes > budget)) {
+      const prefixLimit = Math.min(MAX_DELTA_EVICTION_PREFIX, ctrl.events.length - 1);
       let deltaIdx = -1;
-      for (let i = 0; i < prefixLimit; i += 1) {
-        const type = ctrl.events[i]!.event.type;
+      for (let index = 0; index < prefixLimit; index += 1) {
+        const type = ctrl.events[index]!.event.type;
         if (type === 'tool_output_delta' || type === 'text_delta' || type === 'thinking_delta') {
-          deltaIdx = i;
+          deltaIdx = index;
           break;
         }
       }
       const [evicted] = ctrl.events.splice(deltaIdx >= 0 ? deltaIdx : 0, 1);
-      if (evicted) {
-        ctrl.maxEvictedSeq = Math.max(ctrl.maxEvictedSeq, evicted.seq);
-      }
+      ctrl.bufferedBytes -= evicted!.bytes;
+      ctrl.maxEvictedSeq = Math.max(ctrl.maxEvictedSeq, evicted!.seq);
     }
-    ctrl.events.push({ seq, event });
+  }
+
+  private appendBufferedEvent(ctrl: ActiveRunController, seq: number, event: RunStreamSseEvent): void {
+    let bytes = event.type === 'text_delta' || event.type === 'thinking_delta' || event.type === 'tool_output_delta'
+      ? 128 + Buffer.byteLength(event.delta)
+      : Buffer.byteLength(JSON.stringify(event));
+    if (event.type === 'run_error' && bytes > FINISHED_REPLAY_BYTES) {
+      const prefix = Buffer.from(event.message.slice(0, 8192)).toString();
+      event = { ...event, message: `${prefix}… [truncated]` };
+      bytes = Buffer.byteLength(JSON.stringify(event));
+    }
+    ctrl.events.push({ seq, event, bytes });
+    ctrl.bufferedBytes += bytes;
+    this.trimReplay(ctrl, ACTIVE_REPLAY_BYTES);
+  }
+
+  private retainFinished(ctrl: ActiveRunController): void {
+    this.trimReplay(ctrl, FINISHED_REPLAY_BYTES);
+    this.recentFinished.set(ctrl.runId, ctrl);
+    this.pruneRecentFinished();
   }
 
   private notifyFinishListeners(ctrl: ActiveRunController): void {
@@ -155,8 +182,7 @@ export class ProductRunRegistry {
     ctrl.subscribers.clear();
     if (this.activeRuns.get(ctrl.runId) === ctrl) this.activeRuns.delete(ctrl.runId);
     this.removeSessionRunRef(ctrl);
-    this.recentFinished.set(ctrl.runId, ctrl);
-    this.pruneRecentFinished();
+    this.retainFinished(ctrl);
   }
 
   registerRun(runId: string | undefined, sessionId: string, opts?: { compareGroupId?: string }): ActiveRunController {
@@ -186,6 +212,7 @@ export class ProductRunRegistry {
       abortController: new AbortController(),
       steerQueue: [],
       events: [],
+      bufferedBytes: 0,
       lastSeq: 0,
       maxEvictedSeq: 0,
       subscribers: new Set(),
@@ -244,7 +271,10 @@ export class ProductRunRegistry {
       ctrl.maxEvictedSeq > 0
         ? ctrl.events.find((item) => item.seq > ctrl.maxEvictedSeq)?.seq
         : ctrl.events[0]?.seq;
-    const replay = ctrl.events.filter((item) => item.seq > normalizedAfter);
+    const replay = [];
+    for (const { seq, event } of ctrl.events) {
+      if (seq > normalizedAfter) replay.push({ seq, event });
+    }
     const finished = !this.activeRuns.has(key) || ctrl.status === 'completed' || ctrl.status === 'failed';
     if (!finished && !replayGap) {
       ctrl.subscribers.add(listener);
@@ -343,10 +373,10 @@ export class ProductRunRegistry {
     return out;
   }
 
-  finishRun(runId: string, expectedCtrl?: ActiveRunController): void {
+  finishRun(runId: string, expectedCtrl?: ActiveRunController): string | undefined {
     const key = runId.trim();
     const ctrl = this.getGuardedActiveRun(key, expectedCtrl);
-    if (!ctrl) return;
+    if (!ctrl) return undefined;
     this.cancelPendingApproval(ctrl, 'Run finished.');
     this.activeRuns.delete(key);
     this.removeSessionRunRef(ctrl);
@@ -357,8 +387,8 @@ export class ProductRunRegistry {
     ctrl.finishedAtMs = Date.now();
     this.notifyFinishListeners(ctrl);
     ctrl.subscribers.clear();
-    this.recentFinished.set(key, ctrl);
-    this.pruneRecentFinished();
+    this.retainFinished(ctrl);
+    return ctrl.sessionId;
   }
 
   getActiveRun(runIdOrSessionId: string): ActiveRunController | undefined {
