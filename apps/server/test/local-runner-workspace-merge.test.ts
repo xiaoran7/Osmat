@@ -16,6 +16,21 @@ import {
 } from '../src/local-runner-merge.js';
 
 describe('local-direct complete discovery & workspace merge', () => {
+  it('resolves a repeated local workspace once per merge without rewriting the Runner snapshot', () => {
+    const candidates = ['first', 'second'].map(provider_session_id => ({
+      provider_session_id, workspace_path: 'D:\\Work\\Demo',
+    }));
+    const paths = new Map([['d:/work/demo', 'ws-demo-0123456789abcdef']]);
+    const lookup = vi.spyOn(paths, 'get');
+    const merged = mergeDiscoveryCandidates([], candidates, [], paths, true);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(merged.map(row => row.workspace_path)).toEqual(['ws-demo-0123456789abcdef', 'ws-demo-0123456789abcdef']);
+    paths.set('d:/work/demo', 'ws-next-0123456789abcdef');
+    expect(mergeDiscoveryCandidates([], candidates, [], paths, true)[0]?.workspace_path).toBe('ws-next-0123456789abcdef');
+    expect(mergeDiscoveryCandidates([], candidates, [], new Map(), true)[0]).toBe(candidates[0]);
+    expect(candidates[0]?.workspace_path).toBe('D:\\Work\\Demo');
+  });
+
   it('drops deleted cloud candidates on complete empty discovery, keeps them on partial discovery, and merges local workspaces', async () => {
     let localPartial = false;
     const client = new LocalOsmatRunnerDirectClient({

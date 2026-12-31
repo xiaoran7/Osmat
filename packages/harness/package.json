@@ -10,6 +10,10 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./memory-and-skills": {
+      "types": "./dist/memory-and-skills.d.ts",
+      "import": "./dist/memory-and-skills.js"
+    },
     "./prefix-hash": {
       "types": "./dist/prefix-hash.d.ts",
       "import": "./dist/prefix-hash.js"
