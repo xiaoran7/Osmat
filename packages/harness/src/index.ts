@@ -109,6 +109,13 @@ export {
 } from './memory-and-skills.js';
 
 export {
+  parseMemoryAction,
+  parseMemoryMutationInput,
+  parseMemoryTarget,
+} from './memory-validation.js';
+export type { MemoryAction } from './memory-validation.js';
+
+export {
   extractRegexCodeOutline,
   isCodeOutlinePath,
   matchesSymbolQueryPrefilter,

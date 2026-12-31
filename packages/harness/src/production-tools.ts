@@ -7,7 +7,6 @@ import type {
   FileCheckpointRecord,
   GrepSearchMatch,
   HarnessDecision,
-  MemoryTargetFile,
   SkillsRegistryPort,
   SymbolSearchHit,
   TerminalEngineKind,
@@ -24,6 +23,7 @@ import {
   splitSymbolQueryTokens,
 } from './code-outline.js';
 import { checkNoSleepPollingCommand } from './omo-guards.js';
+import { dispatchMemoryManageTool } from './memory-validation.js';
 import { globToRegExp, normalizeSearchSubPath } from './production-tool-schemas.js';
 import { dispatchSkillTool } from './skill-tools.js';
 
@@ -715,21 +715,7 @@ export async function dispatchExtendedProductionTool(params: {
   }
 
   if (call.name === 'memory_manage') {
-    const action = input.action === 'add' || input.action === 'patch' || input.action === 'remove' ? input.action : 'read';
-    const target: MemoryTargetFile = input.target === 'USER.md' ? 'USER.md' : 'MEMORY.md';
-    const res = memoryStore.mutate({
-      action,
-      target,
-      content: typeof input.content === 'string' ? input.content : undefined,
-      oldText: typeof input.oldText === 'string' ? input.oldText : undefined,
-    });
-    if (res.ok && action !== 'read') hostHandlers?.onMemoryMutated?.(res.state, res.target);
-    const { state, entries, ...receipt } = res;
-    const query = String(input.query ?? '').toLowerCase().trim();
-    const result = action === 'read'
-      ? { ...receipt, entries: query ? entries.filter(text => text.toLowerCase().includes(query)) : entries }
-      : receipt;
-    return { toolStatus: res.ok ? 'completed' : 'failed', isError: !res.ok, content: JSON.stringify(result) };
+    return dispatchMemoryManageTool({ input, memoryStore, hostHandlers });
   }
 
   if (call.name === 'skill_view' || call.name === 'skill_manage') {

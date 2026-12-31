@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复声明式记忆变更在非法 `action`/`target` 输入下静默强转或误删条目的问题：在 `@osmat/harness` 新增共享同构校验模块 `memory-validation.ts`（`parseMemoryAction`、`parseMemoryTarget`、`parseMemoryMutationInput` 与 `dispatchMemoryManageTool`），统一仅接受规范动作（`read`、`add`、`patch`、`remove`）与规范目标文件（`MEMORY.md`、`USER.md`，拒绝 `user.md`/`PROJECT.md`/`user-profile.md` 等非规范值），并在 `DeclarativeMemoryStore.mutate`（显式分支 `remove` 防落入误删）、`memory_manage` 工具（返回 `toolStatus: 'failed'`、`isError: true` 且不触发回调或泄露 `entries`）与 `POST /v1/memory`（返回 HTTP 400 且不写盘或失效提示词缓存，保留合法请求的 `operation` 兼容）三层一致 fail-closed，补充跨层与双隔离主目录回归测试。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
