@@ -62,6 +62,7 @@ describe('resolveRemoteSubagentFamily multi-level expansion, running states, cyc
           id: 'grand-decl',
           providerSessionId: 'antigravity_grand-decl',
           title: 'Declared Grandchild',
+          depth: 2,
           executionState: 'generating',
           lastActivityAtMs: 1_500,
         },
@@ -133,6 +134,14 @@ describe('resolveRemoteSubagentFamily multi-level expansion, running states, cyc
     expect(sidebar.items[0]!.childItems).toHaveLength(3);
     const sidebarRunning = sidebar.items[0]!.childItems!.filter((c) => c.status.dotClass === 'running').length;
     expect(sidebarRunning).toBe(fromRoot!.runningCount);
+    const bound = makeSession({ runnerId: 'pc-1', hubSessionId: 'hub-grand-decl', providerSessionId: 'antigravity_grand-decl' });
+    const promoted = buildAgentHubSidebarModel({
+      runners, sessions: [...sessions, bound], selectedRunnerId: 'all', selectedAgentId: 'all',
+      searchQuery: '', pendingCountForSession: () => 0, isEn: true,
+    });
+    for (const model of [sidebar, promoted]) {
+      expect(model.items[0]!.childItems!.find(c => c.providerSessionId === bound.providerSessionId)?.depth).toBe(2);
+    }
   });
 
   it('recognizes inprogress and generating execution states as running for bound explicit-parent sessions', () => {

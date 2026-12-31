@@ -321,7 +321,7 @@ export function filterConversations(
       if (agent !== 'all' && agent !== item.normalizedAgent) return false;
       return !search || [item.title, item.workspaceLeaf, item.workspacePath, item.runnerLabel, item.agent,
         getAgentBrandMeta(item.agent).label, item.model].join(' ').toLowerCase().includes(search) ||
-        (item.kind !== 'local' && Boolean(item.childItems?.some(sub => subItemMatchesQuery(sub, search))));
+        Boolean((item.kind === 'local' ? item.mirror : item)?.childItems?.some(sub => subItemMatchesQuery(sub, search)));
     }),
   };
 }

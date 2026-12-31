@@ -235,6 +235,9 @@ describe('Subagent session tree nesting & swarm navigation', () => {
       ownActivity: { status: deriveAgentHubSessionStatus({ executionState: 'idle' }), pendingCount: 0 },
     };
     const native = combineConversations(localSessions, [mirror], runner, undefined, undefined, false);
+    const childQuery = mirror.childItems![0]!.title;
+    expect(filterConversations(native, 'all', 'all', childQuery, false).items.map(item => item.key))
+      .toEqual(['local:local-root']);
     expect(native.find(item => item.key === 'local:local-root')).toMatchObject({
       status: { dotClass: 'idle' }, pendingCount: 0, mirror: { pendingCount: 2 },
     });

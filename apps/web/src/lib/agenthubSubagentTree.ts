@@ -234,7 +234,7 @@ export function nestSubagentSidebarItems(
     if (!first) continue;
     const visited = new Set<string>([item.key]);
     let curr = first.parent;
-    let depth = first.meta?.depth ?? 1;
+    let distance = 1;
     let cycle = false;
     let nearestBoundAncestor: RemoteSessionInfo | undefined;
     for (let hop = 0; hop < 8; hop += 1) {
@@ -249,7 +249,7 @@ export function nestSubagentSidebarItems(
       const next = findDirectParent(curr);
       if (!next) break;
       curr = next.parent;
-      depth = Math.min(8, depth + 1);
+      distance += 1;
     }
     // Cycles and chains beyond the cap keep concrete rows visible without synthesized copies.
     if (cycle || curr.key === item.key || findDirectParent(curr)) {
@@ -259,6 +259,7 @@ export function nestSubagentSidebarItems(
     const ancestorOnline =
       item.runnerOnline &&
       !isOfflineGatewayHistory(nearestBoundAncestor ?? curr.boundSession);
+    const depth = Math.min(8, Math.max(distance, first.meta?.depth ?? 1));
     resolvedParentByItemKey.set(item.key, { rootKey: curr.key, depth, meta: first.meta, ancestorOnline });
   }
 
