@@ -73,10 +73,7 @@ export function MagpieMcpServerList({
                     </div>
                   </div>
                 )}
-                <div
-                  className={isStage ? 'mp-mcp-actions' : undefined}
-                  style={isStage ? undefined : { display: 'inline-flex', gap: 6, flexShrink: 0 }}
-                >
+                <div className="mp-mcp-actions">
                   {serverEnabled ? (
                     <button
                       type="button"
