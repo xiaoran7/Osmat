@@ -93,6 +93,7 @@ export class LocalOsmatRunnerDirectClient {
   }
 
   public invalidateAccountCaches(): void {
+    this.epoch.invalidateSnapshots();
     this.epoch = createLocalRunnerAccountEpoch(this.epoch.generation + 1);
     this.accountAbort.abortAndReset();
   }
@@ -248,7 +249,7 @@ export class LocalOsmatRunnerDirectClient {
       }
       const snap = buildLocalLightSnapshot(resolvedStatus, payload, LOCAL_UNBOUND_RUNNER_ID);
       if (allowCache && epoch === this.epoch && cacheGen === epoch.snapGeneration) {
-        epoch.cachedLightSnap = { at: Date.now(), snap };
+        epoch.cacheLight(snap);
         epoch.noteLocalCursor(snap.cursor, cacheGen, snap);
       }
       return snap;
@@ -291,9 +292,7 @@ export class LocalOsmatRunnerDirectClient {
       if (!loaded) return null;
       if (loaded.allowCache && loaded.selfInv && cacheGen === loaded.selfInv.beforeInv) cacheGen = loaded.selfInv.afterInv;
       if (loaded.allowCache && epoch === this.epoch && cacheGen === epoch.snapGeneration) {
-        const now = Date.now();
-        epoch.cachedSessionSnap = { at: now, snap: loaded.snapshot };
-        epoch.cachedLightSnap = { at: now, snap: toLocalLightSnapshot(loaded.snapshot) };
+        epoch.cacheSession(loaded.snapshot);
         epoch.noteLocalCursor(loaded.snapshot.cursor, cacheGen, loaded.snapshot);
       }
       return loaded.snapshot;
@@ -332,7 +331,7 @@ export class LocalOsmatRunnerDirectClient {
       if (nextAllowLiveCache === false) allowLiveCache = false;
     }, cacheGen, epoch).then((snap) => {
       if (snap && allowLiveCache && epoch === this.epoch && cacheGen === epoch.snapGeneration && isCacheableLocalLiveSnapshot(snap)) {
-        epoch.cachedLiveSnap = { at: Date.now(), snap };
+        epoch.cacheLive(snap);
       }
       return snap;
     }).finally(() => {
@@ -389,7 +388,7 @@ export class LocalOsmatRunnerDirectClient {
       onSelfInvalidate?.(beforeInv, afterInv, allowLiveCache);
     }
     if (allowLightCache && epoch === this.epoch && cursorGen === epoch.snapGeneration) {
-      epoch.cachedLightSnap = { at: Date.now(), snap: toLocalLightSnapshot(resolved) };
+      epoch.cacheLight(toLocalLightSnapshot(resolved));
       epoch.noteLocalCursor(resolved.cursor, cursorGen, resolved);
     }
     return resolved;
@@ -708,9 +707,7 @@ export class LocalOsmatRunnerDirectClient {
     if (!light) return { handled: false, status: 503, body: {} };
     const rawBinding = light.sessions.find((s) => String(s.hub_session_id ?? '') === hubSessionId) ?? null;
     if (!rawBinding) return { handled: false, status: 404, body: {} };
-    const localCatalog = matchesLocalRunnerIdentity(epoch.cachedLiveSnap?.snap, light)
-      ? epoch.cachedLiveSnap!.snap
-      : undefined;
+    const localCatalog = matchesLocalRunnerIdentity(epoch.catalogLabels, light) ? epoch.catalogLabels : null;
     const pathToWsId = new Map([
       ...buildWorkspacePathToIdMap(localCatalog?.workspaceLabels),
       ...epoch.cachedPathToWsId,
