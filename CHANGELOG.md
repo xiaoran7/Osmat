@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 补齐 Android 独立模式多 API Key 密钥池运行态能力：新增单调时钟按 `(profileId, origin)` 轮询与冷却运行时 `AndroidKeyPoolRuntime` 及直连线层故障切换控制器 `PhoneWireKeyPool`，在 `GatewayModelProfiles` 与 `SecureConfigStore.StandaloneGatewayConfig` 暴露 `apiKeyPool` 并在编辑/切换配置时重置冷却态；`PhoneDirectWireClient` 与 `PhoneWireUrlAndRedaction` 支持首帧前 HTTP 401/429 自动切钥、瞬态 429 耗尽健康密钥后的 `Retry-After` 退避、首帧后严禁重试切钥及全池密钥脱敏；全部六个 Android 原生调用方（`OnDeviceAgentRunner`、`LoopbackControlServer` `/v1/runs`、`LoopbackSidechat`、`AndroidDreams`、`AndroidPromptSuggestion`、`MagpieCloudGatewayClient` 模型探测）接入密钥池并保持同源隔离、显式覆盖隔离与 Dreams 轮询资格，补充单元测试。
 - Windows 工作台最小化时隐藏 WebView2 渲染面并请求低内存模式，还原时恢复显示和正常内存目标。关窗到托盘仍销毁 WebView2，内置 Hub 和 Runner 保持在线。仅桌面托管的 Hub 启用 V8 省内存参数，嵌入式 Runner 在 Windows 构建时合入分段堆清单。桌面自检新增关窗后宿主私有内存 `postReleaseTrayPrivateMb`。
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。

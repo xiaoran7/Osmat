@@ -14,6 +14,7 @@ import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuBinderManager
 import dev.tanner.osmat.privilege.ShizukuController
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.security.AndroidKeyPoolRuntime
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -561,12 +562,13 @@ class LoopbackControlServer(
         val canReuseStoredKey = explicitBaseUrl == null ||
             HttpOriginGuard.isSameOrigin(explicitBaseUrl, storedCfg.apiBaseUrl)
         val wireName = payloadObj["wireProtocol"].strOrNull()?.takeIf { it.isNotBlank() } ?: storedCfg.wireProtocol.takeIf { canReuseStoredKey }
-        val bearer = headers.entries.firstOrNull { it.key.equals("authorization", ignoreCase = true) }
+        val explicitKey = headers.entries.firstOrNull { it.key.equals("authorization", ignoreCase = true) }
             ?.value?.removePrefix("Bearer ")?.trim()
             ?.takeIf { it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
             ?: payloadObj["apiKey"].strOrNull()?.trim()
                 ?.takeIf { it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }
-            ?: storedCfg.apiKey.takeIf { canReuseStoredKey && it.isNotBlank() }
+        val keySel = AndroidKeyPoolRuntime.createCallerResolver(storedCfg, magpieUrl, explicitKey, canReuseStoredKey).nextSelection()
+        val bearer = keySel.apiKey.takeIf { it.isNotBlank() }
         val asyncBackground = payloadObj["async"].boolOrNull() == true ||
             payloadObj["async"].strOrNull() == "true"
 
@@ -596,6 +598,8 @@ class LoopbackControlServer(
                         modelMaxOutputTokens = modelMaxOutputTokens,
                         documents = documents,
                         supportsPdfInput = supportsPdfInput,
+                        apiKeyPool = keySel.apiKeyPool,
+                        onApiKeyFailure = keySel.onApiKeyFailure,
                     ),
                 ) { delta ->
                     streamHub.publish(

@@ -153,6 +153,22 @@ object GatewayModelProfiles {
     private fun firstEnabledApiKey(apiKeys: List<StoredModelApiKey>): String =
         apiKeys.firstOrNull { it.enabled && it.key.isNotBlank() }?.key?.trim().orEmpty()
 
+    fun enabledApiKeys(apiKeys: List<StoredModelApiKey>): List<String> {
+        val out = ArrayList<String>(apiKeys.size)
+        val seen = HashSet<String>(apiKeys.size)
+        for (entry in apiKeys) {
+            if (!entry.enabled) continue
+            val trimmed = entry.key.trim()
+            if (trimmed.isNotEmpty() && seen.add(trimmed)) {
+                out.add(trimmed)
+            }
+        }
+        return out
+    }
+
+    fun enabledApiKeysForProfile(profile: StoredModelProfile?): List<String> =
+        enabledApiKeys(effectivePool(profile))
+
     private fun effectivePool(profile: StoredModelProfile?): List<StoredModelApiKey> {
         if (profile == null) return emptyList()
         if (profile.apiKeys.isNotEmpty()) return profile.apiKeys
@@ -472,15 +488,29 @@ object GatewayModelProfiles {
         profileId: String?,
         effectiveBase: String,
     ): String? {
+        val pool = resolveProfileApiKeyPoolForProbe(profiles, profileId, effectiveBase) ?: return null
+        return pool.firstOrNull().orEmpty()
+    }
+
+    /**
+     * Returns `null` when [profileId] is omitted/blank (caller may use legacy active fallback),
+     * `emptyList()` when [profileId] is specified without usable origin-matching keys,
+     * or all enabled origin-matching keys for the profile.
+     */
+    fun resolveProfileApiKeyPoolForProbe(
+        profiles: List<StoredModelProfile>,
+        profileId: String?,
+        effectiveBase: String,
+    ): List<String>? {
         val id = cleanLine(profileId)
         if (id.isEmpty()) return null
-        val profile = profiles.firstOrNull { it.id == id } ?: return ""
-        val effectiveKey = firstEnabledApiKey(effectivePool(profile))
-        if (effectiveKey.isBlank()) return ""
+        val profile = profiles.firstOrNull { it.id == id } ?: return emptyList()
+        val pool = enabledApiKeysForProfile(profile)
+        if (pool.isEmpty()) return emptyList()
         if (!HttpOriginGuard.isSameOrigin(effectiveBase, profile.baseUrl)) {
-            return ""
+            return emptyList()
         }
-        return effectiveKey
+        return pool
     }
 
     data class ResolvedProfileSave(
@@ -489,6 +519,7 @@ object GatewayModelProfiles {
         val activeBaseUrl: String,
         val activeApiKey: String,
         val activeDefaultModel: String,
+        val activeApiKeyPool: List<String> = emptyList(),
     )
 
     fun resolveProfileSave(
@@ -505,12 +536,14 @@ object GatewayModelProfiles {
             else -> nextList.firstOrNull()?.id.orEmpty()
         }
         val active = nextList.firstOrNull { it.id == nextActiveId }
+        val activePool = enabledApiKeysForProfile(active)
         return ResolvedProfileSave(
             profiles = nextList,
             activeId = nextActiveId,
             activeBaseUrl = active?.baseUrl.orEmpty(),
-            activeApiKey = active?.apiKey.orEmpty(),
+            activeApiKey = activePool.firstOrNull() ?: active?.apiKey.orEmpty(),
             activeDefaultModel = active?.defaultModelId.orEmpty(),
+            activeApiKeyPool = activePool,
         )
     }
 
@@ -520,6 +553,7 @@ object GatewayModelProfiles {
         val apiBaseUrl: String,
         val apiKey: String,
         val defaultModel: String,
+        val apiKeyPool: List<String> = emptyList(),
     )
 
     fun normalizeUnifiedGatewayEndpoint(
@@ -540,6 +574,7 @@ object GatewayModelProfiles {
                 apiBaseUrl = active.baseUrl,
                 apiKey = active.apiKey,
                 defaultModel = active.defaultModelId,
+                apiKeyPool = enabledApiKeysForProfile(active),
             )
         }
         val cleanBase = cleanLine(fallbackBaseUrl)
@@ -550,6 +585,7 @@ object GatewayModelProfiles {
             apiBaseUrl = cleanBase,
             apiKey = cleanKey,
             defaultModel = cleanLine(fallbackModel),
+            apiKeyPool = if (cleanKey.isNotEmpty()) listOf(cleanKey) else emptyList(),
         )
     }
 
@@ -582,6 +618,23 @@ object GatewayModelProfiles {
         else if (originChanged) putSecret(keyWireProtocol, defaultWireProtocol)
         putSecret(keyDefaultModel, res.activeDefaultModel.ifEmpty { defaultModelId })
         startInstruction?.let { putSecret(keyStartInstruction, it.take(4_000)) }
+        clearKeyPoolRuntimeScopes(current.modelProfiles, res.profiles, current.activeModelProfileId, res.activeId)
+    }
+
+    private fun clearKeyPoolRuntimeScopes(
+        prevProfiles: List<StoredModelProfile>,
+        nextProfiles: List<StoredModelProfile>,
+        prevActiveId: String,
+        nextActiveId: String,
+    ) {
+        val touchedIds = LinkedHashSet<String>()
+        touchedIds.add(prevActiveId)
+        touchedIds.add(nextActiveId)
+        prevProfiles.forEach { touchedIds.add(it.id) }
+        nextProfiles.forEach { touchedIds.add(it.id) }
+        for (id in touchedIds) {
+            AndroidKeyPoolRuntime.default.clearProfile(id)
+        }
     }
 
     internal fun applyLegacyGatewaySave(
@@ -630,6 +683,7 @@ object GatewayModelProfiles {
             if (defaultModel != null) putSecret(keyDefaultModel, unified.defaultModel.ifEmpty { defaultModelId })
             putSecret(keyProfiles, encodeStoredProfiles(unified.profiles))
             putSecret(keyActiveProfileId, unified.activeId)
+            clearKeyPoolRuntimeScopes(current.modelProfiles, unified.profiles, current.activeModelProfileId, unified.activeId)
         }
     }
 }

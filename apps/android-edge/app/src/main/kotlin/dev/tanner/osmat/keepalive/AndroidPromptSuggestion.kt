@@ -1,5 +1,6 @@
 package dev.tanner.osmat.keepalive
 
+import dev.tanner.osmat.security.ApiKeyFailureInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +25,8 @@ internal suspend fun suggestNextPrompt(
     headers: Map<String, String>,
     user: String,
     assistant: String,
+    apiKeyPool: List<String> = emptyList(),
+    onApiKeyFailure: ((ApiKeyFailureInfo) -> Unit)? = null,
 ): String? = coroutineScope {
     val stopped = AtomicBoolean(false)
     val disconnect = AtomicReference<(() -> Unit)?>(null)
@@ -51,6 +54,7 @@ internal suspend fun suggestNextPrompt(
                     disconnect.set(hook)
                     if (stopped.get()) disconnect.getAndSet(null)?.invoke()
                 },
+                apiKeyPool = apiKeyPool, onApiKeyFailure = onApiKeyFailure,
             ))
         }
         result.text.trim().takeIf { text ->

@@ -164,8 +164,21 @@ internal object PhoneWireUrlAndRedaction {
         rawMessage: String,
         secretToRedact: String?,
         extraHeaders: Map<String, String> = emptyMap(),
+    ): String = redactErrorText(rawMessage, listOf(secretToRedact), extraHeaders)
+
+    internal fun redactErrorText(
+        rawMessage: String,
+        secretsToRedact: Iterable<String?>,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): String {
-        var redacted = redactSecretValue(rawMessage, secretToRedact)
+        var redacted = rawMessage
+        val uniqueSecrets = secretsToRedact
+            .mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() } }
+            .distinct()
+            .sortedByDescending { it.length }
+        for (secret in uniqueSecrets) {
+            redacted = redactSecretValue(redacted, secret)
+        }
         for ((k, v) in extraHeaders) {
             val lower = k.trim().lowercase()
             if (!isSensitiveHeaderName(lower)) continue

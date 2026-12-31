@@ -9,6 +9,7 @@ import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
 import dev.tanner.osmat.privilege.EmbeddedPosixShell
 import dev.tanner.osmat.privilege.NowPlayingController
 import dev.tanner.osmat.privilege.ShizukuStepExecutor
+import dev.tanner.osmat.security.AndroidKeyPoolRuntime
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
@@ -138,9 +139,7 @@ class OnDeviceAgentRunner(
         val explicitBaseUrl = params.apiBaseUrl?.trim()?.takeIf { it.isNotEmpty() }
         val resolvedBaseUrl = explicitBaseUrl ?: storedCfg.apiBaseUrl
         val canReuseStoredKey = explicitBaseUrl == null || HttpOriginGuard.isSameOrigin(explicitBaseUrl, storedCfg.apiBaseUrl)
-        val resolvedApiKey = params.apiKey?.trim()?.takeIf {
-            it.isNotEmpty() && !LoopbackHttpSupport.isMaskedSecretPlaceholder(it)
-        } ?: if (canReuseStoredKey) storedCfg.apiKey else ""
+        val keyResolver = AndroidKeyPoolRuntime.createCallerResolver(storedCfg, resolvedBaseUrl, params.apiKey, canReuseStoredKey)
         val preRunSession = configStore.getSession(params.sessionId)
         val resolvedModel = params.modelId?.trim()?.takeIf { it.isNotEmpty() }
             ?: preRunSession?.modelId?.takeIf { it.isNotBlank() }
@@ -322,8 +321,7 @@ class OnDeviceAgentRunner(
             })
             return@withContext AgentRunSummary(true, params.runId, params.sessionId, resolvedModel, 0, reply, currentTodos)
         }
-        val useDreams = resolvedBaseUrl.trimEnd('/') == storedCfg.apiBaseUrl.trimEnd('/')
-            && resolvedApiKey == storedCfg.apiKey
+        val useDreams = resolvedBaseUrl.trimEnd('/') == storedCfg.apiBaseUrl.trimEnd('/') && keyResolver.matchesStoredPool(storedCfg)
         val recall = if (useDreams) dreams.context(effectivePrompt) else ""
         conversation.add(PhoneDirectWireClient.AgentMessage.User(content = effectivePrompt + recall, images = params.images, documents = params.documents))
         pendingPersist.add(SecureConfigStore.StoredSessionMessage(
@@ -413,24 +411,27 @@ class OnDeviceAgentRunner(
                 }
                 fun invokeTurn(
                     overrideMessages: List<PhoneDirectWireClient.AgentMessage>? = null,
-                ): PhoneDirectWireClient.AgentWireOutcome = wireClient.streamAgentTurn(
-                    request = PhoneDirectWireClient.AgentWireRequest(
-                        baseUrl = resolvedBaseUrl, apiKey = resolvedApiKey, modelId = resolvedModel,
-                        systemPrompt = systemPrompt, messages = overrideMessages ?: sanitizeLiveConversation(), tools = contextTools.active.toList(),
-                        protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
-                        maxOutputTokens = effectiveGenerationParams?.maxOutputTokens, modelMaxOutputTokens = params.modelMaxOutputTokens,
-                        temperature = effectiveGenerationParams?.temperature, topP = effectiveGenerationParams?.topP,
-                        reasoningEffort = resolvedEffort, thinkingBudgetTokens = thinkingBudget,
-                        supportsImageInput = params.supportsImageInput, supportsPdfInput = params.supportsPdfInput,
-                        isCancelled = isWireCancelled, onAbortableConnection = runControl?.onAbortableConnection,
-                    ),
-                    onThinkingDelta = { delta ->
-                        emit("thinking_delta", buildJsonObject { put("type", "thinking_delta"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn); put("delta", delta) })
-                    },
-                    onTextDelta = { delta ->
-                        emit("text_delta", buildJsonObject { put("type", "text_delta"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn); put("delta", delta) })
-                    },
-                )
+                ): PhoneDirectWireClient.AgentWireOutcome = keyResolver.nextSelection().let { keySel ->
+                    wireClient.streamAgentTurn(
+                        request = PhoneDirectWireClient.AgentWireRequest(
+                            baseUrl = resolvedBaseUrl, apiKey = keySel.apiKey, modelId = resolvedModel,
+                            systemPrompt = systemPrompt, messages = overrideMessages ?: sanitizeLiveConversation(), tools = contextTools.active.toList(),
+                            protocol = resolvedProtocol, sessionId = params.sessionId, extraHeaders = mpExtraHeaders,
+                            maxOutputTokens = effectiveGenerationParams?.maxOutputTokens, modelMaxOutputTokens = params.modelMaxOutputTokens,
+                            temperature = effectiveGenerationParams?.temperature, topP = effectiveGenerationParams?.topP,
+                            reasoningEffort = resolvedEffort, thinkingBudgetTokens = thinkingBudget,
+                            supportsImageInput = params.supportsImageInput, supportsPdfInput = params.supportsPdfInput,
+                            isCancelled = isWireCancelled, onAbortableConnection = runControl?.onAbortableConnection,
+                            apiKeyPool = keySel.apiKeyPool, onApiKeyFailure = keySel.onApiKeyFailure,
+                        ),
+                        onThinkingDelta = { delta ->
+                            emit("thinking_delta", buildJsonObject { put("type", "thinking_delta"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn); put("delta", delta) })
+                        },
+                        onTextDelta = { delta ->
+                            emit("text_delta", buildJsonObject { put("type", "text_delta"); put("runId", params.runId); put("sessionId", params.sessionId); put("turn", turn); put("delta", delta) })
+                        },
+                    )
+                }
 
                 val turnBaseline = estimateTokens()
                 var turnOutcome = invokeTurn()
@@ -684,8 +685,9 @@ class OnDeviceAgentRunner(
                 val user = latestUserPrompt
                 val assistant = lastTurnText
                 runControl?.schedulePromptSuggestion?.invoke("${params.runId}_assistant") {
-                    suggestNextPrompt(wireClient, resolvedBaseUrl, resolvedApiKey, resolvedModel, resolvedProtocol,
-                        params.sessionId, mpExtraHeaders, user, assistant)
+                    val keySel = keyResolver.nextSelection()
+                    suggestNextPrompt(wireClient, resolvedBaseUrl, keySel.apiKey, resolvedModel, resolvedProtocol,
+                        params.sessionId, mpExtraHeaders, user, assistant, keySel.apiKeyPool, keySel.onApiKeyFailure)
                 }
             }
             emit("run_done", buildJsonObject {
@@ -785,11 +787,8 @@ class OnDeviceAgentRunner(
 
         internal fun resolveRepeatCallBlockThreshold(toolName: String, arguments: JsonObject): Int {
             val action = (arguments["action"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-            return if (toolName == "pc_control" && action == "read_session") {
-                READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD
-            } else {
-                DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD
-            }
+            return if (toolName == "pc_control" && action == "read_session") READ_SESSION_POLL_REPEAT_BLOCK_THRESHOLD
+            else DEFAULT_REPEAT_CALL_BLOCK_THRESHOLD
         }
 
         fun buildToolSpecs(enabledMagpieMcpServers: List<String> = emptyList(), dovetEnabled: Boolean = false): List<PhoneDirectWireClient.AgentToolSpec> =

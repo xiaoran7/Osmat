@@ -1,6 +1,7 @@
 package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.agenthub.AgentHubGatewayClient
+import dev.tanner.osmat.security.ApiKeyFailureInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
@@ -15,9 +16,6 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
-
-private val exhaustedQuota = Regex(
-    """\b(?:usage[_ -]?limit[_ -]?(?:reached|exceeded)|insufficient_quota|quota_exceeded|quota_exhausted|billing_hard_limit_reached)\b|(?:hit|reached|exceeded) (?:your |the )?(?:current )?(?:usage limit|quota)\b|额度(?:已)?(?:用尽|耗尽|不足)""", RegexOption.IGNORE_CASE)
 
 /**
  * Native background HTTP/SSE multi-protocol wire client talking directly to Magpie / OpenAI /
@@ -99,6 +97,8 @@ open class PhoneDirectWireClient(
         val modelMaxOutputTokens: Int? = null,
         val documents: List<WireDocumentAttachment> = emptyList(),
         val supportsPdfInput: Boolean = true,
+        val apiKeyPool: List<String> = emptyList(),
+        val onApiKeyFailure: ((ApiKeyFailureInfo) -> Unit)? = null,
     )
 
     data class WireTurnOutcome(
@@ -193,6 +193,8 @@ open class PhoneDirectWireClient(
         val supportsPdfInput: Boolean = true,
         val isCancelled: (() -> Boolean)? = null,
         val onAbortableConnection: (((() -> Unit)?) -> Unit)? = null,
+        val apiKeyPool: List<String> = emptyList(),
+        val onApiKeyFailure: ((ApiKeyFailureInfo) -> Unit)? = null,
     )
 
     data class AgentWireOutcome(
@@ -217,6 +219,7 @@ open class PhoneDirectWireClient(
         protocol = request.protocol, sessionId = request.sessionId,
         maxOutputTokens = request.maxOutputTokens, modelMaxOutputTokens = request.modelMaxOutputTokens,
         temperature = request.temperature, topP = request.topP, supportsPdfInput = request.supportsPdfInput,
+        apiKeyPool = request.apiKeyPool, onApiKeyFailure = request.onApiKeyFailure,
     )
 
     fun buildRequestPayload(request: WireTurnRequest): String = buildAgentPayload(toAgentWireRequest(request))
@@ -242,11 +245,14 @@ open class PhoneDirectWireClient(
             )
         val targetUrl = PhoneWireGeminiAndPayloads.resolveTargetUrl(validatedEndpoint.baseUrl, request.protocol, request.modelId, bareOpenAiBase)
         val bodyBytes = buildAgentPayload(request).toByteArray(StandardCharsets.UTF_8)
+        val keyPool = PhoneWireKeyPool.Controller(request.apiKey, request.apiKeyPool)
+        val secretsToRedact = PhoneWireKeyPool.collectPoolSecretsToRedact(request.apiKey, keyPool.candidates)
         var firstDeltaEmitted = false
 
-        for (attempt in 0..PhoneWireGeminiAndPayloads.MAX_RETRIES) {
+        for (dispatch in 0 until keyPool.maxDispatches) {
             if (isRequestCancelled(request)) return cancelledOutcome(request.protocol)
-            val conn = openWireConnection(targetUrl, request)
+            val activeApiKey = keyPool.currentKey()
+            val conn = openWireConnection(targetUrl, request, activeApiKey)
             val abortedByHook = AtomicBoolean(false)
             val closeConn: () -> Unit = { runCatching { conn.disconnect() } }
             val abortHook: () -> Unit = {
@@ -277,19 +283,19 @@ open class PhoneDirectWireClient(
                     val retryAfterHeader = conn.getHeaderField("Retry-After")
                     closeConn()
                     if (isAttemptCancelled()) return cancelledOutcome(request.protocol)
-                    if (code in PhoneWireGeminiAndPayloads.RETRYABLE_STATUS_CODES && !exhaustedQuota.containsMatchIn(errBody) &&
-                        attempt < PhoneWireGeminiAndPayloads.MAX_RETRIES && !firstDeltaEmitted
-                    ) {
-                        val delayMs = PhoneWireGeminiAndPayloads.parseRetryAfterMs(
-                            headerVal = retryAfterHeader,
-                            fallbackMs = PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt],
-                            retryAfterMsHeader = retryAfterMsHeader,
-                        )
-                        if (PhoneWireGeminiAndPayloads.sleepCancellable(delayMs, isAttemptCancelled)) continue
-                        return cancelledOutcome(request.protocol)
+                    val decision = keyPool.onHttpFailure(code, errBody, retryAfterHeader, retryAfterMsHeader, firstDeltaEmitted)
+                    decision.failureInfo?.let { request.onApiKeyFailure?.invoke(it) }
+                    when (decision) {
+                        is PhoneWireKeyPool.FailureDecision.SwitchKey -> continue
+                        is PhoneWireKeyPool.FailureDecision.WaitRetry -> {
+                            if (PhoneWireGeminiAndPayloads.sleepCancellable(decision.delayMs, isAttemptCancelled)) continue
+                            return cancelledOutcome(request.protocol)
+                        }
+                        is PhoneWireKeyPool.FailureDecision.Abort -> {
+                            val safeErrBody = PhoneWireUrlAndRedaction.redactErrorText(errBody, secretsToRedact, request.extraHeaders).take(280)
+                            return errorOutcome(request.protocol, code, "HTTP $code: $safeErrBody")
+                        }
                     }
-                    val safeErrBody = redactErrorText(errBody, request.apiKey, request.extraHeaders).take(280)
-                    return errorOutcome(request.protocol, code, "HTTP $code: $safeErrBody")
                 }
                 val rawContentType = conn.getHeaderField("Content-Type")
                 if (!rawContentType.isNullOrBlank()) {
@@ -303,7 +309,7 @@ open class PhoneDirectWireClient(
                             }
                         }.getOrDefault("")
                         closeConn()
-                        val detail = redactErrorText(rawBody.trim(), request.apiKey, request.extraHeaders)
+                        val detail = PhoneWireUrlAndRedaction.redactErrorText(rawBody.trim(), secretsToRedact, request.extraHeaders)
                             .take(280)
                             .ifEmpty { "Expected text/event-stream, received $mediaType" }
                         return errorOutcome(request.protocol, code, "Unexpected HTTP $code Content-Type ($mediaType): $detail")
@@ -314,7 +320,7 @@ open class PhoneDirectWireClient(
                 }
                 closeConn()
                 return if (parsed.errorMessage != null) {
-                    parsed.copy(errorMessage = redactErrorText(parsed.errorMessage, request.apiKey, request.extraHeaders))
+                    parsed.copy(errorMessage = PhoneWireUrlAndRedaction.redactErrorText(parsed.errorMessage, secretsToRedact, request.extraHeaders))
                 } else {
                     parsed
                 }
@@ -324,11 +330,13 @@ open class PhoneDirectWireClient(
             } catch (e: Exception) {
                 closeConn()
                 if (isAttemptCancelled()) return cancelledOutcome(request.protocol)
-                if (!firstDeltaEmitted && attempt < PhoneWireGeminiAndPayloads.MAX_RETRIES && PhoneWireGeminiAndPayloads.isRetryableTransportError(e)) {
-                    if (PhoneWireGeminiAndPayloads.sleepCancellable(PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS[attempt], isAttemptCancelled)) continue
+                val (canRetry, retryIndex) = keyPool.onTransientNetworkError(firstDeltaEmitted)
+                if (canRetry && PhoneWireGeminiAndPayloads.isRetryableTransportError(e)) {
+                    val delayMs = PhoneWireGeminiAndPayloads.RETRY_DELAYS_MS.getOrElse(retryIndex) { 1500L }
+                    if (PhoneWireGeminiAndPayloads.sleepCancellable(delayMs, isAttemptCancelled)) continue
                     return cancelledOutcome(request.protocol)
                 }
-                val safeMsg = redactErrorText(e.message ?: e::class.java.simpleName, request.apiKey, request.extraHeaders)
+                val safeMsg = PhoneWireUrlAndRedaction.redactErrorText(e.message ?: e::class.java.simpleName, secretsToRedact, request.extraHeaders)
                 return errorOutcome(request.protocol, 0, safeMsg)
             } finally {
                 request.onAbortableConnection?.invoke(null)
@@ -346,7 +354,7 @@ open class PhoneDirectWireClient(
     private fun errorOutcome(protocol: WireProtocol, code: Int, message: String): AgentWireOutcome =
         AgentWireOutcome(ok = false, statusCode = code, protocol = protocol, stopReason = "error", errorMessage = message)
 
-    private fun openWireConnection(targetUrl: String, request: AgentWireRequest): HttpURLConnection =
+    private fun openWireConnection(targetUrl: String, request: AgentWireRequest, activeApiKey: String): HttpURLConnection =
         (URI.create(targetUrl).toURL().openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             instanceFollowRedirects = false
@@ -362,8 +370,8 @@ open class PhoneDirectWireClient(
             if (request.protocol == WireProtocol.MESSAGES) {
                 setRequestProperty("anthropic-version", "2023-06-01")
             }
-            if (!request.apiKey.isNullOrBlank()) {
-                val key = request.apiKey.trim()
+            if (activeApiKey.isNotBlank()) {
+                val key = activeApiKey.trim()
                 if (request.protocol == WireProtocol.GEMINI) setRequestProperty("x-goog-api-key", key)
                 else setRequestProperty("Authorization", "Bearer $key")
                 if (request.protocol == WireProtocol.MESSAGES) {
