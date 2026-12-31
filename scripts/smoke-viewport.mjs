@@ -36,6 +36,7 @@ import {
 } from './smoke-cdp-harness.mjs';
 import { checkContextOverlayFocus, checkSidechatFocus } from './smoke-sidebar-focus.mjs';
 import { runLandscapeDrawerSmoke } from './smoke-landscape-drawer.mjs';
+import { runCmdkViewportSmoke } from './smoke-cmdk-viewport.mjs';
 
 const ROOT = process.cwd();
 const args = process.argv.slice(2);
@@ -741,6 +742,7 @@ async function main() {
       await runScenario(cdp, url, spec, failures);
     }
     await runLandscapeDrawerSmoke(cdp, url, failures, server.productStore);
+    await runCmdkViewportSmoke(cdp, url, failures);
   } finally {
     if (cdp) cdp.close();
     await stopChildProcess(child);
