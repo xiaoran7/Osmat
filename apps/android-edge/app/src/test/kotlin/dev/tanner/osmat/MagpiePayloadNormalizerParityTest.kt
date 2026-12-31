@@ -5,6 +5,8 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -332,5 +334,399 @@ class MagpiePayloadNormalizerParityTest {
         val fallbackSummary = MagpiePayloadNormalizer.normalizeUsageSummary(unparseableFallbackPayload, window = "24h", nowMs = utc8MorningNowMs)
         assertEquals(7L, fallbackSummary["requests"]!!.jsonPrimitive.longOrNull)
         assertEquals(600L, fallbackSummary["totalTokens"]!!.jsonPrimitive.longOrNull)
+    }
+
+    @Test
+    fun infersNestedCacheModeAndSumsMixedProviderTotalsInSummariesAndSeries() {
+        val nowMs = Instant.parse("2026-12-25T12:00:00Z").toEpochMilli()
+        val recentIso = "2026-12-25T10:00:00Z"
+
+        // 1. Anthropic-only summary without top-level provider/total_tokens infers exclusive mode for total and neutral byAccount
+        val anthropicSummaryPayload = buildJsonObject {
+            put(
+                "totals",
+                buildJsonObject {
+                    put("requests", 2)
+                    put("input_tokens", 1000)
+                    put("output_tokens", 200)
+                    put("cache_read_tokens", 500)
+                },
+            )
+            put(
+                "by_provider",
+                buildJsonObject {
+                    put(
+                        "anthropic",
+                        buildJsonObject {
+                            put("requests", 2)
+                            put("input_tokens", 1000)
+                            put("output_tokens", 200)
+                            put("cache_read_tokens", 500)
+                        },
+                    )
+                },
+            )
+            put(
+                "by_account",
+                buildJsonObject {
+                    put(
+                        "acct_primary",
+                        buildJsonObject {
+                            put("requests", 2)
+                            put("input_tokens", 1000)
+                            put("output_tokens", 200)
+                            put("cache_read_tokens", 500)
+                        },
+                    )
+                    put(
+                        "acct_explicit_openai",
+                        buildJsonObject {
+                            put("provider", "openai")
+                            put("requests", 1)
+                            put("input_tokens", 1000)
+                            put("output_tokens", 200)
+                            put("cache_read_tokens", 500)
+                        },
+                    )
+                },
+            )
+        }
+        val anthropicSummary = MagpiePayloadNormalizer.normalizeUsageSummary(anthropicSummaryPayload, window = "30d", nowMs = nowMs)
+        assertEquals(1700L, anthropicSummary["totalTokens"]!!.jsonPrimitive.longOrNull)
+        val anthropicAccounts = anthropicSummary["byAccount"]!!.jsonArray.associate {
+            val obj = it.jsonObject
+            obj["key"]!!.jsonPrimitive.content to obj["totalTokens"]!!.jsonPrimitive.longOrNull
+        }
+        assertEquals(1700L, anthropicAccounts["acct_primary"])
+        assertEquals(1200L, anthropicAccounts["acct_explicit_openai"])
+
+        // 2. Mixed Anthropic + OpenAI summary without cache_write (1700 + 1100 = 2800)
+        val mixedNoCacheWritePayload = buildJsonObject {
+            put(
+                "totals",
+                buildJsonObject {
+                    put("requests", 2)
+                    put("input_tokens", 2000)
+                    put("output_tokens", 300)
+                    put("cache_read_tokens", 900)
+                },
+            )
+            put(
+                "by_provider",
+                buildJsonObject {
+                    put(
+                        "anthropic",
+                        buildJsonObject {
+                            put("requests", 1)
+                            put("input_tokens", 1000)
+                            put("output_tokens", 200)
+                            put("cache_read_tokens", 500)
+                        },
+                    )
+                    put(
+                        "openai",
+                        buildJsonObject {
+                            put("requests", 1)
+                            put("input_tokens", 1000)
+                            put("output_tokens", 100)
+                            put("cache_read_tokens", 400)
+                        },
+                    )
+                },
+            )
+        }
+        val mixedNoCacheWrite = MagpiePayloadNormalizer.normalizeUsageSummary(mixedNoCacheWritePayload, window = "30d", nowMs = nowMs)
+        assertEquals(2800L, mixedNoCacheWrite["totalTokens"]!!.jsonPrimitive.longOrNull)
+
+        // 3. Mixed Anthropic + OpenAI summary with cache_write (4500 + 1300 = 5800)
+        val mixedWithCacheWritePayload = buildJsonObject {
+            put(
+                "totals",
+                buildJsonObject {
+                    put("requests", 2)
+                    put("input_tokens", 4200)
+                    put("output_tokens", 700)
+                    put("cache_read_tokens", 3800)
+                    put("cache_write_tokens", 100)
+                },
+            )
+            put(
+                "by_provider",
+                buildJsonObject {
+                    put(
+                        "openai",
+                        buildJsonObject {
+                            put("requests", 1)
+                            put("input_tokens", 4000)
+                            put("output_tokens", 500)
+                            put("cache_read_tokens", 3000)
+                            put("cache_write_tokens", 0)
+                        },
+                    )
+                    put(
+                        "anthropic",
+                        buildJsonObject {
+                            put("requests", 1)
+                            put("input_tokens", 200)
+                            put("output_tokens", 200)
+                            put("cache_read_tokens", 800)
+                            put("cache_write_tokens", 100)
+                        },
+                    )
+                },
+            )
+        }
+        val mixedWithCacheWrite = MagpiePayloadNormalizer.normalizeUsageSummary(mixedWithCacheWritePayload, window = "all", nowMs = nowMs)
+        assertEquals(5800L, mixedWithCacheWrite["totalTokens"]!!.jsonPrimitive.longOrNull)
+
+        // 4. Explicit total_tokens still takes precedence over nested bucket summation
+        val explicitTotalPayload = buildJsonObject {
+            put(
+                "totals",
+                buildJsonObject {
+                    put("requests", 1)
+                    put("input_tokens", 4000)
+                    put("output_tokens", 500)
+                    put("cache_read_tokens", 3000)
+                    put("total_tokens", 9999)
+                },
+            )
+            put(
+                "by_provider",
+                buildJsonObject {
+                    put(
+                        "anthropic",
+                        buildJsonObject {
+                            put("requests", 1)
+                            put("input_tokens", 4000)
+                            put("output_tokens", 500)
+                            put("cache_read_tokens", 3000)
+                        },
+                    )
+                },
+            )
+        }
+        val explicitTotal = MagpiePayloadNormalizer.normalizeUsageSummary(explicitTotalPayload, window = "30d", nowMs = nowMs)
+        assertEquals(9999L, explicitTotal["totalTokens"]!!.jsonPrimitive.longOrNull)
+
+        // 5. Missing top-level token metrics with mixed by_provider still falls back to series for 30d/all
+        val seriesFallbackPayload = buildJsonObject {
+            put(
+                "by_provider",
+                buildJsonObject {
+                    put("openai", buildJsonObject { put("input_tokens", 100); put("output_tokens", 50) })
+                    put("anthropic", buildJsonObject { put("input_tokens", 100); put("output_tokens", 50) })
+                },
+            )
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", recentIso)
+                            put("calls", 3)
+                            put("input", 600)
+                            put("output", 150)
+                        },
+                    )
+                },
+            )
+        }
+        val seriesFallback = MagpiePayloadNormalizer.normalizeUsageSummary(seriesFallbackPayload, window = "30d", nowMs = nowMs)
+        assertEquals(3L, seriesFallback["requests"]!!.jsonPrimitive.longOrNull)
+        assertEquals(750L, seriesFallback["totalTokens"]!!.jsonPrimitive.longOrNull)
+
+        // 6. Mixed series (nested `by.provider`) sums per-provider totals (4500 + 1300 = 5800)
+        val mixedSeriesPayload = buildJsonObject {
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", recentIso)
+                            put("calls", 2)
+                            put("input", 4200)
+                            put("output", 700)
+                            put("cache_read", 3800)
+                            put("cache_write", 100)
+                            put(
+                                "by",
+                                buildJsonObject {
+                                    put(
+                                        "provider",
+                                        buildJsonObject {
+                                            put(
+                                                "openai",
+                                                buildJsonObject {
+                                                    put("calls", 1)
+                                                    put("input", 4000)
+                                                    put("output", 500)
+                                                    put("cache_read", 3000)
+                                                    put("cache_write", 0)
+                                                },
+                                            )
+                                            put(
+                                                "anthropic",
+                                                buildJsonObject {
+                                                    put("calls", 1)
+                                                    put("input", 200)
+                                                    put("output", 200)
+                                                    put("cache_read", 800)
+                                                    put("cache_write", 100)
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        val mixedSeries = MagpiePayloadNormalizer.normalizeUsageSummary(mixedSeriesPayload, window = "7d", nowMs = nowMs)
+        assertEquals(5800L, mixedSeries["totalTokens"]!!.jsonPrimitive.longOrNull)
+    }
+
+    @Test
+    fun supportsFlatSeriesBreakdownKeysWithoutNestedByWrapper() {
+        val nowMs = Instant.parse("2026-12-25T12:00:00Z").toEpochMilli()
+        val recentIso = "2026-12-25T10:00:00Z"
+
+        // 1. Snake-case flat breakdown keys (`by_model`, `by_provider`, `by_account`)
+        val snakeFlatPayload = buildJsonObject {
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", recentIso)
+                            put("calls", 1)
+                            put("input", 1000)
+                            put("output", 200)
+                            put("cache_read", 500)
+                            put(
+                                "by_model",
+                                buildJsonObject {
+                                    put(
+                                        "claude-sonnet-4",
+                                        buildJsonObject {
+                                            put("calls", 1)
+                                            put("input", 1000)
+                                            put("output", 200)
+                                            put("cache_read", 500)
+                                        },
+                                    )
+                                },
+                            )
+                            put(
+                                "by_provider",
+                                buildJsonObject {
+                                    put(
+                                        "anthropic",
+                                        buildJsonObject {
+                                            put("calls", 1)
+                                            put("input", 1000)
+                                            put("output", 200)
+                                            put("cache_read", 500)
+                                        },
+                                    )
+                                },
+                            )
+                            put(
+                                "by_account",
+                                buildJsonObject {
+                                    put(
+                                        "acct_primary",
+                                        buildJsonObject {
+                                            put("calls", 1)
+                                            put("input", 1000)
+                                            put("output", 200)
+                                            put("cache_read", 500)
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        val snakeFlat = MagpiePayloadNormalizer.normalizeUsageSummary(snakeFlatPayload, window = "24h", nowMs = nowMs)
+        assertEquals(1700L, snakeFlat["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1, snakeFlat["byModel"]!!.jsonArray.size)
+        assertEquals("claude-sonnet-4", snakeFlat["byModel"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals(1700L, snakeFlat["byModel"]!!.jsonArray[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1, snakeFlat["byProvider"]!!.jsonArray.size)
+        assertEquals("anthropic", snakeFlat["byProvider"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals(1700L, snakeFlat["byProvider"]!!.jsonArray[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals(1, snakeFlat["byAccount"]!!.jsonArray.size)
+        assertEquals("acct_primary", snakeFlat["byAccount"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals(1700L, snakeFlat["byAccount"]!!.jsonArray[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
+
+        // 2. Camel-case flat breakdown keys (`byModel`, `byProvider`, `byAccount`)
+        val camelFlatPayload = buildJsonObject {
+            put(
+                "series",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("time", recentIso)
+                            put("calls", 1)
+                            put("input", 1000)
+                            put("output", 200)
+                            put("cache_read", 500)
+                            put(
+                                "byModel",
+                                buildJsonObject {
+                                    put(
+                                        "claude-opus-4",
+                                        buildJsonObject {
+                                            put("calls", 1)
+                                            put("input", 1000)
+                                            put("output", 200)
+                                            put("cache_read", 500)
+                                        },
+                                    )
+                                },
+                            )
+                            put(
+                                "byProvider",
+                                buildJsonObject {
+                                    put(
+                                        "anthropic",
+                                        buildJsonObject {
+                                            put("calls", 1)
+                                            put("input", 1000)
+                                            put("output", 200)
+                                            put("cache_read", 500)
+                                        },
+                                    )
+                                },
+                            )
+                            put(
+                                "byAccount",
+                                buildJsonObject {
+                                    put(
+                                        "acct_camel",
+                                        buildJsonObject {
+                                            put("calls", 1)
+                                            put("input", 1000)
+                                            put("output", 200)
+                                            put("cache_read", 500)
+                                        },
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        }
+        val camelFlat = MagpiePayloadNormalizer.normalizeUsageSummary(camelFlatPayload, window = "24h", nowMs = nowMs)
+        assertEquals(1700L, camelFlat["totalTokens"]!!.jsonPrimitive.longOrNull)
+        assertEquals("claude-opus-4", camelFlat["byModel"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals("anthropic", camelFlat["byProvider"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
+        assertEquals(1700L, camelFlat["byAccount"]!!.jsonArray[0].jsonObject["totalTokens"]!!.jsonPrimitive.longOrNull)
     }
 }

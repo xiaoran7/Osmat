@@ -534,7 +534,7 @@ class MagpieCloudGatewayClientTest {
             val dash7d = Json.parseToJsonElement(client.dashboard("7d").bodyJson).jsonObject
             val u7 = dash7d["usage"]!!.jsonObject
             assertEquals(8L, u7["requests"]?.jsonPrimitive?.longOrNull)
-            assertEquals(1275L, u7["totalTokens"]?.jsonPrimitive?.longOrNull)
+            assertEquals(1125L, u7["totalTokens"]?.jsonPrimitive?.longOrNull)
             assertEquals(2, u7["byModel"]!!.jsonArray.size)
             assertEquals("gpt-5.4", u7["byModel"]!!.jsonArray[0].jsonObject["key"]!!.jsonPrimitive.content)
             assertEquals(60L, dash7d["limit"]!!.jsonObject["rpmLimit"]?.jsonPrimitive?.longOrNull)
