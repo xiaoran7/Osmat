@@ -46,6 +46,7 @@
 - 修复桌面端（`min-width: 701px` 且 `pointer: fine`）长 Markdown 代码块（`.md-code-card pre`）与表格（`.remote-md-table-wrapper`）滚轮触界后穿透滚动外层对话时间线的问题：在两处桌面媒体查询内补齐 `overscroll-behavior-y: contain`，保持移动端触屏无高度封顶与纵向直接滚动行为不变，并补充回归测试。
 - 修复 `ProductSqliteEngine.writeSessionFullSync` 遇到重复条目 ID 时写入虚高 `entry_count` 与非连续 `seq` 导致重开后冷分页（`tryBuildColdSessionPage` / `readColdBranchPage`）回退失败的问题：落盘前按条目 ID 去重并保留最后一次写入及其最终位置，同时保留缺失 `id` 条目的独立 `entry_${i}` 键，并补充回归单元测试。
 - 修复 Android 独立模式会话分支与元数据 `PATCH` 的协议对齐问题：为 `StoredSessionRecord` 补充向后兼容的 `parentSessionId` 与 `branchedFromEntryId` 字段（非空时输出至 JSON 并在后续追加消息时保留），`POST /v1/sessions/:id/branch` 复制 `generationParams`、解析 `branchedFromEntryId` 并支持三态 `groupId` 覆盖（省略继承、`null`/空白清空、非空裁剪写入）；`PATCH /v1/sessions/:id` 兼容 `?summary=true` 与 `?summary=1` 返回精简摘要，并拦截空白 `modelId` 防止误清已存模型。
+- 修复 Worktree 顺序合并清理失败（`SLOT_CLEANUP_FAILED`）、中断重启恢复及合并后异常导致的槽位隐藏与残留问题：`listSlots` 与 `scanOverlapRadar` 保留含 `last_error` 的 `merged` 槽位以便 `ContextCollabPanel` 展示错误并支持重试清理或放弃（同时排除在重叠冲突雷达之外且保持禁用"切入对话"）；启动恢复 `reconcileInterruptedMerges` 在工作树存活时自动重建缺失的 `node_modules` 链接，在目录缺失时执行 `git worktree prune`、清理 `osmat/slot/*` 分支并释放 `RepoArbiter` 租约；`git merge --no-ff` 推进主干后立即持久化 `merged` 状态并释放租约，将 `arbiter.addDecision` 异常降级为非致命告警。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。

@@ -4,9 +4,24 @@
  */
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { execGit, IN_PROGRESS_GIT_MARKERS } from './worktree-git-helpers.js';
+import type { WorktreeSlotRecord } from '@osmat/protocol';
+import type { SqliteDatabaseLike } from './product-sqlite-schema.js';
+import type { RepoArbiter } from './repo-arbiter.js';
+import {
+  execGit,
+  IN_PROGRESS_GIT_MARKERS,
+  rowToSlot,
+  tryLinkNodeModules,
+} from './worktree-git-helpers.js';
 
 const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const INTERRUPTED_MERGE_NOTICE =
+  'Previous merge was interrupted before completion. Check repository Git status before retrying.';
+
+export interface ReconciledInterruptedMerges {
+  restoredActive: WorktreeSlotRecord[];
+  markedRemoved: WorktreeSlotRecord[];
+}
 
 export type MainRepoGitStateCheck =
   | { ok: true }
@@ -89,4 +104,119 @@ export async function safeAbortGitOperation(
     throw new Error([originalStderr.trim(), abortRes.stderr.trim()].filter(Boolean).join(' '));
   }
   return { aborted: true };
+}
+
+export function reconcileInterruptedMerges(db: SqliteDatabaseLike): ReconciledInterruptedMerges {
+  const rows = db
+    .prepare("SELECT * FROM worktree_slots WHERE status = 'merging'")
+    .all();
+  if (rows.length === 0) return { restoredActive: [], markedRemoved: [] };
+
+  const nowIso = new Date().toISOString();
+  const markActiveStmt = db.prepare(
+    "UPDATE worktree_slots SET status = 'active', linked_node_modules = ?, last_error = ?, updated_at = ? WHERE slot_id = ? AND status = 'merging'",
+  );
+  const markRemovedStmt = db.prepare(
+    "UPDATE worktree_slots SET status = 'removed', updated_at = ? WHERE slot_id = ? AND status = 'merging'",
+  );
+  const restoredActive: WorktreeSlotRecord[] = [];
+  const markedRemoved: WorktreeSlotRecord[] = [];
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    for (const row of rows) {
+      const slot = rowToSlot(row);
+      const worktreePath = slot.worktreePath.trim();
+      if (worktreePath && existsSync(worktreePath) && existsSync(join(worktreePath, '.git'))) {
+        let linked = slot.linkedNodeModules;
+        if (linked && !existsSync(join(worktreePath, 'node_modules'))) {
+          linked = tryLinkNodeModules(slot.mainRepoPath, worktreePath);
+        }
+        const notice =
+          slot.linkedNodeModules && !linked
+            ? `${INTERRUPTED_MERGE_NOTICE} Failed to restore node_modules link.`
+            : INTERRUPTED_MERGE_NOTICE;
+        markActiveStmt.run(linked ? 1 : 0, notice, nowIso, slot.slotId);
+        restoredActive.push({
+          ...slot,
+          status: 'active',
+          linkedNodeModules: linked,
+          lastError: notice,
+          updatedAt: nowIso,
+        });
+      } else {
+        markRemovedStmt.run(nowIso, slot.slotId);
+        markedRemoved.push({
+          ...slot,
+          status: 'removed',
+          updatedAt: nowIso,
+        });
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  }
+  return { restoredActive, markedRemoved };
+}
+
+export async function cleanupRemovedWorktreeSlots(
+  slots: readonly WorktreeSlotRecord[],
+  arbiter: Pick<RepoArbiter, 'releaseLease'>,
+): Promise<void> {
+  if (slots.length === 0) return;
+  const prunedRepos = new Set<string>();
+  for (const slot of slots) {
+    if (slot.mainRepoPath && !prunedRepos.has(slot.mainRepoPath)) {
+      prunedRepos.add(slot.mainRepoPath);
+      if (existsSync(slot.mainRepoPath)) {
+        try {
+          await execGit(slot.mainRepoPath, ['worktree', 'prune']);
+        } catch { /* best effort prune */ }
+      }
+    }
+    if (slot.branchName.startsWith('osmat/slot/') && slot.mainRepoPath && existsSync(slot.mainRepoPath)) {
+      try {
+        await execGit(slot.mainRepoPath, ['branch', '-D', slot.branchName]);
+      } catch { /* ignore already-deleted branch or missing repo */ }
+    }
+    if (slot.ownerRunId) {
+      try {
+        arbiter.releaseLease(slot.ownerRunId);
+      } catch { /* best effort lease release */ }
+    }
+  }
+}
+
+export function scheduleInterruptedSlotCleanup(
+  interruptedRemoved: readonly WorktreeSlotRecord[],
+  arbiter: Pick<RepoArbiter, 'releaseLease'>,
+  runQueuedPerRepo: <T>(repoKey: string, task: () => Promise<T>) => Promise<T>,
+): Promise<void> {
+  if (interruptedRemoved.length === 0) return Promise.resolve();
+  for (const slot of interruptedRemoved) {
+    if (!slot.ownerRunId) continue;
+    try {
+      arbiter.releaseLease(slot.ownerRunId);
+    } catch { /* best effort lease release */ }
+  }
+  const byRepo = new Map<string, WorktreeSlotRecord[]>();
+  for (const slot of interruptedRemoved) {
+    const list = byRepo.get(slot.repoKey) ?? [];
+    list.push(slot);
+    byRepo.set(slot.repoKey, list);
+  }
+  return Promise.all(
+    Array.from(byRepo.entries()).map(([repoKey, slots]) =>
+      runQueuedPerRepo(repoKey, () => cleanupRemovedWorktreeSlots(slots, arbiter)),
+    ),
+  ).then(() => undefined);
+}
+
+export function restoreSlotLink(slot: WorktreeSlotRecord): boolean {
+  if (!slot.linkedNodeModules || !existsSync(slot.worktreePath)) return true;
+  if (existsSync(join(slot.worktreePath, 'node_modules'))) return true;
+  slot.linkedNodeModules = tryLinkNodeModules(slot.mainRepoPath, slot.worktreePath);
+  return slot.linkedNodeModules;
 }

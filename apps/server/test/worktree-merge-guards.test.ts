@@ -6,9 +6,10 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { tryLoadNodeSqlite } from '../src/product-sqlite-schema.js';
-import { RepoArbiter } from '../src/repo-arbiter.js';
+import { RepoArbiter, resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
+import { safeUnlinkJunctionOrSymlink } from '../src/worktree-git-helpers.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 
 const tempDirs: string[] = [];
@@ -227,5 +228,149 @@ describe('WorktreeSlotManager merge safety guards', () => {
     const finalized = mgr.getSlot(slot.slotId);
     expect(finalized?.status).toBe('merged');
     expect(finalized?.lastError).toBeUndefined();
+  });
+
+  it('keeps SLOT_CLEANUP_FAILED merged slot visible in listSlots and overlap radar without false overlaps until cleanup succeeds', async () => {
+    const repo = initGitRepo();
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-merge-visible-wt-');
+    let failCleanup = true;
+    const mgr = new WorktreeSlotManager({
+      arbiter,
+      worktreesRoot,
+      onBeforeRemoveSlot: () => {
+        if (failCleanup) throw new Error('EBUSY: file handle locked');
+      },
+    });
+    closables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Cleanup Visible', ownerRunId: 'run-vis' })).slot!;
+    writeFileSync(join(slot.worktreePath, 'src', 'app.ts'), 'export const version = 2;\n', 'utf8');
+
+    const first = await mgr.mergeSlot(slot.slotId);
+    expect(first).toMatchObject({ ok: false, code: 'SLOT_CLEANUP_FAILED', cleanedUp: false });
+    expect(arbiter.getLease('run-vis')).toBeNull();
+
+    // Dirtying the same already-merged file on main must not trigger a false overlap warning
+    writeFileSync(join(repo, 'src', 'app.ts'), 'export const version = 3;\n', 'utf8');
+    expect(mgr.listSlots(repoKey, false).map((s) => s.slotId)).toEqual([slot.slotId]);
+    const radar = await mgr.scanOverlapRadar(repo);
+    expect(radar.slots.map((s) => s.slotId)).toEqual([slot.slotId]);
+    expect(radar.slots[0]).toMatchObject({ status: 'merged', lastError: 'EBUSY: file handle locked' });
+    expect(radar.overlaps).toEqual([]);
+
+    // Once lock clears, retry removes worktree, branch, and hides slot from default listings
+    failCleanup = false;
+    const retry = await mgr.mergeSlot(slot.slotId);
+    expect(retry).toMatchObject({ ok: true, slotId: slot.slotId, cleanedUp: true });
+    expect(existsSync(slot.worktreePath)).toBe(false);
+    expect(runGit(repo, ['branch', '--list', slot.branchName])).toBe('');
+    expect(mgr.listSlots(repoKey, false)).toEqual([]);
+    expect((await mgr.scanOverlapRadar(repo)).slots).toEqual([]);
+  });
+
+  it('reconciles interrupted merging slots on startup by restoring node_modules link or cleaning up missing directories', async () => {
+    const repo = initGitRepo();
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n', 'utf8');
+    writeFileSync(join(repo, 'package-lock.json'), '{"lock":1}\n', 'utf8');
+    runGit(repo, ['add', '.']);
+    runGit(repo, ['commit', '-m', 'add lockfile']);
+    mkdirSync(join(repo, 'node_modules'), { recursive: true });
+    writeFileSync(join(repo, 'node_modules', 'sentinel.txt'), 'ok', 'utf8');
+
+    const dataDir = makeTempDir('osmat-merge-crash-data-');
+    const worktreesRoot = makeTempDir('osmat-merge-crash-wt-');
+    const arbiter1 = new RepoArbiter(dataDir);
+    const mgr1 = new WorktreeSlotManager({ dataDir, arbiter: arbiter1, worktreesRoot });
+
+    const surviving = (await mgr1.createSlot({
+      repoPath: repo,
+      taskTitle: 'Surviving Interrupted Slot',
+      ownerRunId: 'run-survive',
+      linkNodeModules: true,
+    })).slot!;
+    const missing = (await mgr1.createSlot({
+      repoPath: repo,
+      taskTitle: 'Missing Interrupted Slot',
+      ownerRunId: 'run-missing',
+      linkNodeModules: false,
+    })).slot!;
+
+    expect(existsSync(join(surviving.worktreePath, 'node_modules', 'sentinel.txt'))).toBe(true);
+    expect(arbiter1.getLease('run-missing')).toBeTruthy();
+
+    // Simulate crash mid-merge: unlink node_modules on surviving slot, delete missing slot dir, mark both merging in SQLite
+    safeUnlinkJunctionOrSymlink(join(surviving.worktreePath, 'node_modules'));
+    expect(existsSync(join(surviving.worktreePath, 'node_modules'))).toBe(false);
+    rmSync(missing.worktreePath, { recursive: true, force: true });
+    mgr1.close();
+    arbiter1.close();
+
+    const sqlite = tryLoadNodeSqlite()!;
+    const db = new sqlite.DatabaseSync(join(dataDir, 'osmat-worktrees.db'));
+    db.prepare("UPDATE worktree_slots SET status = 'merging' WHERE slot_id IN (?, ?)").run(
+      surviving.slotId,
+      missing.slotId,
+    );
+    db.close();
+
+    // Restart server components and verify full reconciliation
+    const arbiter2 = new RepoArbiter(dataDir);
+    const mgr2 = new WorktreeSlotManager({ dataDir, arbiter: arbiter2, worktreesRoot });
+    closables.push(arbiter2, mgr2);
+    await mgr2.waitForStartupRecovery();
+
+    // Case B1: surviving slot is active again with node_modules link restored
+    const recoveredSurviving = mgr2.getSlot(surviving.slotId);
+    expect(recoveredSurviving?.status).toBe('active');
+    expect(recoveredSurviving?.linkedNodeModules).toBe(true);
+    expect(existsSync(join(surviving.worktreePath, 'node_modules', 'sentinel.txt'))).toBe(true);
+
+    // Case B2: missing slot is removed, Git worktree pruned, osmat/slot/* branch deleted, and owner lease released
+    expect(mgr2.getSlot(missing.slotId)?.status).toBe('removed');
+    expect(arbiter2.getLease('run-missing')).toBeNull();
+    expect(runGit(repo, ['branch', '--list', missing.branchName])).toBe('');
+    expect(runGit(repo, ['worktree', 'list', '--porcelain'])).not.toContain(missing.worktreePath);
+  });
+
+  it('commits merged state, releases lease, and cleans up even when arbiter.addDecision throws after git merge advances main', async () => {
+    const repo = initGitRepo();
+    const { repoKey } = resolveCanonicalRepoIdentity(repo);
+    const arbiter = new RepoArbiter();
+    const worktreesRoot = makeTempDir('osmat-merge-decision-err-wt-');
+    const mgr = new WorktreeSlotManager({ arbiter, worktreesRoot });
+    closables.push(arbiter, mgr);
+
+    const slot = (await mgr.createSlot({
+      repoPath: repo,
+      taskTitle: 'Post-Merge Decision Error',
+      ownerRunId: 'run-post-err',
+    })).slot!;
+    writeFileSync(join(slot.worktreePath, 'src', 'post-merge.ts'), 'export const merged = true;\n', 'utf8');
+    expect(arbiter.getLease('run-post-err')).toBeTruthy();
+
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const decisionSpy = vi.spyOn(arbiter, 'addDecision').mockImplementation(() => {
+      throw new Error('SQLITE_BUSY: database is locked');
+    });
+    try {
+      const res = await mgr.mergeSlot(slot.slotId);
+      expect(res.ok).toBe(true);
+      expect(res.cleanedUp).toBe(true);
+      expect(res.mergedCommit).toBeTruthy();
+      expect(res.decisionRecorded).toBeUndefined();
+      expect(existsSync(join(repo, 'src', 'post-merge.ts'))).toBe(true);
+      expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
+      expect(mgr.getSlot(slot.slotId)?.lastError).toBeUndefined();
+      expect(arbiter.getLease('run-post-err')).toBeNull();
+      expect(existsSync(slot.worktreePath)).toBe(false);
+      expect(runGit(repo, ['branch', '--list', slot.branchName])).toBe('');
+      expect(mgr.listSlots(repoKey, false)).toEqual([]);
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      decisionSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 });
