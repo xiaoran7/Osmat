@@ -1,7 +1,3 @@
-use super::digest_agg::{
-    FastMap, FxBuildHasher, HeatCalendarBuilder, LocalTzCache, SeriesPointAgg, SessionAgg,
-    accumulate_agg, finalize_series_and_breakdown, finalize_session_rows,
-};
 use super::*;
 
 /// What the page's overview needs from the calls of one period: the totals,
@@ -239,116 +235,14 @@ pub(crate) fn digest_with_heat(
     recent_limit: usize,
     precomputed_heat: Option<Vec<DayPoint>>,
 ) -> LedgerDigest {
-    let now = chrono::Local::now().timestamp_millis();
-    let since = period.since_ms(now);
-    let mut tz = LocalTzCache::new(now);
-
-    let mut digest = LedgerDigest {
-        period: period.key(),
-        ..LedgerDigest::default()
-    };
-    digest.heat_from = local_day(heat_window_start(now));
-    digest.heat_to = local_day(now);
-
-    let bucket = bucket_of(period);
-    let mut points: FastMap<i64, SeriesPointAgg<'_>> = FastMap::with_hasher(FxBuildHasher);
-    let mut sessions: FastMap<&str, SessionAgg<'_>> = FastMap::with_hasher(FxBuildHasher);
-    let empty_routed: HashMap<String, String> = HashMap::new();
-    let mut latest_selected_t = now;
-    let mut recent: Vec<LedgerRecord> = Vec::with_capacity(recent_limit.min(records.len()));
-
-    for record in records {
-        if record.t < since {
-            continue;
-        }
-        if record.t > latest_selected_t {
-            latest_selected_t = record.t;
-        }
-        if recent.len() < recent_limit {
-            recent.push(record.clone());
-        }
-        let failed = record.error.is_some() && !record.recovered;
-        digest.calls = digest.calls.saturating_add(1);
-        digest.input = digest.input.saturating_add(record.input);
-        digest.output = digest.output.saturating_add(record.output);
-        digest.cache_read = digest.cache_read.saturating_add(record.cache_read);
-        digest.cache_write = digest.cache_write.saturating_add(record.cache_write);
-        digest.cost += record.cost;
-        if failed {
-            digest.errors = digest.errors.saturating_add(1);
-        }
-        if record.recovered {
-            digest.recovered = digest.recovered.saturating_add(1);
-        }
-        if record.retried {
-            digest.retried = digest.retried.saturating_add(1);
-        }
-        digest.timing.observe(record);
-
-        let prov_fallback = if record.error.is_none() && record.provider.is_empty() {
-            Some(resolve_provider_label(
-                record.agent,
-                &record.model,
-                &empty_routed,
-            ))
-        } else {
-            None
-        };
-        let prov_str: &str = match &prov_fallback {
-            Some(arc) => arc.as_ref(),
-            None => record.provider.as_ref(),
-        };
-
-        let at = bucket_start_with_offset(record.t, bucket, tz.offset_ms(record.t));
-        let point = points.entry(at).or_insert_with(|| SeriesPointAgg {
-            t: at,
-            ..SeriesPointAgg::default()
-        });
-        accumulate_agg(point, record, prov_str);
-
-        sessions
-            .entry(record.session.as_ref())
-            .or_insert_with(|| SessionAgg {
-                id: record.session.as_ref(),
-                first: record.t,
-                ..SessionAgg::default()
-            })
-            .observe(record, failed);
-    }
-
-    digest.from = local_day(since.max(0));
-    digest.to = local_day(latest_selected_t);
-    digest.sessions = sessions.len() as u64;
-    digest.tokens = digest
-        .input
-        .saturating_add(digest.output)
-        .saturating_add(digest.cache_read)
-        .saturating_add(digest.cache_write);
-    digest.cost = round_money(digest.cost);
-
-    // Roll up global rankings from the ~10-60 series buckets instead of hashing
-    // every single record a second time inside the hot loop.
-    let (series, by) = finalize_series_and_breakdown(points);
-    digest.series = series;
-    digest.by = by;
-    digest.heat =
-        precomputed_heat.unwrap_or_else(|| build_heat_days_with_tz(records, now, &mut tz));
-    digest.session_rows = finalize_session_rows(sessions);
-
-    digest.recent = recent;
-    digest
-}
-
-fn build_heat_days_with_tz(
-    records: &[LedgerRecord],
-    now: i64,
-    tz: &mut LocalTzCache,
-) -> Vec<DayPoint> {
-    let mut heat = HeatCalendarBuilder::new(now, tz);
-    for record in records {
-        heat.observe_hot(record, tz);
-    }
-    heat.finish()
+    digest_with_cold_rollup(
+        records,
+        None,
+        Vec::new(),
+        period,
+        recent_limit,
+        precomputed_heat,
+    )
 }
 
 /// The heatmap's first day: 53 weeks back, Monday-first, so the grid is whole.

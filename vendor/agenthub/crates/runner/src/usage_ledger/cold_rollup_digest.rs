@@ -16,8 +16,9 @@ use super::digest_agg::{
 };
 use super::*;
 
-/// Computes a full [`LedgerDigest`] by merging hot RAM records with the
-/// pre-aggregated [`ColdRollupSnapshot`] in a single O(|hot| + |cold_buckets|) pass.
+/// Computes a full [`LedgerDigest`] by folding hot RAM records and, when
+/// provided, merging pre-aggregated [`ColdRollupSnapshot`] buckets and session
+/// slices in a single O(|hot| + |cold_buckets|) pass.
 pub(crate) fn digest_with_cold_rollup(
     hot_records: &[LedgerRecord],
     cold: Option<&ColdRollupSnapshot>,
@@ -97,7 +98,7 @@ pub(crate) fn digest_with_cold_rollup(
 
         sessions
             .entry(record.session.as_ref())
-            .or_insert_with(|| SessionAgg::new_cold(record.session.as_ref(), record.t))
+            .or_insert_with(|| SessionAgg::new(record.session.as_ref(), record.t))
             .observe(record, failed);
     }
 
@@ -134,7 +135,7 @@ pub(crate) fn digest_with_cold_rollup(
             }
             sessions
                 .entry(s.session.as_ref())
-                .or_insert_with(|| SessionAgg::new_cold(s.session.as_ref(), s.first_t))
+                .or_insert_with(|| SessionAgg::new(s.session.as_ref(), s.first_t))
                 .observe_cold(s);
         }
     }
@@ -217,6 +218,10 @@ pub(crate) fn collect_hot_only_records() -> (Vec<LedgerRecord>, HashSet<PathBuf>
         }
         if is_builtin_magpie_enabled() {
             for (_, recs) in guard.magpie_gateway.values() {
+                gateway_candidates.extend(recs.iter().cloned());
+            }
+        } else if magpie_usage_source() == MagpieUsageSource::Plugin {
+            for recs in guard.plugin_usage.values() {
                 gateway_candidates.extend(recs.iter().cloned());
             }
         }

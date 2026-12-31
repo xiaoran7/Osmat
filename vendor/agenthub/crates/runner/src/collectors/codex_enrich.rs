@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{OnceLock, RwLock},
+    sync::{Arc, OnceLock, RwLock},
     time::{Duration, SystemTime},
 };
 
@@ -47,13 +47,15 @@ pub(crate) struct CodexEnrichmentRow {
     pub subagent_kind: Option<String>,
 }
 
+type EnrichmentIndex = Arc<HashMap<String, CodexEnrichmentRow>>;
+
 struct CachedCodexIndex {
     db_path: PathBuf,
     db_len: u64,
     db_mtime: Option<SystemTime>,
     wal_len: u64,
     wal_mtime: Option<SystemTime>,
-    rows: HashMap<String, CodexEnrichmentRow>,
+    rows: EnrichmentIndex,
 }
 
 fn enrichment_cache() -> &'static RwLock<Option<CachedCodexIndex>> {
@@ -62,10 +64,14 @@ fn enrichment_cache() -> &'static RwLock<Option<CachedCodexIndex>> {
 }
 
 pub fn clear_codex_enrichment_cache() {
+    clear_enrichment_rows();
+    clear_codex_rollout_caches();
+}
+
+pub(super) fn clear_enrichment_rows() {
     if let Ok(mut g) = enrichment_cache().write() {
         *g = None;
     }
-    clear_codex_rollout_caches();
 }
 
 /// Strips Windows extended-length verbatim path prefixes (`\\?\` or `//?/`).
@@ -161,9 +167,7 @@ pub fn parse_codex_subagent_meta(
     Some((pid, depth, kind))
 }
 
-pub(crate) fn load_codex_enrichment_from_db(
-    database: &Path,
-) -> HashMap<String, CodexEnrichmentRow> {
+pub(crate) fn load_codex_enrichment_from_db(database: &Path) -> EnrichmentIndex {
     let db_meta = fs::metadata(database).ok();
     let db_len = db_meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let db_mtime = db_meta.and_then(|m| m.modified().ok());
@@ -186,14 +190,14 @@ pub(crate) fn load_codex_enrichment_from_db(
         && c.wal_len == wal_len
         && c.wal_mtime == wal_mtime
     {
-        return c.rows.clone();
+        return Arc::clone(&c.rows);
     }
 
     let Ok(conn) = Connection::open_with_flags(
         database,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
-        return HashMap::new();
+        return EnrichmentIndex::default();
     };
     let _ = conn.busy_timeout(Duration::from_millis(500));
     let Ok(columns) = conn
@@ -203,10 +207,10 @@ pub(crate) fn load_codex_enrichment_from_db(
                 .collect::<Result<HashSet<_>, _>>()
         })
     else {
-        return HashMap::new();
+        return EnrichmentIndex::default();
     };
     if !columns.contains("id") {
-        return HashMap::new();
+        return EnrichmentIndex::default();
     }
 
     let cwd_expr = optional_column(&columns, &["cwd"]);
@@ -259,7 +263,7 @@ pub(crate) fn load_codex_enrichment_from_db(
          ORDER BY COALESCE({recency_ms}, {updated_ms}, {created_ms}, 0) DESC LIMIT 5000"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
-        return HashMap::new();
+        return EnrichmentIndex::default();
     };
 
     let Ok(iter) = stmt.query_map([], |row| {
@@ -281,13 +285,13 @@ pub(crate) fn load_codex_enrichment_from_db(
             row.get::<_, i64>(14).unwrap_or(0) != 0,
         ))
     }) else {
-        return HashMap::new();
+        return EnrichmentIndex::default();
     };
 
     let mut out = HashMap::new();
     for row_res in iter {
         let Ok(r) = row_res else {
-            return HashMap::new();
+            return EnrichmentIndex::default();
         };
         let (
             id,
@@ -438,6 +442,7 @@ pub(crate) fn load_codex_enrichment_from_db(
     }
 
     super::codex_rollout::catalog_cache::flush();
+    let out = Arc::new(out);
     if let Ok(mut guard) = enrichment_cache().write() {
         *guard = Some(CachedCodexIndex {
             db_path: database.to_path_buf(),
@@ -445,7 +450,7 @@ pub(crate) fn load_codex_enrichment_from_db(
             db_mtime,
             wal_len,
             wal_mtime,
-            rows: out.clone(),
+            rows: Arc::clone(&out),
         });
     }
     out
@@ -468,10 +473,10 @@ pub(crate) fn enrich_codex_thread_items_with_index(
     index: &HashMap<String, CodexEnrichmentRow>,
 ) {
     // Collect known Codex thread IDs (both in `items` and in `index`)
-    let mut known_ids: HashSet<String> = index.keys().cloned().collect();
+    let mut known_ids: HashSet<&str> = index.keys().map(String::as_str).collect();
     for item in items.iter() {
         if let Some(id) = item.get("id").and_then(Value::as_str) {
-            known_ids.insert(id.to_owned());
+            known_ids.insert(id);
         }
     }
 
@@ -482,7 +487,7 @@ pub(crate) fn enrich_codex_thread_items_with_index(
     for (sid, row) in index {
         if let Some(ref pid) = row.parent_id
             && pid != sid
-            && known_ids.contains(pid)
+            && known_ids.contains(pid.as_str())
         {
             let mut root_id = pid.clone();
             let mut hops = 0_u8;
@@ -490,7 +495,7 @@ pub(crate) fn enrich_codex_thread_items_with_index(
                 if let Some(p_row) = index.get(&root_id)
                     && let Some(ref gp) = p_row.parent_id
                     && gp != &root_id
-                    && known_ids.contains(gp)
+                    && known_ids.contains(gp.as_str())
                 {
                     root_id = gp.clone();
                     hops += 1;
@@ -558,7 +563,7 @@ pub(crate) fn enrich_codex_thread_items_with_index(
             item.get("agentNickname").and_then(Value::as_str),
             item.get("agentRole").and_then(Value::as_str),
         ) && pid != id
-            && known_ids.contains(&pid)
+            && known_ids.contains(pid.as_str())
         {
             child_subagent_ids.insert(id.to_owned());
             let raw_ts = item

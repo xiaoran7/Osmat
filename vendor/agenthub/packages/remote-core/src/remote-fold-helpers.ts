@@ -379,6 +379,15 @@ const pendingApprovalFolds = new Map<
   ResumableFold<Map<string, RemotePendingApproval>>
 >();
 
+function isAcceptedDetachReceipt(envelope: RemoteEvent): boolean {
+  return (
+    envelope.payload.type === "receipt" &&
+    envelope.payload.receipt_replay !== true &&
+    envelope.payload.receipt?.status === "accepted" &&
+    envelope.payload.receipt?.result?.detached === true
+  );
+}
+
 function reducePendingApprovals(
   hubSessionId: string,
 ): (state: Map<string, RemotePendingApproval>, envelope: RemoteEvent) => void {
@@ -416,7 +425,15 @@ function reducePendingApprovals(
     }
     if (
       native?.kind === "turn/completed" &&
-      native.binding?.hub_session_id === hubSessionId
+      (native.binding?.hub_session_id ??
+        native.hub_session_id ??
+        envelope.hub_session_id) === hubSessionId
+    ) {
+      pending.clear();
+    }
+    if (
+      isAcceptedDetachReceipt(envelope) &&
+      (receipt?.hub_session_id ?? envelope.hub_session_id) === hubSessionId
     ) {
       pending.clear();
     }
@@ -486,7 +503,15 @@ function reducePendingQuestions(
     }
     if (
       native?.kind === "turn/completed" &&
-      native.binding?.hub_session_id === hubSessionId
+      (native.binding?.hub_session_id ??
+        native.hub_session_id ??
+        envelope.hub_session_id) === hubSessionId
+    ) {
+      pending.clear();
+    }
+    if (
+      isAcceptedDetachReceipt(envelope) &&
+      (receipt?.hub_session_id ?? envelope.hub_session_id) === hubSessionId
     ) {
       pending.clear();
     }
@@ -519,6 +544,7 @@ export function trimSupersededEvents(events: RemoteEvent[]): RemoteEvent[] {
       payload.type === "receipt" &&
       payload.receipt?.status === "accepted" &&
       payload.receipt?.result?.response_sent === true;
+    const acceptedDetachReceipt = isAcceptedDetachReceipt(events[index]!);
     if (
       REPLACEABLE_PAYLOAD_TYPES.has(String(payload.type)) ||
       kind === "approval_requested" ||
@@ -526,7 +552,8 @@ export function trimSupersededEvents(events: RemoteEvent[]): RemoteEvent[] {
       kind === "question_requested" ||
       kind === "question_resolved" ||
       kind === "turn/completed" ||
-      acceptedResponseReceipt
+      acceptedResponseReceipt ||
+      acceptedDetachReceipt
     ) {
       keep.add(index);
     }
