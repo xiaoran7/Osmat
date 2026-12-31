@@ -72,6 +72,12 @@ export const STORE_TOAST_MESSAGES_EN = {
   toastSkillDeleteFailed: 'Failed to delete skill',
   toastSkillDeleted: 'Custom skill deleted',
 
+  // Hook mutations
+  toastHookCreated: (name: string) => `Created hook ${name}`,
+  toastHookDeleted: 'Hook deleted',
+  toastHookTrusted: 'Workspace hook script trusted',
+  toastHookUntrusted: 'Workspace hook trust revoked',
+
   // Workspace selection
   toastWorkspaceCleared: 'Switched to no workspace',
   toastWorkspaceUnavailable: 'Directory is unavailable',

@@ -6,7 +6,7 @@
  *   toggles, script creation/editing, and deletion with inline confirmation.
  * Author: Tanner
  */
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AGENT_HOOK_EVENT_NAMES,
   type AgentHookEventName,
@@ -27,7 +27,7 @@ import {
   IconTerminal,
 } from './Icons';
 import { InlineConfirmDelete } from './InlineConfirmDelete';
-import { HelpTip, ModernSwitch, registerOverlayBackHandler } from './Primitives';
+import { HelpTip, InlineErrorBanner, ModernSwitch, registerOverlayBackHandler } from './Primitives';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 export interface HooksHubTabProps {
@@ -81,11 +81,14 @@ export function HooksHubTab({ store, isEn }: HooksHubTabProps) {
   const summary = store.hooksSummary ?? EMPTY_HOOKS_SUMMARY;
   const hooks = summary.hooks;
   const hasWorkspace = Boolean(store.selectedWorkspacePath?.trim());
-  const canMutate = store.connectionMode === 'server-hub' && Boolean(store.createHook);
+  const isServerHub = store.connectionMode === 'server-hub';
+  const canMutate = isServerHub && Boolean(store.createHook);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [loadingHooks, setLoadingHooks] = useState(false);
 
   const [newScope, setNewScope] = useState<HookScope>(hasWorkspace ? 'workspace' : 'global');
   const [newEvent, setNewEvent] = useState<AgentHookEventName>('PreToolUse');
@@ -105,16 +108,50 @@ export function HooksHubTab({ store, isEn }: HooksHubTabProps) {
   const scopeKey = `${store.connectionMode}\0${store.selectedWorkspacePath?.trim() ?? ''}\0${store.gatewayBaseUrl ?? ''}`;
   const scopeKeyRef = useRef(scopeKey);
   scopeKeyRef.current = scopeKey;
+  const loadSeqRef = useRef(0);
+  const isEnRef = useRef(isEn);
+  isEnRef.current = isEn;
 
-  useEffect(() => {
-    void store.refreshHooks?.();
-  }, [store.refreshHooks, store.selectedWorkspacePath, store.connectionMode, store.gatewayBaseUrl]);
+  const runRefreshHooks = useCallback(async () => {
+    if (store.connectionMode !== 'server-hub' || !store.refreshHooks) {
+      loadSeqRef.current += 1;
+      setLoadingHooks(false);
+      setLoadError('');
+      return;
+    }
+    const startedScope = scopeKeyRef.current;
+    const seq = ++loadSeqRef.current;
+    setLoadingHooks(true);
+    try {
+      const res = await store.refreshHooks();
+      if (scopeKeyRef.current !== startedScope || loadSeqRef.current !== seq) return;
+      if (res && !res.ok) {
+        setLoadError(res.error || (isEnRef.current ? 'Failed to load lifecycle hooks.' : '加载生命周期钩子失败。'));
+      } else {
+        setLoadError('');
+      }
+    } catch (err) {
+      if (scopeKeyRef.current !== startedScope || loadSeqRef.current !== seq) return;
+      setLoadError(
+        err instanceof Error && err.message.trim()
+          ? err.message
+          : (isEnRef.current ? 'Failed to load lifecycle hooks.' : '加载生命周期钩子失败。'),
+      );
+    } finally {
+      if (scopeKeyRef.current === startedScope && loadSeqRef.current === seq) {
+        setLoadingHooks(false);
+      }
+    }
+  }, [store.connectionMode, store.refreshHooks]);
 
   useEffect(() => {
     if (!hasWorkspace && newScope !== 'global') setNewScope('global');
   }, [hasWorkspace, newScope]);
 
   useEffect(() => {
+    loadSeqRef.current += 1;
+    setLoadError('');
+    setLoadingHooks(false);
     setSelectedId(null);
     setCreating(false);
     setEditing(false);
@@ -128,6 +165,10 @@ export function HooksHubTab({ store, isEn }: HooksHubTabProps) {
     setSubmittingCreate(false);
     setDeleting(false);
   }, [store.selectedWorkspacePath, store.connectionMode, store.gatewayBaseUrl]);
+
+  useEffect(() => {
+    void runRefreshHooks();
+  }, [runRefreshHooks, store.selectedWorkspacePath, store.connectionMode, store.gatewayBaseUrl]);
 
   useEffect(() => {
     setConfirmDelete(false);
@@ -196,6 +237,7 @@ export function HooksHubTab({ store, isEn }: HooksHubTabProps) {
       if (res.ok) {
         setCreating(false);
         setCreateError('');
+        setLoadError('');
       } else {
         setCreateError(res.error || (isEn ? 'Failed to create hook.' : '创建钩子失败。'));
       }
@@ -290,11 +332,14 @@ export function HooksHubTab({ store, isEn }: HooksHubTabProps) {
                 value={newEvent}
                 onChange={(e) => {
                   const next = e.target.value as AgentHookEventName;
-                  const dotIdx = newName.indexOf('.');
-                  const ext = dotIdx === -1 ? '.mjs' : newName.slice(dotIdx);
+                  const prevEvent = newEvent;
                   setNewEvent(next);
-                  setNewName(`${next}${ext}`);
-                  setNewContent(defaultHookTemplate(next));
+                  if (newName === `${prevEvent}.mjs`) {
+                    setNewName(`${next}.mjs`);
+                  }
+                  if (!newContent.trim() || newContent === defaultHookTemplate(prevEvent)) {
+                    setNewContent(defaultHookTemplate(next));
+                  }
                 }}
               >
                 {AGENT_HOOK_EVENT_NAMES.map((ev) => (
@@ -500,110 +545,142 @@ export function HooksHubTab({ store, isEn }: HooksHubTabProps) {
         ) : null}
       </div>
 
-      {grouped.length === 0 ? (
-        <div className="stat-tile" style={{ alignItems: 'center', textAlign: 'center', padding: '24px 16px', gap: 8 }}>
+      {!isServerHub ? (
+        <div className="stat-tile" data-hooks-hub-state="non-server" style={{ alignItems: 'center', textAlign: 'center', padding: '24px 16px', gap: 8 }}>
           <IconTerminal size={20} />
           <strong style={{ fontSize: '0.875rem', fontWeight: 600 }}>
-            {isEn ? 'No lifecycle hooks configured' : '尚未配置生命周期钩子'}
+            {isEn ? 'Connect to Osmat server to manage lifecycle hooks' : '连接本机 Osmat 服务以管理生命周期钩子'}
           </strong>
           <span className="muted-text" style={{ fontSize: '0.8125rem' }}>
             {isEn
-              ? 'Add PreToolUse, PostToolUse, TaskStart, or TaskComplete scripts in ~/.Osmat/hooks/ or .Osmat/hooks/.'
-              : '可在 ~/.Osmat/hooks/ 或 .Osmat/hooks/ 中添加 PreToolUse、PostToolUse、TaskStart 或 TaskComplete 脚本。'}
+              ? 'Lifecycle hooks run on the local Osmat server and are unavailable in browser-only or direct API mode.'
+              : '生命周期钩子由本机 Osmat 服务加载并执行，纯浏览器或直连 API 模式下不可用。'}
           </span>
         </div>
       ) : (
-        <div className="rules-hub-scroll-list">
-          {grouped.map((group) => (
-            <section key={group.key} className="rules-hub-group">
-              <h3 className="rules-hub-group-title">{group.title}</h3>
-              <div className="rules-hub-rows">
-                {group.items.map((hook) => {
-                  const sBadge = scopeBadge(hook.scope, isEn);
-                  const tBadge = trustBadge(hook.trustStatus, isEn);
-                  const needsTrust = hook.scope === 'workspace' && hook.trustStatus !== 'trusted';
-                  return (
-                    <div
-                      key={hook.id}
-                      className="stat-tile"
-                      style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, padding: '10px 12px' }}
-                      data-hook-id={hook.id}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, minWidth: 0 }}>
-                        <button
-                          type="button"
-                          className="rules-hub-row-main"
-                          onClick={() => { setSelectedId(hook.id); setEditing(false); setEditError(''); }}
-                        >
-                          <div className="rules-hub-row-top">
-                            <IconTerminal size={14} />
-                            <strong className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>
-                              {hook.name}
-                            </strong>
-                            <span className={sBadge.className}>{sBadge.label}</span>
-                            {hook.scope === 'workspace' ? <span className={tBadge.className}>{tBadge.label}</span> : null}
-                          </div>
-                          <div className="rules-hub-row-meta" style={{ flexWrap: 'nowrap', minWidth: 0 }}>
-                            <span
-                              className="muted-text mono"
-                              title={hook.relativePath}
-                              style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: '1 1 auto' }}
-                            >
-                              {hook.relativePath}
-                            </span>
-                            <span className="muted-text mono" style={{ flexShrink: 0 }}>{hook.eventName}</span>
-                          </div>
-                        </button>
-                        <div className="rules-hub-row-actions">
-                          <ModernSwitch
-                            checked={hook.enabled}
-                            disabled={!canMutate || togglingId === hook.id}
-                            onChange={(next) => { void handleToggle(hook, next); }}
-                            ariaLabel={isEn ? `Toggle ${hook.name}` : `切换钩子 ${hook.name}`}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-compact btn-subtle"
-                            aria-label={isEn ? `Inspect ${hook.name}` : `查看 ${hook.name}`}
-                            onClick={() => { setSelectedId(hook.id); setEditing(false); setEditError(''); }}
-                          >
-                            <IconChevronRight size={14} />
-                          </button>
-                        </div>
-                      </div>
-                      {canMutate && needsTrust ? (
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                            paddingTop: 8,
-                            borderTop: '1px solid var(--remote-line)',
-                          }}
-                        >
-                          <span className="muted-text mono tabular" style={{ fontSize: '0.75rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            SHA-256: {hook.sha256.slice(0, 12)}
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-compact btn-primary"
-                            style={{ flexShrink: 0 }}
-                            disabled={trustingId === hook.id}
-                            onClick={() => { void handleTrust(hook, true); }}
-                          >
-                            <IconShieldKey size={13} />
-                            <span>{isEn ? 'Approve Trust' : '信任此脚本'}</span>
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
+        <>
+          {loadError ? (
+            <InlineErrorBanner
+              message={loadError}
+              isEn={isEn}
+              retrying={loadingHooks}
+              onRetry={() => { void runRefreshHooks(); }}
+            />
+          ) : null}
+          {grouped.length === 0 ? (
+            loadError ? null : loadingHooks ? (
+              <div className="stat-tile" role="status" data-hooks-hub-state="loading" style={{ alignItems: 'center', textAlign: 'center', padding: '24px 16px', gap: 8 }}>
+                <span className="muted-text" style={{ fontSize: '0.8125rem' }}>
+                  {isEn ? 'Loading lifecycle hooks…' : '正在加载生命周期钩子…'}
+                </span>
               </div>
-            </section>
-          ))}
-        </div>
+            ) : (
+              <div className="stat-tile" data-hooks-hub-state="empty" style={{ alignItems: 'center', textAlign: 'center', padding: '24px 16px', gap: 8 }}>
+                <IconTerminal size={20} />
+                <strong style={{ fontSize: '0.875rem', fontWeight: 600 }}>
+                  {isEn ? 'No lifecycle hooks configured' : '尚未配置生命周期钩子'}
+                </strong>
+                <span className="muted-text" style={{ fontSize: '0.8125rem' }}>
+                  {isEn
+                    ? 'Add PreToolUse, PostToolUse, TaskStart, or TaskComplete scripts in ~/.Osmat/hooks/ or .Osmat/hooks/.'
+                    : '可在 ~/.Osmat/hooks/ 或 .Osmat/hooks/ 中添加 PreToolUse、PostToolUse、TaskStart 或 TaskComplete 脚本。'}
+                </span>
+              </div>
+            )
+          ) : (
+            <div className="rules-hub-scroll-list">
+              {grouped.map((group) => (
+                <section key={group.key} className="rules-hub-group">
+                  <h3 className="rules-hub-group-title">{group.title}</h3>
+                  <div className="rules-hub-rows">
+                    {group.items.map((hook) => {
+                      const sBadge = scopeBadge(hook.scope, isEn);
+                      const tBadge = trustBadge(hook.trustStatus, isEn);
+                      const needsTrust = hook.scope === 'workspace' && hook.trustStatus !== 'trusted';
+                      return (
+                        <div
+                          key={hook.id}
+                          className="stat-tile"
+                          style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8, padding: '10px 12px' }}
+                          data-hook-id={hook.id}
+                        >
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, minWidth: 0 }}>
+                            <button
+                              type="button"
+                              className="rules-hub-row-main"
+                              onClick={() => { setSelectedId(hook.id); setEditing(false); setEditError(''); }}
+                            >
+                              <div className="rules-hub-row-top">
+                                <IconTerminal size={14} />
+                                <strong className="mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '100%' }}>
+                                  {hook.name}
+                                </strong>
+                                <span className={sBadge.className}>{sBadge.label}</span>
+                                {hook.scope === 'workspace' ? <span className={tBadge.className}>{tBadge.label}</span> : null}
+                              </div>
+                              <div className="rules-hub-row-meta" style={{ flexWrap: 'nowrap', minWidth: 0 }}>
+                                <span
+                                  className="muted-text mono"
+                                  title={hook.relativePath}
+                                  style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: '1 1 auto' }}
+                                >
+                                  {hook.relativePath}
+                                </span>
+                                <span className="muted-text mono" style={{ flexShrink: 0 }}>{hook.eventName}</span>
+                              </div>
+                            </button>
+                            <div className="rules-hub-row-actions">
+                              <ModernSwitch
+                                checked={hook.enabled}
+                                disabled={!canMutate || togglingId === hook.id}
+                                onChange={(next) => { void handleToggle(hook, next); }}
+                                ariaLabel={isEn ? `Toggle ${hook.name}` : `切换钩子 ${hook.name}`}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-compact btn-subtle"
+                                aria-label={isEn ? `Inspect ${hook.name}` : `查看 ${hook.name}`}
+                                onClick={() => { setSelectedId(hook.id); setEditing(false); setEditError(''); }}
+                              >
+                                <IconChevronRight size={14} />
+                              </button>
+                            </div>
+                          </div>
+                          {canMutate && needsTrust ? (
+                            <div
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: 8,
+                                paddingTop: 8,
+                                borderTop: '1px solid var(--remote-line)',
+                              }}
+                            >
+                              <span className="muted-text mono tabular" style={{ fontSize: '0.75rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                SHA-256: {hook.sha256.slice(0, 12)}
+                              </span>
+                              <button
+                                type="button"
+                                className="btn btn-compact btn-primary"
+                                style={{ flexShrink: 0 }}
+                                disabled={trustingId === hook.id}
+                                onClick={() => { void handleTrust(hook, true); }}
+                              >
+                                <IconShieldKey size={13} />
+                                <span>{isEn ? 'Approve Trust' : '信任此脚本'}</span>
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </section>
+              ))}
+            </div>
+          )}
+        </>
       )}
     </div>
   );

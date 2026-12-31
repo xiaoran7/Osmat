@@ -13,6 +13,7 @@ import type {
   HookTrustInput,
   HooksSummary,
 } from '@osmat/protocol';
+import { getActiveStoreMessages } from '../i18n/storeToastMessages';
 import type { ConnectionRuntimeMode } from '../types/product';
 import { getBootstrapSwrScopeEpoch, resolveBootstrapSwrScopeKey } from './bootstrapSwrCache';
 import { fetchProductJson, getActiveConnectionInfo, getStoredGatewayBaseUrl, resolveHubApiUrl } from './productApiClient';
@@ -51,17 +52,39 @@ function extractError(res: { data: Record<string, unknown> | null; error?: strin
   return res.error || fallback;
 }
 
-export async function fetchProductHooks(
+interface HooksFetchResult {
+  ok: boolean;
+  summary?: HooksSummary;
+  error?: string;
+}
+
+async function fetchProductHooksResult(
   workspacePath?: string,
   signal?: AbortSignal,
-): Promise<HooksSummary | null> {
-  if (getActiveConnectionInfo().mode !== 'server-hub') return EMPTY_HOOKS_SUMMARY;
+): Promise<HooksFetchResult> {
+  if (getActiveConnectionInfo().mode !== 'server-hub') {
+    return { ok: true, summary: EMPTY_HOOKS_SUMMARY };
+  }
   const query = workspacePath?.trim()
     ? `?workspacePath=${encodeURIComponent(workspacePath.trim())}`
     : '';
   const res = await fetchProductJson(resolveHubApiUrl(`/v1/hooks${query}`), { signal }, 4_000);
-  if (!res.ok) return null;
-  return parseSummary(res.data);
+  if (!res.ok) {
+    return { ok: false, error: extractError(res, 'Failed to load lifecycle hooks.') };
+  }
+  const summary = parseSummary(res.data);
+  if (!summary) {
+    return { ok: false, error: 'Invalid lifecycle hooks response.' };
+  }
+  return { ok: true, summary };
+}
+
+export async function fetchProductHooks(
+  workspacePath?: string,
+  signal?: AbortSignal,
+): Promise<HooksSummary | null> {
+  const res = await fetchProductHooksResult(workspacePath, signal);
+  return res.ok ? (res.summary ?? EMPTY_HOOKS_SUMMARY) : null;
 }
 
 export async function createProductHook(
@@ -203,16 +226,22 @@ export function useProductHooksState(params: {
     return scopeVersionRef.current;
   }, [readScopeKey]);
 
-  const refreshHooks = useCallback(async (signal?: AbortSignal) => {
+  const refreshHooks = useCallback(async (signal?: AbortSignal): Promise<{ ok: boolean; error?: string }> => {
     const capturedScope = syncScopeVersion();
     if (getActiveConnectionInfo().mode !== 'server-hub' || connectionModeRef.current !== 'server-hub') {
       if (syncScopeVersion() === capturedScope) setHooksSummary(EMPTY_HOOKS_SUMMARY);
-      return;
+      return { ok: true };
     }
     const seq = ++syncSeqRef.current;
-    const next = await fetchProductHooks(wsPathRef.current.trim() || undefined, signal);
-    if (seq !== syncSeqRef.current || signal?.aborted || syncScopeVersion() !== capturedScope || !next) return;
-    setHooksSummary(next);
+    const res = await fetchProductHooksResult(wsPathRef.current.trim() || undefined, signal);
+    if (seq !== syncSeqRef.current || signal?.aborted || syncScopeVersion() !== capturedScope) {
+      return { ok: true };
+    }
+    if (!res.ok || !res.summary) {
+      return { ok: false, error: res.error || 'Failed to load lifecycle hooks.' };
+    }
+    setHooksSummary(res.summary);
+    return { ok: true };
   }, [syncScopeVersion]);
 
   useEffect(() => {
@@ -250,7 +279,7 @@ export function useProductHooksState(params: {
     if (syncScopeVersion() !== capturedScope) return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     if (res.summary) applySummary(res.summary, capturedScope);
     if (!res.ok) return { ok: false, error: res.error };
-    pushToast(`已创建钩子 ${res.hook?.name ?? input.name ?? input.eventName}`);
+    pushToast(getActiveStoreMessages().toastHookCreated(res.hook?.name ?? input.name ?? input.eventName));
     return { ok: true };
   }, [applySummary, pushToast, syncScopeVersion]);
 
@@ -269,7 +298,7 @@ export function useProductHooksState(params: {
     if (syncScopeVersion() !== capturedScope) return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     if (res.summary) applySummary(res.summary, capturedScope);
     if (!res.ok) return { ok: false, error: res.error };
-    pushToast('已删除钩子');
+    pushToast(getActiveStoreMessages().toastHookDeleted);
     return { ok: true };
   }, [applySummary, pushToast, syncScopeVersion]);
 
@@ -279,7 +308,8 @@ export function useProductHooksState(params: {
     if (syncScopeVersion() !== capturedScope) return { ok: res.ok, ...(res.error ? { error: res.error } : {}) };
     if (res.summary) applySummary(res.summary, capturedScope);
     if (!res.ok) return { ok: false, error: res.error };
-    pushToast(input.approved ? '已信任该工作区钩子脚本' : '已撤销该工作区钩子信任');
+    const msgs = getActiveStoreMessages();
+    pushToast(input.approved ? msgs.toastHookTrusted : msgs.toastHookUntrusted);
     return { ok: true };
   }, [applySummary, pushToast, syncScopeVersion]);
 
