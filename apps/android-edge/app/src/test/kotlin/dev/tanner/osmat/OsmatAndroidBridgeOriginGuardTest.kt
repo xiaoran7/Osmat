@@ -150,11 +150,12 @@ class OsmatAndroidBridgeOriginGuardTest {
         bridge.setFloatingSessionKey("attacker-float")
         bridge.setOverlayAppearance(true, "#000000", "#ffffff")
         bridge.setTaskAlerts(false, false, false)
+        bridge.setTaskErrorAlerts(false)
 
         assertEquals("initial-active", OsmatNotificationHelper.activeSessionKey)
         assertEquals(savedVisibleSessionKey, OsmatNotificationHelper.visibleSessionKey)
         assertEquals("initial-float", activity.floatingSessionKey)
-        assertTrue(originChecks >= 53)
+        assertTrue(originChecks >= 54)
     }
 
     @Test

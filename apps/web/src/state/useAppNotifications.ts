@@ -308,8 +308,10 @@ export function useAppNotifications(params: {
   const trackedWork = useRef(new Map<string, TrackedWork>());
   const finishedWithNativeNotifyRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    androidWorkBridge()?.setTaskAlerts?.(notifications.enabled !== false, notifications.notifyReplies, notifications.notifyApprovals);
-  }, [notifications.enabled, notifications.notifyReplies, notifications.notifyApprovals]);
+    const bridge = androidWorkBridge();
+    bridge?.setTaskAlerts?.(notifications.enabled !== false, notifications.notifyReplies, notifications.notifyApprovals);
+    bridge?.setTaskErrorAlerts?.(notifications.notifyErrors !== false);
+  }, [notifications.enabled, notifications.notifyReplies, notifications.notifyApprovals, notifications.notifyErrors]);
 
   useEffect(() => {
     androidWorkBridge()?.setOverlayToolActivity?.(showToolActivity);

@@ -669,7 +669,7 @@ internal object AgentHubFcmPayloadHandler {
             is ParsedAction.Post -> {
                 if (isCanceledTombstone(action.kind, action.targetId, sessionKey = action.sessionKey, turnId = turnId)) return false
                 val allowed = when (type) {
-                    "reply", "desktop_idle", "error" -> OsmatNotificationHelper.shouldNotifyTask(context)
+                    "reply", "desktop_idle", "error" -> OsmatNotificationHelper.shouldNotifyTask(context, error = type == "error")
                     "approval", "question" -> OsmatNotificationHelper.shouldNotifyTask(context, approval = true)
                     else -> (type == "test" || (if (action.sessionKey != null) !OsmatNotificationHelper.isSessionInForeground(action.sessionKey) else !OsmatNotificationHelper.isForegroundVisible)) &&
                         OsmatNotificationHelper.isAlertsEnabled(context) && OsmatNotificationHelper.isNotificationPermissionGranted(context)

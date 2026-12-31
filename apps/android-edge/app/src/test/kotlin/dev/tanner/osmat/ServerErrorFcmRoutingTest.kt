@@ -18,9 +18,9 @@ class ServerErrorFcmRoutingTest {
     }
 
     @Test
-    fun `server error payload honors notifyReplies=false while notifying overlay and recording completion dedup`() {
+    fun `server error payload honors notifyErrors=false while notifying overlay and recording completion dedup`() {
         val ctx = TestPrefsContext(TestInMemoryPrefs())
-        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = false, approvals = true)
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true, errors = false)
         val finished = mutableListOf<Triple<String, String, Long>>()
         var deliveredCount = 0
 
@@ -47,6 +47,103 @@ class ServerErrorFcmRoutingTest {
         assertEquals(0, deliveredCount)
         assertEquals(listOf(Triple("sess_srv_err_1", "run_err_1", 1_700_000_000_000L)), finished)
         assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion("sess_srv_err_1", "run_err_1"))
+    }
+
+    @Test
+    fun `server error payload delivers when notifyReplies=false and notifyErrors=true`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = false, approvals = true, errors = true)
+        var deliveredCount = 0
+
+        val handled = AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf(
+                "type" to "error",
+                "channelId" to OsmatNotificationHelper.ALERT_CHANNEL_ID,
+                "sessionId" to "sess_srv_err_only",
+                "turn_id" to "run_err_only",
+                "event_id" to "osmat:error:sess_srv_err_only:run_err_only",
+                "title" to "Osmat · 构建任务 执行异常",
+                "body" to "Tool execution failed",
+            ),
+            sentAtMs = 1_700_000_000_500L,
+            deliverNotification = { _, _, _, _, _, _, _ ->
+                deliveredCount++
+                true
+            },
+        )
+
+        assertTrue(handled)
+        assertEquals(1, deliveredCount)
+    }
+
+    @Test
+    fun `shouldNotifyTask gates error alerts independently from reply alerts with default true`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        assertTrue(OsmatNotificationHelper.shouldNotifyTask(ctx, error = true))
+
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = false, approvals = true)
+        OsmatNotificationHelper.setTaskErrorAlerts(ctx, true)
+        assertFalse(OsmatNotificationHelper.shouldNotifyTask(ctx))
+        assertTrue(OsmatNotificationHelper.shouldNotifyTask(ctx, error = true))
+
+        OsmatNotificationHelper.setTaskErrorAlerts(ctx, false)
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true)
+        assertTrue(OsmatNotificationHelper.shouldNotifyTask(ctx))
+        assertFalse(OsmatNotificationHelper.shouldNotifyTask(ctx, error = true))
+
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = false, replies = true, approvals = true, errors = true)
+        assertFalse(OsmatNotificationHelper.shouldNotifyTask(ctx, error = true))
+    }
+
+    @Test
+    fun `muted remote error payload cancels active interventions and records completion dedup`() {
+        val ctx = TestPrefsContext(TestInMemoryPrefs())
+        OsmatNotificationHelper.setTaskAlerts(ctx, enabled = true, replies = true, approvals = true, errors = false)
+        val interventionNotifId = AgentHubFcmPayloadHandler.approvalNotificationId(
+            "ap-err-clean",
+            "ah:pc-1::hub-err-clean",
+            "turn-err-clean",
+        )
+        val activeEntry = AgentHubFcmPayloadHandler.ActiveNotificationEntry(
+            id = interventionNotifId,
+            tag = null,
+            sessionId = "ah:pc-1::hub-err-clean",
+            isIntervention = true,
+            turnId = "turn-err-clean",
+            approvalId = "ap-err-clean",
+        )
+
+        val finished = mutableListOf<Pair<String, String>>()
+        val canceledIds = mutableListOf<Int>()
+        var deliveredCount = 0
+        val handled = AgentHubFcmPayloadHandler.handleIncoming(
+            context = ctx,
+            data = mapOf(
+                "type" to "error",
+                "runner_id" to "pc-1",
+                "hub_session_id" to "hub-err-clean",
+                "turn_id" to "turn-err-clean",
+                "body" to "Build failed",
+            ),
+            sentAtMs = 1_700_000_010_000L,
+            onRemotePushFinished = { key, turn, _ -> finished.add(key to turn) },
+            deliverNotification = { _, _, _, _, _, _, _ ->
+                deliveredCount++
+                true
+            },
+            activeNotifications = { listOf(activeEntry) },
+            cancelNotification = { _, id ->
+                canceledIds.add(id)
+                true
+            },
+        )
+
+        assertFalse(handled)
+        assertEquals(0, deliveredCount)
+        assertEquals(listOf("ah:pc-1::hub-err-clean" to "turn-err-clean"), finished)
+        assertEquals(listOf(interventionNotifId), canceledIds)
+        assertTrue(AgentHubFcmPayloadHandler.duplicateCompletion("ah:pc-1::hub-err-clean", "turn-err-clean"))
     }
 
     @Test

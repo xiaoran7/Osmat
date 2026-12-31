@@ -124,6 +124,7 @@ internal object OsmatNotificationHelper {
     private const val KEY_ALERTS_ENABLED = "alerts_master_enabled"
     private const val KEY_REPLIES = "notify_replies"
     private const val KEY_APPROVALS = "notify_approvals"
+    private const val KEY_ERRORS = "notify_errors"
     private const val KEY_AUTO_BATTERY_PROMPTED_V1 = "auto_battery_prompted_v1"
     private const val KEY_OEM_FLOAT_CONFIRMED_V3 = "oem_float_confirmed_v3"
     const val OSMA_ACCENT_COLOR = 0xFFD99A3B.toInt()
@@ -192,11 +193,24 @@ internal object OsmatNotificationHelper {
             .getBoolean(KEY_ALERTS_ENABLED, true)
     }.getOrDefault(true)
 
-    fun setTaskAlerts(context: Context, enabled: Boolean, replies: Boolean, approvals: Boolean) {
+    fun setTaskAlerts(
+        context: Context,
+        enabled: Boolean,
+        replies: Boolean,
+        approvals: Boolean,
+        errors: Boolean? = null,
+    ) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_ALERTS_ENABLED, enabled)
             .putBoolean(KEY_REPLIES, replies)
             .putBoolean(KEY_APPROVALS, approvals)
+            .apply { if (errors != null) putBoolean(KEY_ERRORS, errors) }
+            .apply()
+    }
+
+    fun setTaskErrorAlerts(context: Context, errors: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_ERRORS, errors)
             .apply()
     }
 
@@ -223,11 +237,16 @@ internal object OsmatNotificationHelper {
         if (key.isNotEmpty() && taskInForeground) cancelSessionNotifications(context, key)
     }
 
-    fun shouldNotifyTask(context: Context, approval: Boolean = false): Boolean =
-        isAlertsEnabled(context) &&
-            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .getBoolean(if (approval) KEY_APPROVALS else KEY_REPLIES, true) &&
+    fun shouldNotifyTask(context: Context, approval: Boolean = false, error: Boolean = false): Boolean {
+        val key = when {
+            approval -> KEY_APPROVALS
+            error -> KEY_ERRORS
+            else -> KEY_REPLIES
+        }
+        return isAlertsEnabled(context) &&
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).getBoolean(key, true) &&
             isNotificationPermissionGranted(context)
+    }
 
     fun setAlertsEnabled(context: Context, enabled: Boolean): Boolean {
         runCatching {
