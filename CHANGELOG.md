@@ -19,6 +19,7 @@
 - 修复生命周期钩子管理页（`HooksHubTab`）切换事件清空自定义草稿、变更提示硬编码中文以及加载失败/非本机服务态与空列表混淆的问题：切换事件仅在文件名和脚本仍为原事件默认值（或脚本为空）时才替换模板；新增 `toastHookCreated` / `toastHookDeleted` / `toastHookTrusted` / `toastHookUntrusted` 中英文提示词条；`refreshHooks` 返回结构化 `{ ok, error }` 并在面板按作用域区分非服务提示、带重试按钮的 `InlineErrorBanner` 与空列表态。
 - 修复服务端运行时路由忽略会话已持久化 `permissionPolicy` 的问题：`POST /v1/prompt/compile` 与 `POST /v1/runs/stream` 在请求未显式传入 `permissionPolicy` 时回退到会话保存的 `permissionPolicy`，流式新建会话与常规更新（`persistModel !== false`）同步持久化显式 `permissionPolicy`，并保留单次请求覆盖与 `PATCH /v1/sessions/:id` 传 `null` 清空回退的行为。
 - 优化 Hub SQLite 冷启动性能：`ProductSqliteEngine` 改为按需惰性预编译语句与 FTS 写入器（仅在冷启动时编译实际执行的读语句，并在损坏隔离重试与关闭时清空缓存），移除全量会话启动读取 `SELECT * FROM sessions` 中多余的临时 B-tree 排序（由 `ProductStore` 侧 `sortedSessionMeta` 统一排序），并将 `rowToSessionMeta` 与 `summaryRowToSession` 的条件对象展开改为直接字段赋值以消除逐行临时对象分配。
+- 修复 `user_version = 0` 的已有数据 SQLite 库（如历史未设版本号或 `sqlite3 .dump` 恢复库）在升级至 v14 时跳过 FTS5 全文索引重建与 `has_branches` 回填的问题：在 `initProductSqliteSchema` 事务内先建核心表并探测 `sessions` / `session_entries` 存量数据，按需清理陈旧映射表后重建 `session_fts` 并回填分支标记，同时保持空库新建与 v14 快速路径不变。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。

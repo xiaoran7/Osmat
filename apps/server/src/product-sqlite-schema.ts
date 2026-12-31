@@ -364,12 +364,17 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
 
   db.exec('BEGIN IMMEDIATE');
   try {
-    const needsFtsRebuild = userVer > 0 && (userVer < PRODUCT_SQLITE_SCHEMA_VERSION || !hasSessionFtsMap);
+    db.exec(PRODUCT_SQLITE_CORE_DDL_SQL);
+    const hasExistingData = userVer === 0 && Boolean(
+      db.prepare('SELECT 1 FROM sessions LIMIT 1').get() ||
+      db.prepare('SELECT 1 FROM session_entries LIMIT 1').get(),
+    );
+    const needsFtsRebuild =
+      (userVer > 0 || hasExistingData) && (userVer < PRODUCT_SQLITE_SCHEMA_VERSION || !hasSessionFtsMap);
     if (needsFtsRebuild) {
       db.exec('DROP TABLE IF EXISTS session_fts;');
     }
 
-    db.exec(PRODUCT_SQLITE_CORE_DDL_SQL);
     const checkpointColumns = new Set(
       db.prepare('PRAGMA table_info(checkpoints)').all().map((column) => String(column.name)),
     );
@@ -387,7 +392,7 @@ export function initProductSqliteSchema(db: SqliteDatabaseLike): 'unicode61' | '
     if (!sessionColumns.has('assistant_id')) db.exec('ALTER TABLE sessions ADD COLUMN assistant_id TEXT');
     if (!sessionColumns.has('assistant_instruction')) db.exec('ALTER TABLE sessions ADD COLUMN assistant_instruction TEXT');
     if (!sessionColumns.has('has_branches')) db.exec('ALTER TABLE sessions ADD COLUMN has_branches INTEGER NOT NULL DEFAULT 1');
-    if (userVer > 0 && userVer < 13) backfillSessionHasBranches(db);
+    if ((userVer > 0 && userVer < 13) || (userVer === 0 && hasExistingData)) backfillSessionHasBranches(db);
 
     const legacy = db.prepare("SELECT v FROM kv_store WHERE k = 'session_ext_map'").get();
     if (legacy) {
