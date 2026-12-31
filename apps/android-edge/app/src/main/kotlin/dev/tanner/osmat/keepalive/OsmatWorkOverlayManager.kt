@@ -81,7 +81,7 @@ object OsmatWorkOverlayManager {
         onChange = { updateHandle() },
         onFinish = { work ->
             appContext?.let { ctx ->
-                if (OsmatNotificationHelper.shouldNotifyTask(ctx) &&
+                if (OsmatNotificationHelper.shouldNotifyTask(ctx, error = work.failed) &&
                     !AgentHubFcmPayloadHandler.duplicateCompletion(work.key, work.turnId)) {
                     OsmatNotificationHelper.postAlertNotification(
                         ctx, work.title.ifBlank { ctx.getString(R.string.work_remote) },
@@ -663,7 +663,7 @@ object OsmatWorkOverlayManager {
                 localRuns.remove(runId)
                 val ctx = appContext
                 if (ctx != null && obj?.get("code")?.jsonPrimitive?.contentOrNull != "RUN_ABORTED" &&
-                    OsmatNotificationHelper.shouldNotifyTask(ctx)) {
+                    OsmatNotificationHelper.shouldNotifyTask(ctx, error = next.phase == RunPhase.FAILED)) {
                     val preview = obj?.get("text")?.jsonPrimitive?.contentOrNull.orEmpty()
                         .replace(Regex("\\s+"), " ").trim().take(120)
                     val failed = next.phase == RunPhase.FAILED

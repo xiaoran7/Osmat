@@ -471,6 +471,12 @@ class OsmatAndroidBridge(
     }
 
     @JavascriptInterface
+    fun setTaskErrorAlerts(errors: Boolean) {
+        if (!requireTrustedBridgeOrigin()) return
+        OsmatNotificationHelper.setTaskErrorAlerts(appContext, errors)
+    }
+
+    @JavascriptInterface
     fun consumePendingDeepLinkSession(): String {
         if (!requireTrustedBridgeOrigin()) return ""
         return activity.consumePendingDeepLinkSession()

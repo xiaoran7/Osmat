@@ -767,4 +767,33 @@ describe('useAppNotifications WebView alert gating', () => {
     }));
     expect(postAlertNotification).not.toHaveBeenCalled();
   });
+
+  it('syncs notifyErrors via optional setTaskErrorAlerts on mount and transitions while staying safe on older APKs', () => {
+    const setTaskAlerts = vi.fn();
+    const setTaskErrorAlerts = vi.fn();
+    vi.stubGlobal('window', {
+      OsmatAndroidBridge: { isAppInForeground: () => false, postAlertNotification: vi.fn(() => true), setTaskAlerts, setTaskErrorAlerts },
+    });
+    renderNotificationsHook(makeBaseParams({ connectionMode: 'android-standalone', notifications: { notifyReplies: true, notifyErrors: true } }));
+    expect(setTaskAlerts).toHaveBeenLastCalledWith(true, true, true);
+    expect(setTaskErrorAlerts).toHaveBeenLastCalledWith(true);
+
+    renderNotificationsHook(makeBaseParams({ connectionMode: 'android-standalone', notifications: { notifyReplies: false, notifyErrors: true } }));
+    expect(setTaskAlerts).toHaveBeenLastCalledWith(true, false, true);
+    expect(setTaskErrorAlerts).toHaveBeenLastCalledWith(true);
+
+    renderNotificationsHook(makeBaseParams({ connectionMode: 'android-standalone', notifications: { notifyReplies: true, notifyErrors: false } }));
+    expect(setTaskAlerts).toHaveBeenLastCalledWith(true, true, true);
+    expect(setTaskErrorAlerts).toHaveBeenLastCalledWith(false);
+
+    setTaskErrorAlerts.mockClear();
+    renderNotificationsHook(makeBaseParams({ connectionMode: 'android-standalone', notifications: { notifyReplies: true, notifyErrors: true } }));
+    expect(setTaskErrorAlerts).toHaveBeenCalledTimes(1);
+    expect(setTaskErrorAlerts).toHaveBeenLastCalledWith(true);
+
+    const legacySetTaskAlerts = vi.fn();
+    vi.stubGlobal('window', { OsmatAndroidBridge: { isAppInForeground: () => false, setTaskAlerts: legacySetTaskAlerts } });
+    expect(() => renderNotificationsHook(makeBaseParams({ connectionMode: 'android-standalone', notifications: { notifyErrors: false } }))).not.toThrow();
+    expect(legacySetTaskAlerts).toHaveBeenCalledWith(true, true, true);
+  });
 });
