@@ -274,13 +274,7 @@ export class LocalOsmatRunnerDirectClient {
     let cacheGen = epoch.snapGeneration;
     const run = loadLocalSessionSnapshot({
       status,
-      fetchSessionResponses: async (port) => {
-        const [statusRes, snapRes] = await Promise.all([
-          this.requestLocalApi(port, 'GET', '/api/status', undefined, 2_000),
-          this.requestLocalApi(port, 'GET', '/api/snapshot', undefined, 2_500),
-        ]);
-        return { statusRes, snapRes };
-      },
+      fetchSessionResponses: current => this.readSessionResponses(current, epoch),
       getVerifiedStatus: (force) => this.getVerifiedLocalRunnerStatus(force, epoch),
       onMismatchBeforeReconcile: () => {
         const isCurrent = epoch === this.epoch && cacheGen === epoch.snapGeneration;
@@ -301,14 +295,35 @@ export class LocalOsmatRunnerDirectClient {
     return run;
   }
 
-  private async fetchLiveCatalogResponses(port: number, purpose: 'catalog' | 'takeover') {
-    const [statusRes, snapRes, discoverRes, modelsRes] = await Promise.all([
+  private readSessionResponses(status: VerifiedLocalRunnerStatus, epoch?: LocalRunnerAccountEpoch) {
+    const identity = buildLocalRunnerIdentity(status);
+    const pending = epoch?.sessionRead;
+    if (pending && pending.generation === epoch?.snapGeneration && matchesLocalRunnerIdentity(pending.identity, identity)) {
+      return pending.promise;
+    }
+    const { port } = status;
+    const promise = Promise.all([
       this.requestLocalApi(port, 'GET', '/api/status', undefined, 2_000),
       this.requestLocalApi(port, 'GET', '/api/snapshot', undefined, 2_500),
+    ]).then(([statusRes, snapRes]) => ({ statusRes, snapRes })).finally(() => {
+      if (epoch?.sessionRead?.promise === promise) epoch.sessionRead = null;
+    });
+    if (epoch) epoch.sessionRead = { identity, generation: epoch.snapGeneration, promise };
+    return promise;
+  }
+
+  private async fetchLiveCatalogResponses(
+    status: VerifiedLocalRunnerStatus,
+    purpose: 'catalog' | 'takeover',
+    epoch: LocalRunnerAccountEpoch,
+  ) {
+    const { port } = status;
+    const [session, discoverRes, modelsRes] = await Promise.all([
+      this.readSessionResponses(status, purpose === 'catalog' ? epoch : undefined),
       this.requestLocalApi(port, 'GET', '/api/discover', undefined, 8_000),
       purpose === 'catalog' ? this.requestLocalApi(port, 'GET', '/api/models', undefined, 2_500) : null,
     ]);
-    return { statusRes, snapRes, discoverRes, modelsRes };
+    return { ...session, discoverRes, modelsRes };
   }
 
   public async fetchLiveSnapshot(
@@ -352,7 +367,7 @@ export class LocalOsmatRunnerDirectClient {
     if (!status) return null;
     let cursorGen = expectedCacheGen ?? epoch.snapGeneration;
     let allowLightCache = true;
-    const { statusRes, snapRes, discoverRes, modelsRes } = await this.fetchLiveCatalogResponses(status.port, purpose);
+    const { statusRes, snapRes, discoverRes, modelsRes } = await this.fetchLiveCatalogResponses(status, purpose, epoch);
     if (!snapRes.ok) return null;
 
     let resolved = parseLocalLiveSnapshot({
@@ -377,7 +392,7 @@ export class LocalOsmatRunnerDirectClient {
         initialStatus: status,
         parsed: resolved,
         getVerifiedStatus: () => this.getVerifiedLocalRunnerStatus(!isCurrent, epoch),
-        fetchCatalog: (p) => this.fetchLiveCatalogResponses(p, purpose),
+        fetchCatalog: current => this.fetchLiveCatalogResponses(current, purpose, epoch),
         filterOnPersistentMismatch: purpose !== 'takeover',
         defaultRunnerId: LOCAL_UNBOUND_RUNNER_ID,
       });
