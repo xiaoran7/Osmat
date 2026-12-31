@@ -33,9 +33,10 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INTEGRATION: ${{ startsWith(github.head_ref, 'integration/') }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          if [ "${EVENT_NAME}" = "push" ]; then
+          if [ "${EVENT_NAME}" = "push" ] || [ "${INTEGRATION}" = "true" ]; then
             echo "android=true" >> "${GITHUB_OUTPUT}"
             echo "desktop=true" >> "${GITHUB_OUTPUT}"
             echo "docker=true" >> "${GITHUB_OUTPUT}"
@@ -81,6 +82,9 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+
+      - name: Test merge queue planner
+        run: node scripts/plan-merge-queue.mjs --self-test
 
       - name: Install dependencies
         run: npm ci
@@ -415,6 +419,7 @@ jobs:
       - name: Evaluate required CI results
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
+          FULL_CI: ${{ github.event_name == 'push' || startsWith(github.head_ref, 'integration/') }}
           VERIFY_NODE_RESULT: ${{ needs.verify-node.result }}
           ANDROID_RESULT: ${{ needs.test-android-jvm.result }}
           DESKTOP_RESULT: ${{ needs.test-desktop-rust.result }}
@@ -425,6 +430,10 @@ jobs:
           echo "test-android-jvm: ${ANDROID_RESULT}"
           echo "test-desktop-rust: ${DESKTOP_RESULT}"
           echo "docker-checks: ${DOCKER_RESULT}"
+          if [ "${FULL_CI}" = "true" ] && [ "${ANDROID_RESULT}:${DESKTOP_RESULT}:${DOCKER_RESULT}" != "success:success:success" ]; then
+            echo "::error::Full CI requires Android, desktop and Docker to succeed."
+            exit 1
+          fi
           if [ "${CHANGES_RESULT}" != "success" ] || [ "${VERIFY_NODE_RESULT}" != "success" ]; then
             echo "::error::Required core CI job did not succeed."
             exit 1
