@@ -27,6 +27,9 @@ pub(crate) struct LedgerCache {
     pub(crate) other_files: HashMap<PathBuf, (FileMark, Vec<LedgerRecord>)>,
     /// Magpie gateway `usage.jsonl` caches keyed by file path.
     pub(crate) magpie_gateway: HashMap<PathBuf, (FileMark, Vec<LedgerRecord>)>,
+    /// Validated sanitized usage records ingested from active external plugins,
+    /// keyed by `plugin_id` and kept strictly separate from `magpie_gateway`.
+    pub(crate) plugin_usage: HashMap<String, Vec<LedgerRecord>>,
     /// Non-retaining handle to the last full-ledger merge while active callers borrow it.
     pub(crate) records_weak: std::sync::Weak<Vec<LedgerRecord>>,
     /// Memoised 53-week heatmap keyed by `local_day` for the current generation.
@@ -92,14 +95,28 @@ pub(crate) fn ledger_cache() -> &'static RwLock<LedgerCache> {
 /// done by a request that arrives between ticks.
 const LEDGER_TTL: Duration = Duration::from_millis(1200);
 
-/// Drops the memoised walk. A session moved to the trash is still on disk at
-/// its old path in the cache until the next park, and the fingerprint of a
-/// path that no longer exists never matches, so the calls of a deleted
-/// conversation would otherwise stay in the ledger for its TTL.
+/// Drops the memoised walk and file-backed transcript caches. A session moved
+/// to the trash is still on disk at its old path in the cache until the next
+/// park, and the fingerprint of a path that no longer exists never matches,
+/// so the calls of a deleted conversation would otherwise stay in the ledger
+/// for its TTL.
+///
+/// Push-ingested `plugin_usage` records survive transcript cache resets and
+/// are cleared only on explicit source switches or [`clear_plugin_usage_records`].
+/// `generation` and `cache_epoch` advance monotonically so concurrent queries
+/// cannot persist stale derived caches across the reset.
 pub fn forget_transcripts() {
     let _walk = LEDGER_WALK.lock().unwrap_or_else(|err| err.into_inner());
     if let Ok(mut guard) = ledger_cache().write() {
-        *guard = LedgerCache::default();
+        let plugin_usage = std::mem::take(&mut guard.plugin_usage);
+        let generation = guard.generation.wrapping_add(1).max(1);
+        let cache_epoch = guard.cache_epoch.wrapping_add(1);
+        *guard = LedgerCache {
+            plugin_usage,
+            generation,
+            cache_epoch,
+            ..LedgerCache::default()
+        };
     }
     prune_interner();
 }
@@ -365,6 +382,10 @@ pub(crate) fn collect_windowed_records(min_since_ms: i64) -> (Vec<LedgerRecord>,
         }
         if is_builtin_magpie_enabled() {
             for (_, recs) in guard.magpie_gateway.values() {
+                gateway_candidates.extend(recs.iter().filter(|r| r.t >= min_since_ms).cloned());
+            }
+        } else if magpie_usage_source() == MagpieUsageSource::Plugin {
+            for recs in guard.plugin_usage.values() {
                 gateway_candidates.extend(recs.iter().filter(|r| r.t >= min_since_ms).cloned());
             }
         }

@@ -513,11 +513,11 @@ impl<T: NativeTransport> NativeSessionHost<T> {
             if let Some(c) = &cursor {
                 params["cursor"] = json!(c);
             }
-            let response = self.transport.request("thread/list", params)?;
+            let mut response = self.transport.request("thread/list", params)?;
             // A page without a `data` array is a failed page, not an empty
             // history. Read as zero sessions it flattens the console, so the
             // first page is retried before giving up.
-            let Some(items) = response.get("data").and_then(Value::as_array) else {
+            let Some(items) = response.get_mut("data").and_then(Value::as_array_mut) else {
                 if cursor.is_none() && attempts < LIST_ATTEMPTS {
                     attempts += 1;
                     std::thread::sleep(Duration::from_millis(200));
@@ -525,7 +525,7 @@ impl<T: NativeTransport> NativeSessionHost<T> {
                 }
                 return Err(NativeError::rejected("thread_list_malformed"));
             };
-            for thread in items {
+            for mut thread in items.drain(..) {
                 let Some(id) = thread["id"].as_str() else {
                     continue;
                 };
@@ -633,13 +633,10 @@ impl<T: NativeTransport> NativeSessionHost<T> {
                     .get("last_activity_at_ms")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
-                let model = thread
-                    .get("model")
-                    .and_then(Value::as_str)
+                let model = thread["model"]
+                    .as_str()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| json!(s))
-                    .unwrap_or(Value::Null);
+                    .filter(|s| !s.is_empty());
                 let req_count = thread
                     .get("request_count")
                     .and_then(Value::as_u64)
@@ -679,12 +676,11 @@ impl<T: NativeTransport> NativeSessionHost<T> {
                             | ExecutionState::AwaitingPermission
                     ));
                 }
-                if let Some(subs) = thread
-                    .get("subagents")
-                    .and_then(Value::as_array)
-                    .filter(|arr| !arr.is_empty())
+                if thread["subagents"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty())
                 {
-                    cand["subagents"] = Value::Array(subs.clone());
+                    cand["subagents"] = thread["subagents"].take();
                 }
                 candidates.push(cand);
             }
@@ -694,7 +690,9 @@ impl<T: NativeTransport> NativeSessionHost<T> {
                 break;
             }
         }
-        Ok(json!({"candidates": candidates, "has_more": false, "codex_goal": true}))
+        let mut result = json!({"has_more": false, "codex_goal": true});
+        result["candidates"] = Value::Array(candidates);
+        Ok(result)
     }
 
     pub fn handle_command(&mut self, command: RemoteCommand) -> CommandReceipt {

@@ -10,6 +10,8 @@ if (!rootElement) {
   throw new Error('Missing #root container for Osmat Workbench');
 }
 
+if (typeof window.__TAURI_INTERNALS__?.invoke === 'function') document.documentElement.dataset.desktopHost = 'true';
+
 createRoot(rootElement).render(
   <StrictMode>
     <OsmatErrorBoundary scope="root">

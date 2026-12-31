@@ -33,7 +33,7 @@ use self::{
     },
     runtime::{
         cached_plugin_metadata, invalidate_runtime_cache, query_plugin_history,
-        query_plugin_metadata, spawn_plugin_server,
+        query_plugin_metadata, query_plugins_metadata_batch, spawn_plugin_server,
     },
     store::{PluginStore, bump_state_generation, current_state_generation},
     transaction::commit_staged_plugin_transaction,
@@ -54,6 +54,7 @@ mod views;
 pub struct PluginManager {
     store: PluginStore,
     lock: Mutex<()>,
+    sync_usage_ledger: bool,
 }
 
 impl PluginManager {
@@ -61,6 +62,21 @@ impl PluginManager {
         Self {
             store: PluginStore::new(root),
             lock: Mutex::new(()),
+            sync_usage_ledger: false,
+        }
+    }
+
+    pub fn with_usage_ledger_sync(mut self) -> Self {
+        self.sync_usage_ledger = true;
+        self.sync_usage_ledger_owner();
+        self
+    }
+
+    fn sync_usage_ledger_owner(&self) {
+        if self.sync_usage_ledger {
+            crate::usage_ledger::sync_magpie_usage_source_from_plugins(
+                &self.list_installed_enabled(),
+            );
         }
     }
 
@@ -316,7 +332,7 @@ impl PluginManager {
             (staging, manifest, reg_url)
         };
 
-        commit_staged_plugin_transaction(
+        let installed = commit_staged_plugin_transaction(
             &self.store,
             &self.lock,
             plugin_mutation_lock(),
@@ -325,7 +341,9 @@ impl PluginManager {
             Some(&resolved_source),
             enable_after,
             default_on_first_install,
-        )
+        )?;
+        self.sync_usage_ledger_owner();
+        Ok(installed)
     }
 
     pub fn toggle_plugin(
@@ -359,6 +377,7 @@ impl PluginManager {
             invalidate_runtime_cache(Some(plugin_id));
             out
         };
+        self.sync_usage_ledger_owner();
         if out.enabled {
             let _ = query_plugin_metadata(&out);
         }
@@ -370,18 +389,21 @@ impl PluginManager {
 
     pub fn uninstall_plugin(&self, plugin_id: &str) -> Result<(), String> {
         validate_plugin_id(plugin_id)?;
-        let _mutation_guard = plugin_mutation_lock()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.store.load_state_for_write()?;
-        state.installed.remove(plugin_id);
-        self.store.save_state(&state)?;
-        bump_state_generation();
-        invalidate_runtime_cache(Some(plugin_id));
+        let cleanup = {
+            let _mutation_guard = plugin_mutation_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = self.store.load_state_for_write()?;
+            state.installed.remove(plugin_id);
+            self.store.save_state(&state)?;
+            bump_state_generation();
+            invalidate_runtime_cache(Some(plugin_id));
+            remove_installed_dir(&self.store, plugin_id)
+        };
+        self.sync_usage_ledger_owner();
         crate::remote_host::wake::notify();
-        remove_installed_dir(&self.store, plugin_id)?;
-        Ok(())
+        cleanup
     }
 
     pub fn set_allowed_workspaces<I, S>(
@@ -408,6 +430,7 @@ impl PluginManager {
         let out = rec.clone();
         self.store.save_state(&state)?;
         bump_state_generation();
+        invalidate_runtime_cache(Some(plugin_id));
         crate::remote_host::wake::notify();
         Ok(out)
     }
@@ -516,26 +539,30 @@ impl PluginManager {
     }
 
     pub fn discover_all_sessions(&self) -> Vec<Value> {
-        let enabled = self.list_installed_enabled();
+        let targets: Vec<InstalledPluginRecord> = self
+            .list_installed_enabled()
+            .into_iter()
+            .filter(|rec| {
+                !is_gateway_category(&rec.manifest.category) && rec.manifest.capabilities.discover
+            })
+            .collect();
+        let snapshots = query_plugins_metadata_batch(&targets);
         let mut sessions = Vec::new();
-        for rec in enabled {
-            if is_gateway_category(&rec.manifest.category) || !rec.manifest.capabilities.discover {
-                continue;
-            }
-            let snap = query_plugin_metadata(&rec);
+        for snap in snapshots {
             sessions.extend(snap.sessions);
         }
         sessions
     }
 
     pub fn collect_all_models(&self) -> Vec<(String, Vec<Value>)> {
-        let enabled = self.list_installed_enabled();
+        let targets: Vec<InstalledPluginRecord> = self
+            .list_installed_enabled()
+            .into_iter()
+            .filter(|rec| rec.manifest.capabilities.models)
+            .collect();
+        let snapshots = query_plugins_metadata_batch(&targets);
         let mut out = Vec::new();
-        for rec in enabled {
-            if !rec.manifest.capabilities.models {
-                continue;
-            }
-            let snap = query_plugin_metadata(&rec);
+        for (rec, snap) in targets.into_iter().zip(snapshots) {
             if !snap.models.is_empty() {
                 out.push((rec.id, snap.models));
             }
