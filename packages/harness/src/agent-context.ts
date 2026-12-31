@@ -111,9 +111,7 @@ export function accumulateUsage(total: WireTokenUsage, turn: WireTokenUsage) {
   total.outputTokens += turn.outputTokens;
   total.cacheReadTokens += turn.cacheReadTokens;
   total.cacheWriteTokens += turn.cacheWriteTokens;
-  const turnTotalInput =
-    turn.totalInputTokens ??
-    (turn.cacheInputTokens !== undefined ? Math.max(turn.inputTokens, turn.cacheInputTokens) : turn.inputTokens);
+  const turnTotalInput = resolveReportedPromptTokens(turn) ?? 0;
   if (total.totalInputTokens !== undefined) {
     total.totalInputTokens += turnTotalInput;
   } else if (turn.totalInputTokens !== undefined || turnTotalInput > turn.inputTokens) {

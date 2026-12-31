@@ -9,6 +9,15 @@ import type { WireTokenUsage } from '@osmat/protocol';
 import { accumulateUsage } from '../src/agent-context.js';
 
 describe('accumulateUsage mixed-turn cacheInputTokens preservation', () => {
+  it.each([true, false])('keeps the prompt lower bound of a cache-only turn (first=%s)', (first) => {
+    const total: WireTokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const cached = { inputTokens: 0, outputTokens: 12, cacheReadTokens: 400, cacheWriteTokens: 0, reported: true };
+    const ordinary = { inputTokens: 1000, totalInputTokens: 1000, outputTokens: 25, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    for (const turn of first ? [cached, ordinary] : [ordinary, cached]) accumulateUsage(total, turn);
+    expect(total).toMatchObject({ totalInputTokens: 1400, inputTokens: 1000, cacheReadTokens: 400, outputTokens: 37 });
+    expect(total.cacheInputTokens).toBeUndefined();
+  });
+
   it('preserves prior turn cacheInputTokens when initializing totalInputTokens on a later explicit turn (400-token drift -> 0)', () => {
     const total: WireTokenUsage = {
       inputTokens: 0,
