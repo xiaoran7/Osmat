@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复远端结果未明重试（`executeUnknownOutcomeRetry`）在 `terminal_failure` 轮换 `clientCmdId` 或 `not_found` 将 steer 升级为新轮次时未同步写入 `remoteInFlightJournal` 导致刷新后重发重复执行的问题：在 `remoteInFlightJournal.ts` 新增 `recordDirectPromptCmdId` 并在重试派发前持久化最新 `(activeClientCmdId, command)` 摘要，确认成功或终态失败后继续清理条目。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。

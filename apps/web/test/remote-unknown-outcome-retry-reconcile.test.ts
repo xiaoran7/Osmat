@@ -3,8 +3,9 @@
  * HTTP 400/409 turn-mismatch classification, and SSE-interleaved active-retry reconciliation.
  * Author: Tanner
  */
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildSendPromptCommand,
   canReconcileActiveRetryPrompt,
   canReconcileOptimisticPrompt,
   executeUnknownOutcomeRetry,
@@ -13,6 +14,12 @@ import {
   isUnknownOutcomeError,
   promptWithReceipt,
 } from '../src/lib/remoteCommandRetry';
+import { remotePermissionSettings } from '../src/lib/composerPermissions';
+import {
+  acquireDirectPromptCmdId,
+  clearAllInFlightCmdJournal,
+  hasDirectPromptCmdId,
+} from '../src/lib/remoteInFlightJournal';
 import { mergeOptimisticTranscript, type OptimisticRemotePrompt } from '../src/state/agentHubFsm';
 
 function makeUnknownPrompt(overrides: Partial<OptimisticRemotePrompt> = {}): OptimisticRemotePrompt {
@@ -300,5 +307,298 @@ describe('SSE-interleaved active-retry reconciliation and strict non-retry guard
     expect(prompts[0]?.status).toBe('sent');
     expect(prompts[0]?.turnId).toBe('turn-confirmed-sse');
     expect(prompts[0]?.errorCode).toBeUndefined();
+  });
+});
+
+function installMemoryLocalStorage() {
+  const store = new Map<string, string>();
+  const storage: Storage = {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? (store.get(key) ?? null) : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+  vi.stubGlobal('window', { localStorage: storage });
+  return storage;
+}
+
+describe('remoteInFlightJournal synchronization during executeUnknownOutcomeRetry', () => {
+  afterEach(() => {
+    clearAllInFlightCmdJournal();
+    vi.unstubAllGlobals();
+  });
+
+  it('persists rotated activeClientCmdId on terminal_failure so reload + resend reuses it with 0 duplicate executions (N=20)', async () => {
+    installMemoryLocalStorage();
+    let duplicateExecutions = 0;
+
+    for (let i = 0; i < 20; i += 1) {
+      clearAllInFlightCmdJournal();
+      const executedIds = new Set<string>();
+      const runnerId = 'runner-1';
+      const hubSessionId = `hub-rot-${i}`;
+      const command = buildSendPromptCommand({
+        text: `deploy step ${i}`,
+        acquireControl: true,
+        permissionMode: remotePermissionSettings('auto').permission_mode,
+      });
+      const origCmdId = acquireDirectPromptCmdId(runnerId, hubSessionId, command, () => `cmd-a-orig-${i}`);
+      const rotatedCmdId = `cmd-a-rot-${i}`;
+      let prompts = [
+        makeUnknownPrompt({
+          id: `opt-rot-${i}`,
+          runnerId,
+          hubSessionId,
+          text: `deploy step ${i}`,
+          rawText: `deploy step ${i}`,
+          clientCmdId: origCmdId,
+          retryCommand: { hostGeneration: 'gen-1', command },
+        }),
+      ];
+
+      const outcome = await executeUnknownOutcomeRetry({
+        prompt: prompts[0]!,
+        currentHostGeneration: 'gen-1',
+        inFlightIds: new Set(),
+        makeCmdId: () => rotatedCmdId,
+        setOptimisticPrompts: (updater) => {
+          prompts = updater(prompts);
+        },
+        refreshActiveHistory: async () => {},
+        fetchDetail: async () => ({
+          ok: true,
+          status: 200,
+          data: {
+            binding: { hub_session_id: hubSessionId, workspace_path: '/repo', execution_state: 'idle', control_connected: true },
+            commands: [
+              {
+                command: { client_cmd_id: origCmdId, hub_session_id: hubSessionId },
+                receipt: { client_cmd_id: origCmdId, status: 'rejected', code: 'turn_conflict' },
+              },
+            ],
+          },
+        }),
+        dispatchCommand: async (_r, _h, _g, _c, activeCmdId) => {
+          // Runner executes rotatedCmdId, then receipt is lost
+          executedIds.add(activeCmdId!);
+          return {
+            ok: false,
+            status: 504,
+            data: null,
+            errorCode: 'command_outcome_unknown',
+            errorMessage: 'receipt lost',
+            outcome: 'indeterminate' as const,
+            clientCmdId: activeCmdId!,
+          };
+        },
+      });
+
+      expect(outcome).toBe('resent_failed');
+      expect(prompts[0]?.clientCmdId).toBe(rotatedCmdId);
+
+      // Simulate page reload and user resending the same prompt
+      const reacquiredCmdId = acquireDirectPromptCmdId(runnerId, hubSessionId, command, () => `cmd-a-dup-${i}`);
+      expect(reacquiredCmdId).toBe(rotatedCmdId);
+      executedIds.add(reacquiredCmdId);
+      if (executedIds.size > 1) {
+        duplicateExecutions += 1;
+      }
+    }
+
+    expect(duplicateExecutions).toBe(0);
+  });
+
+  it('persists refreshed turn-start digest on not_found steer upgrade so reload + resend reuses activeClientCmdId with 0 duplicate executions (N=20)', async () => {
+    installMemoryLocalStorage();
+    let duplicateExecutions = 0;
+
+    for (let i = 0; i < 20; i += 1) {
+      clearAllInFlightCmdJournal();
+      const executedIds = new Set<string>();
+      const runnerId = 'runner-1';
+      const hubSessionId = `hub-steer-${i}`;
+      const text = `follow-up prompt ${i}`;
+      const steerCommand = buildSendPromptCommand({
+        text,
+        acquireControl: false,
+        expectedTurnId: `turn-ended-${i}`,
+        permissionMode: remotePermissionSettings('auto').permission_mode,
+      });
+      const origCmdId = acquireDirectPromptCmdId(runnerId, hubSessionId, steerCommand, () => `cmd-b-orig-${i}`);
+      let prompts = [
+        makeUnknownPrompt({
+          id: `opt-steer-${i}`,
+          runnerId,
+          hubSessionId,
+          text,
+          rawText: text,
+          clientCmdId: origCmdId,
+          acquireControl: false,
+          expectedTurnId: `turn-ended-${i}`,
+          permissionMode: 'auto',
+          retryCommand: { hostGeneration: 'gen-1', command: steerCommand },
+        }),
+      ];
+
+      let dispatchedCommand: Record<string, unknown> | undefined;
+      const outcome = await executeUnknownOutcomeRetry({
+        prompt: prompts[0]!,
+        currentHostGeneration: 'gen-1',
+        inFlightIds: new Set(),
+        setOptimisticPrompts: (updater) => {
+          prompts = updater(prompts);
+        },
+        refreshActiveHistory: async () => {},
+        fetchDetail: async () => ({
+          ok: true,
+          status: 200,
+          data: {
+            binding: { hub_session_id: hubSessionId, workspace_path: '/repo', execution_state: 'idle', control_connected: true },
+            commands: [],
+          },
+        }),
+        dispatchCommand: async (_r, _h, _g, cmd, activeCmdId) => {
+          dispatchedCommand = cmd;
+          // Runner executes upgraded turn-start command, then receipt is lost
+          executedIds.add(activeCmdId!);
+          return {
+            ok: false,
+            status: 504,
+            data: null,
+            errorCode: 'command_outcome_unknown',
+            errorMessage: 'receipt lost',
+            outcome: 'indeterminate' as const,
+            clientCmdId: activeCmdId!,
+          };
+        },
+      });
+
+      expect(outcome).toBe('resent_failed');
+      expect(dispatchedCommand).toBeDefined();
+      expect(dispatchedCommand?.expected_turn_id).toBeUndefined();
+      expect(dispatchedCommand?.acquire_control).toBe(true);
+
+      // Simulate page reload in idle state and user resending the same text (turn-start command)
+      const idleResendCommand = buildSendPromptCommand({
+        text,
+        acquireControl: true,
+        permissionMode: remotePermissionSettings('auto').permission_mode,
+      });
+      const reacquiredCmdId = acquireDirectPromptCmdId(runnerId, hubSessionId, idleResendCommand, () => `cmd-b-dup-${i}`);
+      expect(reacquiredCmdId).toBe(origCmdId);
+      executedIds.add(reacquiredCmdId);
+      if (executedIds.size > 1) {
+        duplicateExecutions += 1;
+      }
+    }
+
+    expect(duplicateExecutions).toBe(0);
+  });
+
+  it('clears the persisted journal entry on confirmed success or confirmed terminal failure so later intentional resends mint a fresh clientCmdId', async () => {
+    installMemoryLocalStorage();
+    const runnerId = 'runner-1';
+
+    // Case 1: terminal_failure rotation -> confirmed success clears rotated ID
+    const permissionMode = remotePermissionSettings('auto').permission_mode;
+    const cmdOk = buildSendPromptCommand({ text: 'repeat ok', acquireControl: true, permissionMode });
+    const hubOk = 'hub-clear-ok';
+    const origOk = acquireDirectPromptCmdId(runnerId, hubOk, cmdOk, () => 'cmd-ok-orig');
+    let promptsOk = [makeUnknownPrompt({ id: 'opt-ok', runnerId, hubSessionId: hubOk, clientCmdId: origOk, retryCommand: { hostGeneration: 'gen-1', command: cmdOk } })];
+
+    const resOk = await executeUnknownOutcomeRetry({
+      prompt: promptsOk[0]!,
+      currentHostGeneration: 'gen-1',
+      inFlightIds: new Set(),
+      makeCmdId: () => 'cmd-ok-rot',
+      setOptimisticPrompts: (u) => {
+        promptsOk = u(promptsOk);
+      },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => ({
+        ok: true,
+        status: 200,
+        data: {
+          commands: [{ command: { client_cmd_id: origOk, hub_session_id: hubOk }, receipt: { client_cmd_id: origOk, status: 'rejected', code: 'permission_denied' } }],
+        },
+      }),
+      dispatchCommand: async (_r, _h, _g, _c, activeCmdId) => ({
+        ok: true,
+        status: 200,
+        data: { receipt: { client_cmd_id: activeCmdId, status: 'accepted', result: { turn: { id: 'turn-ok-1' } } } },
+        outcome: 'executed' as const,
+        clientCmdId: activeCmdId!,
+      }),
+    });
+
+    expect(resOk).toBe('resent_ok');
+    expect(hasDirectPromptCmdId(runnerId, hubOk)).toBe(false);
+    expect(acquireDirectPromptCmdId(runnerId, hubOk, cmdOk, () => 'cmd-ok-next')).toBe('cmd-ok-next');
+
+    // Case 2: not_found steer upgrade -> confirmed terminal failure clears journal entry
+    const steerCmd = buildSendPromptCommand({ text: 'repeat fail', acquireControl: false, expectedTurnId: 'turn-old', permissionMode });
+    const idleCmd = buildSendPromptCommand({ text: 'repeat fail', acquireControl: true, permissionMode });
+    const hubFail = 'hub-clear-fail';
+    const origFail = acquireDirectPromptCmdId(runnerId, hubFail, steerCmd, () => 'cmd-fail-orig');
+    let promptsFail = [
+      makeUnknownPrompt({
+        id: 'opt-fail',
+        runnerId,
+        hubSessionId: hubFail,
+        text: 'repeat fail',
+        rawText: 'repeat fail',
+        clientCmdId: origFail,
+        acquireControl: false,
+        expectedTurnId: 'turn-old',
+        permissionMode: 'auto',
+        retryCommand: { hostGeneration: 'gen-1', command: steerCmd },
+      }),
+    ];
+
+    const resFail = await executeUnknownOutcomeRetry({
+      prompt: promptsFail[0]!,
+      currentHostGeneration: 'gen-1',
+      inFlightIds: new Set(),
+      setOptimisticPrompts: (u) => {
+        promptsFail = u(promptsFail);
+      },
+      refreshActiveHistory: async () => {},
+      fetchDetail: async () => ({
+        ok: true,
+        status: 200,
+        data: {
+          binding: { hub_session_id: hubFail, workspace_path: '/repo', execution_state: 'idle', control_connected: true },
+          commands: [],
+        },
+      }),
+      dispatchCommand: async (_r, _h, _g, _c, activeCmdId) => ({
+        ok: false,
+        status: 409,
+        data: null,
+        errorCode: 'turn_not_active',
+        errorMessage: 'turn_not_active',
+        errorPayload: { ok: false, error: 'turn_not_active', receipt: { client_cmd_id: activeCmdId, status: 'rejected', code: 'turn_not_active' } },
+        outcome: 'failed' as const,
+        clientCmdId: activeCmdId!,
+      }),
+    });
+
+    expect(resFail).toBe('resent_failed');
+    expect(hasDirectPromptCmdId(runnerId, hubFail)).toBe(false);
+    expect(acquireDirectPromptCmdId(runnerId, hubFail, idleCmd, () => 'cmd-fail-next')).toBe('cmd-fail-next');
   });
 });

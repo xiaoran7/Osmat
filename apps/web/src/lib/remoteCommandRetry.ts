@@ -16,7 +16,7 @@ import {
 } from './agenthubRemoteClient';
 import type { AgentHubControlPhase, ControlFsmEvent, OptimisticRemotePrompt } from '../state/agentHubFsm';
 import { readSessionDraft, writeSessionDraft } from '../utils/experienceContinuity';
-import { clearDirectPromptCmdId } from './remoteInFlightJournal';
+import { clearDirectPromptCmdId, recordDirectPromptCmdId } from './remoteInFlightJournal';
 import {
   applyAcceptedTurnStartToSessions,
   applyDispatchOutcomeToOptimisticPrompt,
@@ -546,6 +546,7 @@ export async function executeUnknownOutcomeRetry(
       : prompt.retryCommand.command;
     refreshedSteer = command !== prompt.retryCommand.command;
     nextRetryCommand = { hostGeneration, command };
+    recordDirectPromptCmdId(prompt.runnerId, prompt.hubSessionId, command, activeClientCmdId);
     const result = await dispatchCommand(prompt.runnerId, prompt.hubSessionId, hostGeneration, command, activeClientCmdId);
     if (!isConnectionCurrent()) return 'resent_failed';
     const turnId = result.data?.receipt?.result?.turn?.id;

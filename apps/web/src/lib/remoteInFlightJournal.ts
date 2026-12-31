@@ -156,6 +156,19 @@ export function acquireDirectPromptCmdId(
   return id;
 }
 
+export function recordDirectPromptCmdId(
+  runnerId: string,
+  hubSessionId: string,
+  command: Record<string, unknown>,
+  clientCmdId: string,
+  now = Date.now(),
+): void {
+  if (!runnerId || !hubSessionId || !clientCmdId) return;
+  const key = directPromptJournalKey(runnerId, hubSessionId);
+  const digest = sha256Hex(JSON.stringify(command));
+  upsertJournalEntry({ kind: 'direct', key, digest, id: clientCmdId, updatedAt: now });
+}
+
 export function clearDirectPromptCmdId(runnerId: string, hubSessionId: string, clientCmdId?: string): void {
   removeJournalEntry('direct', directPromptJournalKey(runnerId, hubSessionId), clientCmdId);
 }
