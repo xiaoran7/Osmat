@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复原生 Gemini `/v1beta` 工具参数 Schema 清洗在无同级 `type` 时丢失 `anyOf`/`oneOf` 分支类型与可空标记，以及透传 `allOf`、`uniqueItems`、`not`、`patternProperties` 等不支持关键字导致请求返回 HTTP 400 的问题：在 `packages/plugins/src/wire-gemini.ts` 中新增 `allOf` 递归展开合并（含 `$ref` 循环守卫、`properties` 合并与 `required` 去重并集）与无同级 `type` 的 `anyOf`/`oneOf` 分支归一化（识别 `{ type: "null" }` / `{ const: null }` 并保留外层元数据，全空分支回退 `{ type: "string", nullable: true }`），并将部分黑名单替换为 Gemini v1beta `Schema` 显式白名单，同时补充回归单元测试。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
