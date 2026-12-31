@@ -102,7 +102,7 @@
 }
 @media (prefers-reduced-motion: no-preference) {
   .osmat-stage-pane:not(.is-cached-hidden) {
-    animation: osmat-stage-fade 140ms var(--ease-out) both;
+    animation: osmat-stage-fade 140ms var(--ease-out);
   }
 }
 @keyframes osmat-stage-fade {

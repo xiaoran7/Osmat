@@ -26,6 +26,8 @@ Windows 交互桌面（`WinSta0\Default`）共享单一硬件光标与 Raw Input
 
 - 最小化时隐藏 WebView2 控制器，并在支持 `ICoreWebView2_19` 的运行时请求低内存目标；还原时重新显示并恢复正常目标。不挂起脚本。关窗到托盘仍先刷新状态再销毁窗口，保留 Hub、Runner 和正在执行的任务。
 - 仅桌面宿主启动的 Node Hub 使用 `--optimize-for-size`，大批量解析可能多花 CPU。Windows `stage:runner` 需要 Windows SDK 的 `mt.exe`，在计算 SHA-256 前合并上游应用清单与 `runner-heap.manifest`。分段堆用于降低空闲占用，不保证目录扫描峰值下降。独立部署的 Hub、外接 Runner 和锁定的上游源码不变。
+- Git 差异只需要工作站授权目录。注册表未命中时先核对真实路径和受保护目录，再从会话快照读取工作区标签，不触发 `/api/discover` 或 `/api/models`。评估内存时分开测这个路径和真正的全量发现。普通目录与会话读取只共享同账号、同 Runner 身份和同代的在途请求，不能复用到实时接管。
+- WebView2 从本地资源按操作加载次级面板，不在空闲时批量预热。若开窗时 Hub 尚未就绪，独立模式只为记忆和技能加载对应子模块。开窗占用需合计 GPU、渲染器及其他 WebView2 子进程，避免只看宿主或 JS 堆。
 - `--self-test-out` 的 `postReleaseTrayPrivateMb` 是宿主自己的私有内存（MiB），`remainingWebviewChildrenAfterClose` 只计 WebView2 后代进程。验收整机时按宿主 PID 递归采样子进程，分别记录开窗、最小化、还原、关窗后 5 秒及 65 秒的 Private Bytes 和工作集，核对后台服务响应与重开。工作集包含共享页；下降不能等同于释放私有提交量。
 
 ---
