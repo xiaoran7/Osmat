@@ -382,19 +382,54 @@ async function savePluginRegistry() {
   }
 }
 
+function formatPluginRegistryOrigin(registryUrl) {
+  const raw = String(registryUrl || "").trim();
+  if (!raw) return "官方默认仓库";
+  try {
+    const origin = new URL(raw).origin;
+    return origin && origin !== "null" ? origin : raw;
+  } catch (e) {
+    return raw;
+  }
+}
+
+function buildPluginInstallConfirm(pluginId) {
+  const payload = lastPluginsPayload || {};
+  const list = Array.isArray(payload.items)
+    ? payload.items
+    : Array.isArray(payload.plugins)
+      ? payload.plugins
+      : [];
+  const p = list.find((item) => item && String(item.id || "") === pluginId) || null;
+  const name = (p && (p.displayName || p.display_name || p.name)) || pluginId;
+  const rawVer = String(
+    (p && (p.version || p.installedVersion || p.installed_version)) || "",
+  ).trim();
+  const ver = rawVer ? `v${rawVer.replace(/^[vV]/, "")}` : "未知版本";
+  const origin = formatPluginRegistryOrigin(payload.registry_url);
+  const caps = normalizePluginCaps(p && p.capabilities);
+  const capsText = caps.length ? caps.join("、") : "未声明额外能力";
+  return {
+    title: `安装插件 ${name}？`,
+    note: `插件 ID：${pluginId}；版本：${ver}；来源：${origin}；声明能力：${capsText}。安装后默认保持停用，需在已安装列表中手动启用。安全提示：插件会在本机以无沙箱宿主子进程方式运行，请仅从受信任来源安装。`,
+  };
+}
+
 async function installPluginById(pluginId) {
   if (!pluginId) return;
+  const { title, note } = buildPluginInstallConfirm(pluginId);
+  const confirmed = await askQuestion(title, note, "确认安装");
+  if (!confirmed) return;
   toast(`正在下载并校验插件 ${pluginId}…`);
   try {
     const resp = await localApiPost("/api/plugins/install", {
       plugin_id: pluginId,
-      enable_after: true,
     });
     const data = await resp.json();
     if (resp.ok && data.ok !== false) {
       renderPluginsSection(data);
       await refreshDashboard();
-      toast(`已安装并启用插件 ${pluginId}`);
+      toast(`已安装插件 ${pluginId}（默认已停用，可在已安装列表中点击"启用"激活）`);
     } else {
       toast("安装失败：" + (data.error || "校验或下载失败"), "err");
     }

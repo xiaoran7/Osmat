@@ -1,13 +1,9 @@
 use super::super::*;
+use super::gdi::DibSection;
 use super::*;
-use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
 
 use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
-use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection,
-    DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HDC, HGDIOBJ, ReleaseDC, SelectObject,
-};
+use windows_sys::Win32::Graphics::Gdi::{BLENDFUNCTION, GetDC, ReleaseDC};
 use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
 pub(crate) struct Frame {
@@ -314,81 +310,27 @@ fn card_color(dist: f32, shadow: f32, pal: &ThemePalette) -> (u8, u8, u8, u8) {
 }
 
 struct Upload {
-    hdc: HDC,
-    dib: windows_sys::Win32::Graphics::Gdi::HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u8,
+    dib: DibSection,
     w: i32,
     h: i32,
 }
 
 impl Upload {
     unsafe fn new(w: i32, h: i32) -> Option<Self> {
-        if w <= 0 || h <= 0 {
-            return None;
-        }
-        (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        unsafe {
-            let mut bmi: BITMAPINFO = zeroed();
-            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h;
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            let screen = GetDC(0 as _);
-            let hdc = CreateCompatibleDC(screen);
-            ReleaseDC(0 as _, screen);
-            if hdc.is_null() {
-                return None;
-            }
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(
-                hdc,
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits,
-                std::ptr::null_mut(),
-                0,
-            );
-            if dib.is_null() || bits.is_null() {
-                if !dib.is_null() {
-                    DeleteObject(dib as HGDIOBJ);
-                }
-                DeleteDC(hdc);
-                return None;
-            }
-            let old = SelectObject(hdc, dib as HGDIOBJ);
-            Some(Self {
-                hdc,
-                dib,
-                old,
-                bits: bits as *mut u8,
-                w,
-                h,
-            })
-        }
+        let dib = unsafe { DibSection::new(w, h)? };
+        Some(Self { dib, w, h })
     }
 
     unsafe fn put(&self, image: &[u8], y0: i32, y1: i32) {
-        if self.w <= 0 || self.h <= 0 || self.bits.is_null() {
-            return;
-        }
         let y0 = y0.clamp(0, self.h);
         let y1 = y1.clamp(y0, self.h);
-        let Some(total_bytes) = (self.w as usize)
-            .checked_mul(self.h as usize)
-            .and_then(|px| px.checked_mul(4))
-        else {
-            return;
-        };
         let start = (y0 as usize) * (self.w as usize) * 4;
         let end = (y1 as usize) * (self.w as usize) * 4;
-        if end <= start || end > total_bytes || end > image.len() {
+        if end <= start || end > self.dib.len || end > image.len() {
             return;
         }
         unsafe {
-            let dst = std::slice::from_raw_parts_mut(self.bits.add(start), end - start);
+            let dst = std::slice::from_raw_parts_mut(self.dib.bits.add(start), end - start);
             for (px, src) in dst
                 .as_chunks_mut::<4>()
                 .0
@@ -416,19 +358,17 @@ impl Upload {
             let size = SIZE { cx: w, cy: h };
             let screen = GetDC(0 as _);
             UpdateLayeredWindow(
-                hwnd, screen, &at, &size, self.hdc, &src_pt, 0, &blend, ULW_ALPHA,
+                hwnd,
+                screen,
+                &at,
+                &size,
+                self.dib.hdc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
             );
             ReleaseDC(0 as _, screen);
-        }
-    }
-}
-
-impl Drop for Upload {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.hdc, self.old);
-            DeleteObject(self.dib as HGDIOBJ);
-            DeleteDC(self.hdc);
         }
     }
 }

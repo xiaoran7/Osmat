@@ -158,13 +158,14 @@ pub(crate) struct SessionAgg<'a> {
 }
 
 impl<'a> SessionAgg<'a> {
-    /// Initializes a session aggregator for cold-rollup merging where `latest_t`
+    /// Initializes a session aggregator for both hot and cold records where `latest_t`
     /// starts at `i64::MIN` so pre-epoch or arbitrarily old timestamps are accepted.
     #[inline]
-    pub(crate) fn new_cold(id: &'a str, first: i64) -> Self {
+    pub(crate) fn new(id: &'a str, first: i64) -> Self {
         Self {
             id,
             first,
+            last: first,
             latest_t: i64::MIN,
             ..Self::default()
         }
