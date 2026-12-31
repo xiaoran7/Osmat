@@ -2,6 +2,7 @@ import type { RemoteBinding } from "./protocol.js";
 import { mergeMonotonicEvents } from "./remote-session-state.js";
 import type {
   RemoteEvent,
+  RemoteRequest,
   RemoteSession,
   RemoteSessionDetail,
   RemoteSnapshot,
@@ -73,6 +74,152 @@ export function computeResumeStartCursor(
   return transcript > 0 && approvals > 0
     ? Math.min(transcript, approvals) - 1
     : 0;
+}
+
+export function isPayloadTooLargeError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return (
+    err.message === "payload_too_large" ||
+    err.message === "response_too_large" ||
+    err.message === "413"
+  );
+}
+
+export function buildSessionDetailPath(
+  runnerId: string,
+  hubSessionId: string,
+  options?: {
+    includeEvents?: boolean | undefined;
+    after?: number | undefined;
+    epoch?: string | undefined;
+    limit?: number | undefined;
+  },
+): string {
+  const base = `/sessions/${encodeURIComponent(runnerId)}/${encodeURIComponent(hubSessionId)}`;
+  if (!options?.includeEvents) return base;
+  const params = ["include_events=1"];
+  if (
+    typeof options.after === "number" &&
+    Number.isSafeInteger(options.after) &&
+    options.after > 0
+  ) {
+    params.push(`after=${options.after}`);
+  }
+  if (options.epoch !== undefined && options.epoch.length > 0) {
+    params.push(`epoch=${encodeURIComponent(options.epoch)}`);
+  }
+  if (
+    typeof options.limit === "number" &&
+    Number.isSafeInteger(options.limit) &&
+    options.limit > 0
+  ) {
+    params.push(`limit=${options.limit}`);
+  }
+  return `${base}?${params.join("&")}`;
+}
+
+export async function fetchSessionDetailWithEvents(
+  requestWithIdentity: RemoteRequest,
+  runnerId: string,
+  hubSessionId: string,
+  options?: {
+    after?: number | undefined;
+    epoch?: string | undefined;
+    limit?: number | undefined;
+    timeoutMs?: number | undefined;
+    signal?: AbortSignal | undefined;
+    priority?: "high" | "low" | "auto" | undefined;
+  },
+): Promise<RemoteSessionDetail> {
+  const path = buildSessionDetailPath(runnerId, hubSessionId, {
+    includeEvents: true,
+    after: options?.after,
+    epoch: options?.epoch,
+    limit: options?.limit,
+  });
+  try {
+    return await requestWithIdentity<RemoteSessionDetail>(
+      path,
+      undefined,
+      options?.timeoutMs ?? 25000,
+      undefined,
+      options?.signal,
+      options?.priority,
+    );
+  } catch (err) {
+    if (!isPayloadTooLargeError(err)) throw err;
+    return requestWithIdentity<RemoteSessionDetail>(
+      buildSessionDetailPath(runnerId, hubSessionId),
+      undefined,
+      options?.timeoutMs ?? 25000,
+      undefined,
+      options?.signal,
+      options?.priority,
+    );
+  }
+}
+
+export interface SessionEventSyncPlan {
+  jumpToResume: boolean;
+  embeddedTruncated: boolean;
+  startCursor: number;
+  initialBatch: RemoteEventsBatchResponse | undefined;
+}
+
+export function resolveSessionEventSyncPlan(
+  detail: RemoteSessionDetail,
+  httpCursor: number,
+): SessionEventSyncPlan {
+  const resumeStart = detail.resume
+    ? computeResumeStartCursor(detail.resume)
+    : 0;
+  const embeddedTruncated = detail.events_truncated === true;
+  const jumpToResume = embeddedTruncated || resumeStart > httpCursor;
+  const startCursor = embeddedTruncated
+    ? (detail.events_start_cursor ?? resumeStart)
+    : jumpToResume
+      ? resumeStart
+      : httpCursor;
+  return {
+    jumpToResume,
+    embeddedTruncated,
+    startCursor,
+    initialBatch: resolveEmbeddedEventsBatch(detail, startCursor),
+  };
+}
+
+export function latestNonEmptySnapshotCursor(
+  events: readonly RemoteEvent[],
+): number {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const native = events[i]!.payload.event;
+    if (
+      native?.kind === "history/snapshot" &&
+      Array.isArray(native.raw?.params?.items) &&
+      (native.raw.params.items as unknown[]).length > 0
+    ) {
+      return events[i]!.cursor;
+    }
+  }
+  return -1;
+}
+
+export function resolveEmbeddedEventsBatch(
+  detail: RemoteSessionDetail,
+  expectedStartCursor: number,
+): RemoteEventsBatchResponse | undefined {
+  if (!Array.isArray(detail.events)) return undefined;
+  if (
+    typeof detail.events_start_cursor === "number" &&
+    detail.events_start_cursor !== expectedStartCursor
+  ) {
+    return undefined;
+  }
+  return {
+    events: detail.events,
+    has_more: detail.events_has_more === true,
+    truncated: false,
+  };
 }
 
 /**
@@ -246,6 +393,7 @@ export interface FetchSessionEventsOptions {
   isStopped?: () => boolean;
   onTruncatedReset?: () => void;
   pageLimit?: number;
+  initialBatch?: RemoteEventsBatchResponse | undefined;
 }
 
 export interface FetchSessionEventsResult {
@@ -270,15 +418,23 @@ export async function fetchSessionEventsSince({
   isStopped,
   onTruncatedReset,
   pageLimit = 256,
+  initialBatch,
 }: FetchSessionEventsOptions): Promise<FetchSessionEventsResult> {
   let pageCursor = startCursor;
   let maxSeenCursor = startCursor;
   let changed = false;
   let truncatedReset = false;
   let retriedAfterTruncated = false;
+  let pendingInitialBatch = initialBatch;
 
   while (true) {
-    const batch = await requestPage(pageCursor);
+    let batch: RemoteEventsBatchResponse;
+    if (pendingInitialBatch !== undefined) {
+      batch = pendingInitialBatch;
+      pendingInitialBatch = undefined;
+    } else {
+      batch = await requestPage(pageCursor);
+    }
     if (isStopped?.()) {
       return {
         nextHttpCursor: pageCursor,
@@ -316,7 +472,11 @@ export async function fetchSessionEventsSince({
         changed = true;
       }
     }
-    if (batch.events.length < pageLimit && batch.has_more !== true) break;
+    if (
+      batch.has_more === false ||
+      (batch.events.length < pageLimit && batch.has_more !== true)
+    )
+      break;
   }
 
   return {

@@ -371,10 +371,12 @@ pub fn invalidate_session_caches_for_refresh() {
     antigravity::clear_antigravity_transcript_cache();
     antigravity::invalidate_antigravity_daemon_caches();
     antigravity::invalidate_antigravity_models_cache();
-    clear_codex_enrichment_cache();
-    if let Ok(mut guard) = codex_threads_cache().write() {
-        *guard = None;
-    }
+    clear_codex_catalog();
     workspace::invalidate_workspace_cache();
     forget_store_snapshots();
+}
+
+pub(crate) fn clear_codex_catalog() {
+    release_codex_catalog();
+    codex_rollout::clear_codex_rollout_caches();
 }
