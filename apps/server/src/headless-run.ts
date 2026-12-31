@@ -72,6 +72,8 @@ export async function executeHeadlessRun(
     const superseded = events.some(({ event }) => event.type === 'run_error' && event.message === SUPERSEDED_IN_SESSION);
     return { ok: false, superseded, error: last?.type === 'run_error' ? last.message : '运行结束时没有返回结果。' };
   }
+  const pending = store.listApprovals().find((approval) => approval.runId === body.runId && approval.status === 'pending');
+  if (pending) return { ok: false, error: `运行需要人工确认，尚未完成。\n${pending.detail}` };
   const reply = productStore.getSession(body.sessionId)?.entries.findLast((entry) => !earlier.has(entry.id) && entry.kind === 'assistant' && entry.content?.trim());
   return { ok: true, reply: reply?.content?.trim() };
 }

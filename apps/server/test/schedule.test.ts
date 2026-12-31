@@ -323,6 +323,41 @@ describe('hub integration', () => {
   let hub: OsmatServerHandle | undefined;
   afterEach(async () => { await hub?.shutdown(); hub = undefined; });
 
+  it('does not count a scheduled run paused for approval as a successful reply', async () => {
+    const adbCalls: string[] = [];
+    hub = createOsmatServer({
+      dataDir: dir,
+      adbRunner: async ({ args }) => {
+        adbCalls.push(args.join(' '));
+        return { exitCode: 0, stdout: 'List of devices attached\nTEST01\tdevice\n', stderr: '' };
+      },
+      streamTurnOverride: async ({ model }) => ({
+        ok: true, protocolUsed: 'anthropic-messages', stopReason: 'tool_use', text: '正在检查页面', thinking: '',
+        toolCalls: [{ id: 'blocked', name: 'phone_screen_act', inputJson: '{}', input: { actions: ['tap 500 2000 立即支付'] } }],
+        resolvedModel: model.id, resolvedProvider: 'anthropic', ttftMs: 2,
+        usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      }),
+    });
+    const { url } = await hub.start(0);
+    const tasks = url + '/v1/schedules';
+    const created = await fetch(tasks, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: '检查页面', modelId: 'claude-opus-4.6', kind: 'every', schedule: '1h' }),
+    });
+    const { task } = await created.json() as { task: { id: string } };
+    const endpoint = tasks + '/' + task.id;
+    expect((await fetch(endpoint + '/run', { method: 'POST' })).status).toBe(202);
+    const run = await vi.waitFor(async () => {
+      const { runs } = await (await fetch(endpoint + '/runs')).json() as { runs: { status: string; summary?: string }[] };
+      expect(runs[0]?.status).toMatch(/^(ok|failed)$/);
+      return runs[0]!;
+    }, { timeout: 15_000 });
+    expect(hub.store.listApprovals()).toContainEqual(expect.objectContaining({ status: 'pending', action: 'phone_screen_act' }));
+    expect(adbCalls.every((call) => call === 'devices')).toBe(true);
+    expect(run).toMatchObject({ status: 'failed', error: expect.stringContaining('CASHIER_HARD_FENCE_BLOCKED') });
+    expect(run.summary).toBeUndefined();
+  }, 30_000);
+
   it('runs a task through the real agent loop and stores the conversation', async () => {
     let text = '定时回复';
     const streamTurnOverride: WireStreamFn = async (request) => {
