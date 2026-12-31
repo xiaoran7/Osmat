@@ -204,19 +204,20 @@ export function extractDocx(buf: Buffer): OfficeExtractOutcome {
   return { ok: true, text };
 }
 
+function xlsxText(xml: string): string {
+  const parts: string[] = [];
+  for (const match of xml.matchAll(/<t\b[^>]*?(?:\/>|>([\s\S]*?)<\/t>)/g)) {
+    if (match[1]) parts.push(decodeXmlEntities(match[1]));
+  }
+  return parts.join('');
+}
+
 function parseSharedStrings(xml: string): string[] {
   const strings: string[] = [];
-  const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/g;
+  const siRe = /<si\b[^>]*?(?:\/>|>([\s\S]*?)<\/si>)/g;
   let siMatch: RegExpExecArray | null;
   while ((siMatch = siRe.exec(xml)) !== null) {
-    const inner = siMatch[1] ?? '';
-    const tParts: string[] = [];
-    const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
-    let tMatch: RegExpExecArray | null;
-    while ((tMatch = tRe.exec(inner)) !== null) {
-      tParts.push(decodeXmlEntities(tMatch[1] ?? ''));
-    }
-    strings.push(tParts.join(''));
+    strings.push(xlsxText(siMatch[1] ?? ''));
   }
   return strings;
 }
@@ -231,27 +232,33 @@ function parseWorkbookSheetNames(xml: string): string[] {
   return names;
 }
 
-function extractSheetRows(xml: string, sharedStrings: readonly string[]): string[] {
-  const lines: string[] = [];
-  const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/g;
+function xlsxColumn(attrs: string): number {
+  const letters = /\br\s*=\s*["']([A-Z]{1,3})[1-9]\d*["']/i.exec(attrs)?.[1];
+  if (!letters) return 0;
+  let column = 0;
+  for (const letter of letters.toUpperCase()) column = column * 26 + letter.charCodeAt(0) - 64;
+  return column <= 16_384 ? column : 0; // XFD is the last XLSX column.
+}
+
+function* extractSheetRows(xml: string, sharedStrings: readonly string[]): Generator<string> {
+  const rowRe = /<row\b[^>]*?(?:\/>|>([\s\S]*?)<\/row>)/g;
   let rowMatch: RegExpExecArray | null;
   while ((rowMatch = rowRe.exec(xml)) !== null) {
     const rowXml = rowMatch[1] ?? '';
-    const cells: string[] = [];
-    const cellRe = /<c\b([^>]*)>([\s\S]*?)<\/c>/g;
+    let line = '';
+    let column = 0;
+    let lastValueColumn = 1;
+    const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
     let cellMatch: RegExpExecArray | null;
     while ((cellMatch = cellRe.exec(rowXml)) !== null) {
       const attrs = cellMatch[1] ?? '';
+      column = Math.max(column + 1, xlsxColumn(attrs));
       const body = cellMatch[2] ?? '';
-      const typeMatch = /\bt="([^"]+)"/.exec(attrs);
+      const typeMatch = /\bt\s*=\s*["']([^"']+)["']/.exec(attrs);
       const cellType = typeMatch?.[1] ?? '';
       let value = '';
       if (cellType === 'inlineStr') {
-        const tParts: string[] = [];
-        const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
-        let tm: RegExpExecArray | null;
-        while ((tm = tRe.exec(body)) !== null) tParts.push(decodeXmlEntities(tm[1] ?? ''));
-        value = tParts.join('');
+        value = xlsxText(body);
       } else {
         const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(body);
         const rawV = vMatch ? decodeXmlEntities(vMatch[1] ?? '') : '';
@@ -264,13 +271,14 @@ function extractSheetRows(xml: string, sharedStrings: readonly string[]): string
           value = rawV;
         }
       }
-      cells.push(value.replace(/[\r\n\t]+/g, ' ').trim());
+      value = value.replace(/[\r\n\t]+/g, ' ').trim();
+      if (!value) continue;
+      // Emit gaps only before a value, never for trailing styled blanks.
+      line += '\t'.repeat(column - lastValueColumn) + value;
+      lastValueColumn = column;
     }
-    if (cells.some((c) => c.length > 0)) {
-      lines.push(cells.join('\t'));
-    }
+    if (line) yield line;
   }
-  return lines;
 }
 
 function numericSuffix(path: string): number {
@@ -299,14 +307,23 @@ export function extractXlsx(buf: Buffer): OfficeExtractOutcome {
   const sheetNames = wbBuf ? parseWorkbookSheetNames(wbBuf.toString('utf8')) : [];
 
   const blocks: string[] = [];
+  let textBytes = 0;
   for (let i = 0; i < sheetPaths.length; i += 1) {
     const path = sheetPaths[i]!;
-    const rows = extractSheetRows(zip.entries.get(path)!.toString('utf8'), sharedStrings);
+    const rows: string[] = [];
+    for (const row of extractSheetRows(zip.entries.get(path)!.toString('utf8'), sharedStrings)) {
+      // Sparse coordinates can expand a short XML row into thousands of tabs.
+      textBytes += Buffer.byteLength(row) + 1;
+      if (textBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+        return { ok: false, code: 'file_too_large', message: 'Expanded worksheet text exceeds safety size limit.' };
+      }
+      rows.push(row);
+    }
     if (rows.length === 0) continue;
     const label = sheetNames[i] || `Sheet${i + 1}`;
     blocks.push(`--- Sheet: ${label} ---\n${rows.join('\n')}`);
   }
-  const text = normalizeExtractedText(blocks.join('\n\n'));
+  const text = blocks.join('\n\n');
   if (!text) {
     return { ok: false, code: 'no_extractable_text', message: 'No readable cell values found in .xlsx workbook.' };
   }

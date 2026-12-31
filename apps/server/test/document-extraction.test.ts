@@ -184,6 +184,47 @@ describe('@osmat/server document extraction, HTTP API validation & workspace rea
     }
   });
 
+  it('keeps XLSX values under their headers across omitted and self-closing cells', () => {
+    const buffer = buildZip([
+      { name: 'xl/sharedStrings.xml', content: '<sst><si><t>TBD</t></si></sst>' },
+      { name: 'xl/worksheets/sheet1.xml', content: `<worksheet><sheetData>
+        <row><c t="inlineStr"><is><t>SKU</t></is></c><c t="inlineStr"><is><t>Cost</t></is></c><c t="inlineStr"><is><t>Price</t></is></c></row>
+        <row><c r="A2" t="inlineStr"><is><t>A</t></is></c><c r="C2"><v>99</v></c></row>
+        <row><c r="A3" t="inlineStr"><is><t>B</t></is></c><c r="B3" s="1"/><c r="C3" t="s"><v>0</v></c></row>
+        <row><c r="C4"><v>45</v></c></row>
+      </sheetData></worksheet>` },
+    ]);
+    expect(extractDocumentText({ buffer, name: 'sales.xlsx' })).toMatchObject({
+      ok: true,
+      text: '--- Sheet: Sheet1 ---\nSKU\tCost\tPrice\nA\t\t99\nB\t\tTBD\n\t\t45',
+    });
+  });
+
+  it('preserves empty shared-string positions and quoted cell types in sparse XLSX rows', () => {
+    const buffer = buildZip([
+      { name: 'xl/sharedStrings.xml', content: '<sst><si/><si><t>Stock</t></si></sst>' },
+      { name: 'xl/worksheets/sheet1.xml', content: `<worksheet><sheetData>
+        <row><c r="A1" t="s"><v>0</v></c><c r="C1" t="s"><v>1</v></c></row>
+        <row><c r='B2' t='s'><v>1</v></c><c r='D2' t='inlineStr'><is><r><t/></r><r><t>Shipped</t></r></is></c></row>
+      </sheetData></worksheet>` },
+    ]);
+    expect(extractDocumentText({ buffer, name: 'stock.xlsx' })).toMatchObject({
+      ok: true, text: '--- Sheet: Sheet1 ---\n\t\tStock\n\tStock\t\tShipped',
+    });
+  });
+
+  it('handles multi-letter XLSX columns and counts blank cells even without references', () => {
+    const buffer = buildZip([{ name: 'xl/worksheets/sheet1.xml', content: `<worksheet><sheetData>
+      <row><c r="AA1"><v>27</v></c><c/><c t="b"><v>0</v></c><c r="XFD1" s="1"/></row>
+      <row r="2"/>
+      <row><c/><c t="inlineStr"><is><t>next</t></is></c></row>
+    </sheetData></worksheet>` }]);
+    expect(extractDocumentText({ buffer, name: 'columns.xlsx' })).toMatchObject({
+      ok: true,
+      text: '--- Sheet: Sheet1 ---\n' + '\t'.repeat(26) + '27\t\tFALSE\n\tnext',
+    });
+  });
+
   it('honestly rejects empty, oversized, legacy binary Office, encrypted, corrupted, and scanned PDFs', () => {
     expect(extractDocumentText({ buffer: Buffer.alloc(0), name: 'empty.pdf' })).toMatchObject({ ok: false, code: 'empty_file' });
     expect(extractDocumentText({ buffer: Buffer.alloc(MAX_EXTRACT_DOCUMENT_BYTES + 1), name: 'huge.pdf' })).toMatchObject({ ok: false, code: 'file_too_large' });
