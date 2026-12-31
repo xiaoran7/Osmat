@@ -494,3 +494,250 @@ fn discover_claude_gateway_outcome_for_client_wires_magpie_migration_hint_end_to
         assert_eq!(outcome.migration_hint, None);
     }
 }
+
+fn sample_cached_profile(base_url: &str, source: &str) -> ClaudeGatewayProfile {
+    ClaudeGatewayProfile::new(
+        base_url,
+        "sk-gateway-live",
+        source,
+        vec![ClaudeGatewayModel {
+            name: "claude-sonnet-5".to_string(),
+            label: None,
+            supports_1m: true,
+        }],
+    )
+}
+
+#[test]
+fn desktop_gateway_cache_hits_in_default_disabled_mode_and_preserves_migration_hint() {
+    let cache = RwLock::new(None);
+    let key = (BuiltinMagpieFallback::Disabled, 7);
+    let t0 = Instant::now();
+    let loads = AtomicUsize::new(0);
+
+    // Negative outcome with migration_hint caches in default-disabled mode.
+    let expected_negative = ClaudeGatewayDiscoveryOutcome {
+        profile: None,
+        migration_hint: Some(MAGPIE_MIGRATION_HINT.to_string()),
+    };
+    let first = discover_claude_desktop_gateway_outcome_cached(
+        &cache,
+        key,
+        t0,
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            expected_negative.clone()
+        },
+    );
+    let second = discover_claude_desktop_gateway_outcome_cached(
+        &cache,
+        key,
+        t0 + Duration::from_secs(5),
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: None,
+            }
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert_eq!(first, expected_negative);
+    assert_eq!(second, expected_negative);
+
+    // Positive outcome also caches in default-disabled mode and preserves profile.
+    let positive_cache = RwLock::new(None);
+    let positive_loads = AtomicUsize::new(0);
+    let expected_positive = ClaudeGatewayDiscoveryOutcome {
+        profile: Some(sample_cached_profile(
+            "https://gateway.example/v1",
+            "claude-settings",
+        )),
+        migration_hint: None,
+    };
+    let hit1 = discover_claude_desktop_gateway_outcome_cached(
+        &positive_cache,
+        key,
+        t0,
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            positive_loads.fetch_add(1, Ordering::SeqCst);
+            expected_positive.clone()
+        },
+    );
+    let hit2 = discover_claude_desktop_gateway_outcome_cached(
+        &positive_cache,
+        key,
+        t0 + Duration::from_secs(9),
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            positive_loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: None,
+            }
+        },
+    );
+    assert_eq!(positive_loads.load(Ordering::SeqCst), 1);
+    assert_eq!(hit1, expected_positive);
+    assert_eq!(hit2, expected_positive);
+}
+
+#[test]
+fn desktop_gateway_cache_misses_immediately_on_fallback_or_plugin_generation_change() {
+    let cache = RwLock::new(None);
+    let t0 = Instant::now();
+    let loads = AtomicUsize::new(0);
+
+    let initial = discover_claude_desktop_gateway_outcome_cached(
+        &cache,
+        (BuiltinMagpieFallback::Disabled, 1),
+        t0,
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: Some(MAGPIE_MIGRATION_HINT.to_string()),
+            }
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        initial.migration_hint.as_deref(),
+        Some(MAGPIE_MIGRATION_HINT)
+    );
+
+    // Flipping BuiltinMagpieFallback misses immediately even at the same instant.
+    let legacy_profile = sample_cached_profile(MAGPIE_LOCAL_FALLBACK_URL, "magpie:LocalDefault");
+    let after_toggle = discover_claude_desktop_gateway_outcome_cached(
+        &cache,
+        (BuiltinMagpieFallback::Enabled, 1),
+        t0,
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: Some(legacy_profile.clone()),
+                migration_hint: None,
+            }
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert_eq!(after_toggle.profile, Some(legacy_profile));
+    assert_eq!(after_toggle.migration_hint, None);
+
+    // Bumping plugins::state_generation misses immediately even at the same instant.
+    let after_plugin_bump = discover_claude_desktop_gateway_outcome_cached(
+        &cache,
+        (BuiltinMagpieFallback::Enabled, 2),
+        t0,
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: None,
+            }
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 3);
+    assert_eq!(after_plugin_bump.profile, None);
+    assert_eq!(after_plugin_bump.migration_hint, None);
+}
+
+#[test]
+fn desktop_gateway_cache_expires_after_ttl_and_clears_via_invalidate() {
+    let cache = RwLock::new(None);
+    let key = (BuiltinMagpieFallback::Disabled, 42);
+    let t0 = Instant::now();
+    let loads = AtomicUsize::new(0);
+
+    let first = discover_claude_desktop_gateway_outcome_cached(
+        &cache,
+        key,
+        t0,
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: Some(MAGPIE_MIGRATION_HINT.to_string()),
+            }
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 1);
+    assert_eq!(first.migration_hint.as_deref(), Some(MAGPIE_MIGRATION_HINT));
+
+    // At 10s (TTL boundary), cached entry is expired and loader runs again.
+    let after_ttl = discover_claude_desktop_gateway_outcome_cached(
+        &cache,
+        key,
+        t0 + DESKTOP_GATEWAY_CACHE_TTL,
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: None,
+            }
+        },
+    );
+    assert_eq!(loads.load(Ordering::SeqCst), 2);
+    assert_eq!(after_ttl.migration_hint, None);
+
+    // Global CLAUDE_DESKTOP_GATEWAY_CACHE clears via invalidate_claude_gateway_cache().
+    let _env_lock = GATEWAY_TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    invalidate_claude_gateway_cache();
+    let global_loads = AtomicUsize::new(0);
+    let live_key = current_desktop_gateway_cache_key();
+    let _ = discover_claude_desktop_gateway_outcome_cached(
+        &CLAUDE_DESKTOP_GATEWAY_CACHE,
+        live_key,
+        t0,
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            global_loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: Some(MAGPIE_MIGRATION_HINT.to_string()),
+            }
+        },
+    );
+    let _ = discover_claude_desktop_gateway_outcome_cached(
+        &CLAUDE_DESKTOP_GATEWAY_CACHE,
+        live_key,
+        t0 + Duration::from_secs(1),
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            global_loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: None,
+            }
+        },
+    );
+    assert_eq!(global_loads.load(Ordering::SeqCst), 1);
+
+    invalidate_claude_gateway_cache();
+    let reloaded = discover_claude_desktop_gateway_outcome_cached(
+        &CLAUDE_DESKTOP_GATEWAY_CACHE,
+        live_key,
+        t0 + Duration::from_secs(2),
+        DESKTOP_GATEWAY_CACHE_TTL,
+        || {
+            global_loads.fetch_add(1, Ordering::SeqCst);
+            ClaudeGatewayDiscoveryOutcome {
+                profile: None,
+                migration_hint: None,
+            }
+        },
+    );
+    assert_eq!(global_loads.load(Ordering::SeqCst), 2);
+    assert_eq!(reloaded.migration_hint, None);
+    invalidate_claude_gateway_cache();
+}

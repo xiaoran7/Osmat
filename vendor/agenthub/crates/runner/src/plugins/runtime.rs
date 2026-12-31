@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -11,9 +11,10 @@ use crate::collectors::AcpAppServer;
 
 use super::types::{InstalledPluginRecord, PluginManifest, is_gateway_category};
 
-const METADATA_CACHE_TTL: Duration = Duration::from_secs(10);
+const METADATA_CACHE_TTL: Duration = Duration::from_secs(30);
 const NEGATIVE_METADATA_CACHE_TTL: Duration = Duration::from_secs(30);
 const PLUGIN_RPC_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_PARALLEL_METADATA_WORKERS: usize = 4;
 
 #[derive(Debug, Clone, Default)]
 pub struct PluginMetadataSnapshot {
@@ -26,9 +27,94 @@ pub struct PluginMetadataSnapshot {
     pub models: Vec<Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct InFlightKey {
+    plugin_id: String,
+    version: String,
+    install_dir: String,
+    epoch: (u64, u64),
+}
+
+#[derive(Default)]
+struct InFlightState {
+    completed: bool,
+    snapshot: Option<PluginMetadataSnapshot>,
+}
+
+#[derive(Default)]
+struct InFlightRefresh {
+    state: Mutex<InFlightState>,
+    done: Condvar,
+}
+
+impl InFlightRefresh {
+    fn wait(&self) -> Option<PluginMetadataSnapshot> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !st.completed {
+            st = self.done.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        st.snapshot.clone()
+    }
+
+    fn complete(&self, snapshot: Option<PluginMetadataSnapshot>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.completed = true;
+        st.snapshot = snapshot;
+        self.done.notify_all();
+    }
+}
+
+struct InFlightLeaderGuard {
+    key: InFlightKey,
+    cache_key_version: String,
+    flight: Arc<InFlightRefresh>,
+    finished: bool,
+}
+
+impl InFlightLeaderGuard {
+    fn finish(mut self, snapshot: PluginMetadataSnapshot) -> PluginMetadataSnapshot {
+        if let Ok(mut guard) = metadata_cache().lock() {
+            if guard
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.flight))
+            {
+                guard.in_flight.remove(&self.key);
+            }
+            if guard.epoch_for(&self.key.plugin_id) == self.key.epoch {
+                guard.entries.insert(
+                    self.key.plugin_id.clone(),
+                    (self.cache_key_version.clone(), snapshot.clone()),
+                );
+            }
+        }
+        self.flight.complete(Some(snapshot.clone()));
+        self.finished = true;
+        snapshot
+    }
+}
+
+impl Drop for InFlightLeaderGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Ok(mut guard) = metadata_cache().lock()
+            && guard
+                .in_flight
+                .get(&self.key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.flight))
+        {
+            guard.in_flight.remove(&self.key);
+        }
+        self.flight.complete(None);
+    }
+}
+
 #[derive(Default)]
 struct MetadataCacheState {
     entries: HashMap<String, (String, PluginMetadataSnapshot)>,
+    in_flight: HashMap<InFlightKey, Arc<InFlightRefresh>>,
     plugin_epochs: HashMap<String, u64>,
     global_epoch: u64,
 }
@@ -179,6 +265,24 @@ fn run_probe_rpc(
     }
 }
 
+fn is_discovered_session_workspace_allowed(record: &InstalledPluginRecord, item: &Value) -> bool {
+    let cwd = item
+        .get("cwd")
+        .or_else(|| item.get("workspace_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if cwd.is_empty() || cwd == "." {
+        return record.allowed_workspaces.is_empty();
+    }
+    super::security::validate_plugin_workspace_path(
+        record,
+        Path::new(cwd),
+        &crate::remote_network::is_forbidden_workspace_dir,
+    )
+    .is_ok()
+}
+
 fn collect_secondary_metadata(
     server: &mut AcpAppServer,
     record: &InstalledPluginRecord,
@@ -195,6 +299,9 @@ fn collect_secondary_metadata(
                         .iter()
                         .filter_map(|raw| {
                             normalize_plugin_session(raw, &record.id, &prefix, resumable_allowed)
+                                .filter(|item| {
+                                    is_discovered_session_workspace_allowed(record, item)
+                                })
                         })
                         .collect();
                 }
@@ -264,26 +371,15 @@ pub(crate) fn probe_installed_plugin(record: &InstalledPluginRecord) -> Result<(
     )
 }
 
-pub fn query_plugin_metadata(record: &InstalledPluginRecord) -> PluginMetadataSnapshot {
-    let cache_key_version = format!("{}:{}", record.version, record.install_dir);
-    let expected_epoch = metadata_cache()
-        .lock()
-        .ok()
-        .map(|guard| guard.epoch_for(&record.id));
-    if let Ok(guard) = metadata_cache().lock()
-        && let Some((ver, snap)) = guard.entries.get(&record.id)
-        && *ver == cache_key_version
-    {
-        let ttl = if snap.available == Some(false) && snap.error.is_some() {
-            NEGATIVE_METADATA_CACHE_TTL
-        } else {
-            METADATA_CACHE_TTL
-        };
-        if snap.fetched_at.is_some_and(|at| at.elapsed() < ttl) {
-            return snap.clone();
-        }
+fn metadata_snapshot_ttl(snap: &PluginMetadataSnapshot) -> Duration {
+    if snap.available == Some(false) && snap.error.is_some() {
+        NEGATIVE_METADATA_CACHE_TTL
+    } else {
+        METADATA_CACHE_TTL
     }
+}
 
+fn fetch_plugin_metadata_uncached(record: &InstalledPluginRecord) -> PluginMetadataSnapshot {
     let mut snapshot = PluginMetadataSnapshot {
         fetched_at: Some(Instant::now()),
         ..Default::default()
@@ -299,16 +395,142 @@ pub fn query_plugin_metadata(record: &InstalledPluginRecord) -> PluginMetadataSn
             snapshot.error = Some(err);
         }
     }
-
-    if let Some(expected) = expected_epoch
-        && let Ok(mut guard) = metadata_cache().lock()
-        && guard.epoch_for(&record.id) == expected
-    {
-        guard
-            .entries
-            .insert(record.id.clone(), (cache_key_version, snapshot.clone()));
-    }
     snapshot
+}
+
+type DeferredRefresh = (InstalledPluginRecord, InFlightLeaderGuard);
+
+fn refresh_in_background(pending: Vec<DeferredRefresh>) {
+    if pending.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("plugin-metadata".into())
+        .spawn(move || {
+            for (record, leader) in pending {
+                leader.finish(fetch_plugin_metadata_uncached(&record));
+            }
+        });
+}
+
+fn query_plugin_metadata_with_mode(
+    record: &InstalledPluginRecord,
+    force_refresh: bool,
+    pending: &mut Vec<DeferredRefresh>,
+) -> PluginMetadataSnapshot {
+    let cache_key_version = format!("{}:{}", record.version, record.install_dir);
+    let (leader, stale) = {
+        let Ok(mut guard) = metadata_cache().lock() else {
+            return fetch_plugin_metadata_uncached(record);
+        };
+        let expected_epoch = guard.epoch_for(&record.id);
+        let key = InFlightKey {
+            plugin_id: record.id.clone(),
+            version: record.version.clone(),
+            install_dir: record.install_dir.clone(),
+            epoch: expected_epoch,
+        };
+
+        let cached = guard
+            .entries
+            .get(&record.id)
+            .filter(|(ver, _)| *ver == cache_key_version)
+            .map(|(_, snapshot)| snapshot);
+        if let Some(snapshot) = cached
+            && snapshot
+                .fetched_at
+                .is_some_and(|at| at.elapsed() < metadata_snapshot_ttl(snapshot))
+        {
+            return snapshot.clone();
+        }
+        let stale = cached
+            .filter(|snapshot| !force_refresh && snapshot.fetched_at.is_some())
+            .cloned();
+        if let Some(flight) = guard.in_flight.get(&key).cloned() {
+            drop(guard);
+            return stale
+                .or_else(|| flight.wait())
+                .unwrap_or_else(|| fetch_plugin_metadata_uncached(record));
+        }
+        let flight = Arc::new(InFlightRefresh::default());
+        guard.in_flight.insert(key.clone(), Arc::clone(&flight));
+        let leader = InFlightLeaderGuard {
+            key,
+            cache_key_version,
+            flight,
+            finished: false,
+        };
+        (leader, stale)
+    };
+    if let Some(snapshot) = stale {
+        pending.push((record.clone(), leader));
+        snapshot
+    } else {
+        leader.finish(fetch_plugin_metadata_uncached(record))
+    }
+}
+
+pub fn query_plugin_metadata(record: &InstalledPluginRecord) -> PluginMetadataSnapshot {
+    let mut pending = Vec::new();
+    let snapshot = query_plugin_metadata_with_mode(record, false, &mut pending);
+    refresh_in_background(pending);
+    snapshot
+}
+
+#[cfg(test)]
+pub(crate) fn query_plugin_metadata_fresh(
+    record: &InstalledPluginRecord,
+) -> PluginMetadataSnapshot {
+    query_plugin_metadata_with_mode(record, true, &mut Vec::new())
+}
+
+pub fn query_plugins_metadata_batch(
+    records: &[InstalledPluginRecord],
+) -> Vec<PluginMetadataSnapshot> {
+    match records.len() {
+        0 => Vec::new(),
+        1 => vec![query_plugin_metadata(&records[0])],
+        count => {
+            let worker_count = count.min(MAX_PARALLEL_METADATA_WORKERS);
+            let mut results = vec![PluginMetadataSnapshot::default(); count];
+
+            std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                for start in 0..worker_count {
+                    workers.push(scope.spawn(move || {
+                        let mut pending = Vec::new();
+                        let mut snapshots = Vec::new();
+                        for index in (start..count).step_by(worker_count) {
+                            let snapshot = query_plugin_metadata_with_mode(
+                                &records[index],
+                                false,
+                                &mut pending,
+                            );
+                            snapshots.push((index, snapshot));
+                        }
+                        refresh_in_background(pending);
+                        snapshots
+                    }));
+                }
+                for worker in workers {
+                    for (index, snapshot) in worker.join().expect("plugin metadata worker panicked")
+                    {
+                        results[index] = snapshot;
+                    }
+                }
+            });
+            results
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn expire_cached_metadata_for_test(plugin_id: &str) {
+    if let Ok(mut guard) = metadata_cache().lock()
+        && let Some((_, snap)) = guard.entries.get_mut(plugin_id)
+    {
+        snap.fetched_at = Instant::now().checked_sub(METADATA_CACHE_TTL + Duration::from_secs(5));
+    }
 }
 
 pub(super) fn normalize_plugin_session(

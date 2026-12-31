@@ -2,6 +2,7 @@ use super::*;
 
 fn refresh_after_plugin_mutation() {
     crate::collectors::invalidate_session_caches_for_refresh();
+    crate::claude_gateway::invalidate_claude_gateway_cache();
     crate::model_catalog::invalidate_model_catalog_cache();
     crate::remote_host::force_local_store_scan();
     invalidate_dashboard_summary_cache();

@@ -70,6 +70,7 @@ export interface RemoteRunnerModels {
 export type RemoteRunnerHello = null | {
   host_generation: string;
   device_name?: string;
+  runner_version?: string;
   pending_approvals?: RemotePendingApproval[];
   pending_questions?: RemotePendingQuestion[];
   workspaces: string[];
@@ -123,6 +124,7 @@ export interface RemoteSnapshot {
 export interface RemoteEvent {
   cursor: number;
   runner_id: string;
+  hub_session_id?: string | null;
   payload: {
     type: string;
     receipt_replay?: boolean;
@@ -130,15 +132,17 @@ export interface RemoteEvent {
     pending_questions?: RemotePendingQuestion[];
     event?: {
       kind: string;
+      hub_session_id?: string | null;
       raw?: { params?: Record<string, unknown> };
       approval_id?: string;
       approval?: RemotePendingApproval;
       question_id?: string;
       question?: RemotePendingQuestion;
-      binding?: RemoteBinding;
+      binding?: RemoteBinding | null;
     };
     receipt?: {
       client_cmd_id: string;
+      hub_session_id?: string | null;
       status: string;
       code?: string;
       result?: {
@@ -147,6 +151,7 @@ export interface RemoteEvent {
         approval_id?: string;
         question_id?: string;
         response_sent?: boolean;
+        detached?: boolean;
       };
     };
   };
@@ -168,6 +173,10 @@ export interface RemoteSessionDetail {
   replay_epoch?: string;
   resume?: { transcript: number | null; approvals: number | null } | null;
   commands: RemoteCommandRecord[];
+  events?: RemoteEvent[] | undefined;
+  events_start_cursor?: number | undefined;
+  events_has_more?: boolean | undefined;
+  events_truncated?: boolean | undefined;
 }
 
 export interface MessageImage {

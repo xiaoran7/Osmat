@@ -25,7 +25,7 @@ pub fn collect_codex_local_threads_shared(limit: u32) -> Result<Arc<Value>, Coll
     collect_codex_local_threads_shared_from(&database, limit)
 }
 
-pub(crate) struct CodexLocalThreadsCache {
+struct CodexLocalThreadsCache {
     db_path: PathBuf,
     limit: u32,
     rollout_generation: u64,
@@ -33,12 +33,22 @@ pub(crate) struct CodexLocalThreadsCache {
     db_mtime: Option<SystemTime>,
     wal_len: u64,
     wal_mtime: Option<SystemTime>,
-    data: Arc<Value>,
+    data: Arc<Vec<u8>>,
 }
 
-pub(crate) fn codex_threads_cache() -> &'static RwLock<Option<CodexLocalThreadsCache>> {
+fn codex_threads_cache() -> &'static RwLock<Option<CodexLocalThreadsCache>> {
     static CACHE: OnceLock<RwLock<Option<CodexLocalThreadsCache>>> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub(crate) fn release_codex_catalog() {
+    if let Ok(mut guard) = codex_threads_cache().write() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = history_cache().write() {
+        *guard = None;
+    }
+    super::codex_enrich::clear_enrichment_rows();
 }
 
 pub fn collect_codex_local_threads_from(
@@ -76,7 +86,13 @@ pub fn collect_codex_local_threads_shared_from(
         && c.wal_len == wal_len
         && c.wal_mtime == wal_mtime
     {
-        return Ok(Arc::clone(&c.data));
+        let data = Arc::clone(&c.data);
+        drop(guard);
+        if let Ok(bytes) = zstd::decode_all(data.as_slice())
+            && let Ok(threads) = serde_json::from_slice(&bytes)
+        {
+            return Ok(Arc::new(threads));
+        }
     }
 
     let program = "Codex local state".to_owned();
@@ -269,8 +285,7 @@ pub fn collect_codex_local_threads_shared_from(
             }
             if let Some(t) = session_titles
                 .get(&id)
-                .cloned()
-                .or_else(|| rollout_summary.as_ref().and_then(|s| s.title.clone()))
+                .or_else(|| rollout_summary.as_ref().and_then(|s| s.title.as_ref()))
             {
                 item["title"] = json!(t);
                 item["name"] = json!(t);
@@ -300,7 +315,7 @@ pub fn collect_codex_local_threads_shared_from(
         }
     }
     // Include any on-disk rollouts in sessions/ or archived_sessions/ not present in state_5.sqlite.
-    for (tid, path) in &rollout_index {
+    for (tid, path) in rollout_index.iter() {
         if seen_ids.contains(tid) {
             continue;
         }
@@ -368,9 +383,14 @@ pub fn collect_codex_local_threads_shared_from(
         )
     });
     rows.truncate(limit as usize);
-    let result = Arc::new(json!({ "data": rows, "nextCursor": null }));
+    let mut result = json!({ "nextCursor": null });
+    result["data"] = Value::Array(rows);
+    let result = Arc::new(result);
     super::codex_rollout::catalog_cache::flush();
-    if let Ok(mut guard) = codex_threads_cache().write() {
+    if let Ok(bytes) = serde_json::to_vec(result.as_ref())
+        && let Ok(data) = zstd::encode_all(bytes.as_slice(), 1)
+        && let Ok(mut guard) = codex_threads_cache().write()
+    {
         *guard = Some(CodexLocalThreadsCache {
             db_path: database.to_path_buf(),
             limit,
@@ -379,13 +399,38 @@ pub fn collect_codex_local_threads_shared_from(
             db_mtime: mtime,
             wal_len,
             wal_mtime,
-            data: Arc::clone(&result),
+            data: Arc::new(data),
         });
     }
     Ok(result)
 }
 
-pub(crate) fn merge_local_codex_threads(native: &mut Vec<Value>, local: &[Value]) {
+#[test]
+fn catalog_reads_are_isolated_and_idle_rebuild_preserves_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let database = root.path().join("state_5.sqlite");
+    Connection::open(&database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, created_at INTEGER, updated_at INTEGER);
+                 INSERT INTO threads VALUES ('a', '/work', 1, 1), ('b', '/work', 2, 2);",
+            )
+            .unwrap();
+    let read = || collect_codex_local_threads_from(&database, 2).unwrap();
+    let mut first = read();
+    let original = first["data"].take();
+    assert_eq!(original[0]["id"], "b");
+    assert_eq!(read()["data"], original);
+    release_codex_catalog();
+    assert_eq!(read()["data"], original);
+    let limited = collect_codex_local_threads_from(&database, 1).unwrap();
+    assert_eq!(limited["data"].as_array().unwrap().len(), 1);
+}
+
+pub(crate) fn merge_local_codex_threads(
+    native: &mut Vec<Value>,
+    local: impl IntoIterator<Item = Value>,
+) {
     let by_id: HashMap<String, usize> = native
         .iter()
         .enumerate()
@@ -396,7 +441,7 @@ pub(crate) fn merge_local_codex_threads(native: &mut Vec<Value>, local: &[Value]
             continue;
         };
         let Some(&index) = by_id.get(id) else {
-            native.push(stored.clone());
+            native.push(stored);
             continue;
         };
         let thread = &mut native[index];
@@ -418,23 +463,25 @@ pub(crate) fn merge_local_codex_threads(native: &mut Vec<Value>, local: &[Value]
     }
 }
 
-pub(crate) fn load_codex_history_counts(hist_path: &Path) -> HashMap<String, u64> {
-    static CACHE: OnceLock<
-        RwLock<
-            Option<(
-                PathBuf,
-                u64,
-                Option<SystemTime>,
-                u64,
-                Option<SystemTime>,
-                HashMap<String, u64>,
-            )>,
-        >,
-    > = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new(None));
+type HistoryCounts = Arc<HashMap<String, u64>>;
+type HistoryCache = Option<(
+    PathBuf,
+    u64,
+    Option<SystemTime>,
+    u64,
+    Option<SystemTime>,
+    HistoryCounts,
+)>;
 
+fn history_cache() -> &'static RwLock<HistoryCache> {
+    static CACHE: OnceLock<RwLock<HistoryCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub(crate) fn load_codex_history_counts(hist_path: &Path) -> HistoryCounts {
+    let cache = history_cache();
     let Ok(meta) = fs::metadata(hist_path) else {
-        return HashMap::new();
+        return HistoryCounts::default();
     };
     let db_len = meta.len();
     let db_mtime = meta.modified().ok();
@@ -451,14 +498,14 @@ pub(crate) fn load_codex_history_counts(hist_path: &Path) -> HashMap<String, u64
         && c_wal_len == wal_len
         && c_wal_mtime == wal_mtime
     {
-        return map.clone();
+        return Arc::clone(map);
     }
 
     let Ok(hist_conn) = Connection::open_with_flags(
         hist_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) else {
-        return HashMap::new();
+        return HistoryCounts::default();
     };
     let _ = hist_conn.busy_timeout(Duration::from_millis(500));
     // Prefer the tiny covering index on `thread_turns(thread_id, rollout_ordinal)`
@@ -473,23 +520,24 @@ pub(crate) fn load_codex_history_counts(hist_path: &Path) -> HashMap<String, u64
         "SELECT thread_id, COUNT(*) FROM thread_items WHERE item_type = 'agentMessage' GROUP BY thread_id"
     };
     let Ok(mut stmt) = hist_conn.prepare(query) else {
-        return HashMap::new();
+        return HistoryCounts::default();
     };
     let Ok(rows) = stmt.query_map([], |row| {
         let tid: String = row.get(0)?;
         let count: i64 = row.get(1)?;
         Ok((tid, count.max(0) as u64))
     }) else {
-        return HashMap::new();
+        return HistoryCounts::default();
     };
     let mut history_counts = HashMap::new();
     for row in rows {
         let Ok((tid, count)) = row else {
-            return HashMap::new();
+            return HistoryCounts::default();
         };
         history_counts.insert(tid, count);
     }
 
+    let history_counts = Arc::new(history_counts);
     if let Ok(mut guard) = cache.write() {
         *guard = Some((
             hist_path.to_path_buf(),
@@ -497,7 +545,7 @@ pub(crate) fn load_codex_history_counts(hist_path: &Path) -> HashMap<String, u64
             db_mtime,
             wal_len,
             wal_mtime,
-            history_counts.clone(),
+            Arc::clone(&history_counts),
         ));
     }
     history_counts

@@ -37,8 +37,10 @@ pub(crate) fn is_builtin_magpie_enabled() -> bool {
 /// previous mode.
 ///
 /// Acquires `LEDGER_WALK` so the transition cannot overlap an active store walk.
-/// Enabling [`MagpieUsageSource::Plugin`] clears any cached `magpie_gateway`
-/// records and invalidates derived digests/heat caches when entries were removed.
+/// Enabling [`MagpieUsageSource::Plugin`] synchronously clears local Magpie
+/// price overrides and evicts cached `magpie_gateway` records. Returning to
+/// [`MagpieUsageSource::Builtin`] evicts cached `plugin_usage` records and
+/// invalidates `walked_at` so the next ordinary query resumes built-in scanning.
 pub fn set_magpie_usage_source(source: MagpieUsageSource) -> MagpieUsageSource {
     let _walk = LEDGER_WALK.lock().unwrap_or_else(|err| err.into_inner());
     let prev_raw = MAGPIE_USAGE_SOURCE.swap(source as u8, Ordering::AcqRel);
@@ -46,6 +48,9 @@ pub fn set_magpie_usage_source(source: MagpieUsageSource) -> MagpieUsageSource {
         1 => MagpieUsageSource::Plugin,
         _ => MagpieUsageSource::Builtin,
     };
+    if source == MagpieUsageSource::Plugin {
+        clear_local_magpie_price_cache();
+    }
     if let Ok(mut guard) = ledger_cache().write() {
         match source {
             MagpieUsageSource::Plugin => {
@@ -57,13 +62,52 @@ pub fn set_magpie_usage_source(source: MagpieUsageSource) -> MagpieUsageSource {
                     guard.records_weak = std::sync::Weak::new();
                 }
             }
-            MagpieUsageSource::Builtin if prev != MagpieUsageSource::Builtin => {
-                guard.walked_at = None;
+            MagpieUsageSource::Builtin => {
+                if !guard.plugin_usage.is_empty() {
+                    guard.plugin_usage.clear();
+                    guard.generation = guard.generation.wrapping_add(1).max(1);
+                    guard.heat_cache = None;
+                    guard.digests.clear();
+                    guard.records_weak = std::sync::Weak::new();
+                }
+                if prev != MagpieUsageSource::Builtin {
+                    guard.walked_at = None;
+                }
             }
-            MagpieUsageSource::Builtin => {}
         }
     }
     prev
+}
+
+fn is_enabled_magpie_gateway_plugin(rec: &crate::plugins::InstalledPluginRecord) -> bool {
+    rec.enabled
+        && crate::plugins::is_gateway_category(&rec.manifest.category)
+        && rec.id == "magpie"
+        && rec.manifest.id == rec.id
+}
+
+/// Pure owner selection helper inspecting installed plugin records.
+///
+/// Returns [`MagpieUsageSource::Plugin`] when an enabled Magpie `gateway`
+/// plugin is present, or [`MagpieUsageSource::Builtin`] otherwise.
+pub fn select_magpie_usage_source_from_plugins(
+    records: &[crate::plugins::InstalledPluginRecord],
+) -> MagpieUsageSource {
+    if records.iter().any(is_enabled_magpie_gateway_plugin) {
+        MagpieUsageSource::Plugin
+    } else {
+        MagpieUsageSource::Builtin
+    }
+}
+
+/// Derives the active [`MagpieUsageSource`] owner from installed/enabled
+/// plugins and applies it atomically via [`set_magpie_usage_source`].
+pub fn sync_magpie_usage_source_from_plugins(
+    records: &[crate::plugins::InstalledPluginRecord],
+) -> MagpieUsageSource {
+    let target = select_magpie_usage_source_from_plugins(records);
+    let _ = set_magpie_usage_source(target);
+    target
 }
 
 /// Environment variable that disables built-in Magpie ledger scanning
@@ -146,6 +190,14 @@ impl LocalMagpiePriceCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .is_none_or(|g| g.0.is_none() && g.1.is_empty())
+    }
+
+    #[cfg(test)]
     pub(crate) fn lookup_in_home(&self, model_name: &str, home: &Path) -> Option<ModelPrice> {
         self.lookup_with_candidates(model_name, || {
             vec![home.join(".config").join("magpie").join("settings.json")]
@@ -191,7 +243,7 @@ impl LocalMagpiePriceCache {
     }
 }
 
-fn local_magpie_price_cache() -> &'static LocalMagpiePriceCache {
+pub(crate) fn local_magpie_price_cache() -> &'static LocalMagpiePriceCache {
     static CACHE: OnceLock<LocalMagpiePriceCache> = OnceLock::new();
     CACHE.get_or_init(LocalMagpiePriceCache::default)
 }
@@ -406,6 +458,19 @@ struct MagpieUsageLine<'a> {
     provider: crate::collectors::JsonOptStr<'a>,
 }
 
+pub(crate) fn normalize_magpie_agent_id(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude_code" | "claude-code" => "claude_code",
+        "claude-desktop" | "claude_desktop" => "claude_desktop",
+        "codex" => "codex",
+        "gemini" | "gemini-cli" | "gemini_cli" => "gemini_cli",
+        "agy" | "antigravity" => "antigravity",
+        "grok" | "grok_build" => "grok_build",
+        "zcode" | "opencode" => "zcode",
+        _ => "claude_code",
+    }
+}
+
 pub(crate) fn read_magpie_usage_log(
     path: &Path,
     routed: &HashMap<String, String>,
@@ -445,17 +510,7 @@ pub(crate) fn read_magpie_usage_log(
         else {
             continue;
         };
-        let raw_agent = val.agent.as_deref().unwrap_or("").to_ascii_lowercase();
-        let agent: &'static str = match raw_agent.as_str() {
-            "claude" | "claude_code" | "claude-code" => "claude_code",
-            "claude-desktop" | "claude_desktop" => "claude_desktop",
-            "codex" => "codex",
-            "gemini" | "gemini-cli" | "gemini_cli" => "gemini_cli",
-            "agy" | "antigravity" => "antigravity",
-            "grok" | "grok_build" => "grok_build",
-            "zcode" | "opencode" => "zcode",
-            _ => "claude_code",
-        };
+        let agent = normalize_magpie_agent_id(val.agent.as_deref().unwrap_or(""));
         let status = val.status.0.unwrap_or(200);
         let err_str = val
             .err_type
