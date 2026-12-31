@@ -91,6 +91,19 @@ function createMemWorkspace(files: Record<string, string>): WorkspaceOperations 
 }
 
 describe('isomorphic code-outline & token prefilter', () => {
+  it('distinguishes Rust const functions from ordinary constants', () => {
+    const { symbols } = extractRegexCodeOutline('power.rs', [
+      'pub const RESUME: u32 = 7;',
+      'pub const fn is_resume(event: u32) -> bool { event == RESUME }',
+      'const unsafe fn read_raw() -> u32 { 0 }',
+    ].join('\n'));
+    expect(symbols).toMatchObject([
+      { name: 'RESUME', kind: 'const', line: 1, exported: true },
+      { name: 'is_resume', kind: 'function', line: 2, exported: true },
+      { name: 'read_raw', kind: 'function', line: 3, exported: false },
+    ]);
+  });
+
   it('splits dotted queries into lowercased tokens and prefilters text accurately', () => {
     expect(splitSymbolQueryTokens('AuthService.verify')).toEqual(['authservice', 'verify']);
     expect(splitSymbolQueryTokens('  ProductRunRegistry.pruneRecentFinished  ')).toEqual([

@@ -14,7 +14,7 @@ export interface CodeOutlineResult {
 const CODE_OUTLINE_EXT_RE = /\.(?:ts|tsx|js|jsx|mjs|cjs|rs|py|kt|java|go)$/i;
 
 const RUST_LINE_RE =
-  /^\s*(pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe)\s+)*(fn|struct|enum|trait|type|const|impl)(?:\s*<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  /^\s*(pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*(fn|struct|enum|trait|type|const|impl)(?:\s*<[^>]*>)?\s+([A-Za-z_][A-Za-z0-9_]*)/;
 
 const PYTHON_LINE_RE = /^([ \t]*)(?:async\s+)?(def|class)\s+([A-Za-z_][A-Za-z0-9_]*)/;
 
