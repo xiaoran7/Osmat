@@ -4,6 +4,7 @@ import type {
   AgentHookRunner,
   ModelDescriptor,
   OsmatDiyProfile,
+  RunStreamSseEvent,
   WireStreamFn,
   WireTurnRequest,
   WireTurnResult,
@@ -13,7 +14,9 @@ import {
   analyzeTaskPrompt,
   routeTaskAndModel,
   runAdaptiveAgentLoop,
+  runPreToolUseHook,
 } from '../src/index.js';
+import { ABORTED_LOOP_MESSAGE } from '../src/agent-loop-helpers.js';
 
 const MODEL: ModelDescriptor = {
   id: 'claude-opus-4.6',
@@ -332,5 +335,239 @@ describe('adaptive agent loop lifecycle hooks', () => {
     expect(res.ok).toBe(true);
     expect(execShell).not.toHaveBeenCalled();
     expect(preToolSpy).not.toHaveBeenCalled();
+  });
+
+  it('settles tool_end and tool_result before run_error when PreToolUse aborts and resolves', async () => {
+    const { workspace, execShell } = createWorkspace();
+    const controller = new AbortController();
+    const events: RunStreamSseEvent[] = [];
+
+    const hookRunner: AgentHookRunner = async (input) => {
+      if (input.hookName === 'PreToolUse') {
+        controller.abort();
+        return { errorMessage: 'PreToolUse cancelled by user' };
+      }
+      return {};
+    };
+
+    const streamTurn: WireStreamFn = async (): Promise<WireTurnResult> => ({
+      ok: true,
+      text: 'Running shell',
+      thinking: '',
+      toolCalls: [{ id: 'tc-pre-resolve', name: 'exec_shell', inputJson: '{"command":"echo hi"}', input: { command: 'echo hi' } }],
+      stopReason: 'tool_use',
+      usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      ttftMs: 5,
+      protocolUsed: 'anthropic-messages',
+    });
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: 'Run echo hi',
+      sessionId: 'sess-hooks-abort-resolve',
+      model: MODEL,
+      decision: makeDecision(),
+      diy: DIY,
+      streamTurn,
+      workspace,
+      hookRunner,
+      permissionPolicy: 'full',
+      signal: controller.signal,
+      onLoopEvent: (ev) => events.push(ev),
+    });
+
+    expect(res.ok).toBe(false);
+    expect(execShell).not.toHaveBeenCalled();
+    const toolStarts = events.filter((e) => e.type === 'tool_start');
+    const toolEnds = events.filter((e) => e.type === 'tool_end');
+    const runErrors = events.filter((e) => e.type === 'run_error');
+    expect(toolStarts).toHaveLength(1);
+    expect(toolEnds).toHaveLength(1);
+    expect(runErrors).toHaveLength(1);
+    expect(toolEnds[0]!.toolCallId).toBe('tc-pre-resolve');
+    expect(toolEnds[0]!.status).toBe('failed');
+    expect(toolEnds[0]!.isError).toBe(true);
+    expect(toolEnds[0]!.outputPreview).toContain('PreToolUse cancelled by user');
+    expect(events.findIndex((e) => e.type === 'tool_end')).toBeLessThan(events.findIndex((e) => e.type === 'run_error'));
+    expect(runErrors[0]!.aborted).toBe(true);
+    expect(res.entries.filter((e) => e.kind === 'tool_call' && e.toolCallId === 'tc-pre-resolve' && e.toolStatus === 'failed')).toHaveLength(1);
+    expect(res.entries.filter((e) => e.kind === 'tool_result' && e.toolCallId === 'tc-pre-resolve' && e.toolStatus === 'failed' && e.isError === true)).toHaveLength(1);
+  });
+
+  it('settles tool_end and tool_result before run_error when PreToolUse aborts and throws', async () => {
+    const { workspace, execShell } = createWorkspace();
+    const controller = new AbortController();
+    const events: RunStreamSseEvent[] = [];
+
+    const hookRunner: AgentHookRunner = async (input) => {
+      if (input.hookName === 'PreToolUse') {
+        controller.abort();
+        throw new Error('Hook runner aborted');
+      }
+      return {};
+    };
+
+    const streamTurn: WireStreamFn = async (): Promise<WireTurnResult> => ({
+      ok: true,
+      text: 'Running shell',
+      thinking: '',
+      toolCalls: [{ id: 'tc-pre-throw', name: 'exec_shell', inputJson: '{"command":"echo hi"}', input: { command: 'echo hi' } }],
+      stopReason: 'tool_use',
+      usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      ttftMs: 5,
+      protocolUsed: 'anthropic-messages',
+    });
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: 'Run echo hi',
+      sessionId: 'sess-hooks-abort-throw',
+      model: MODEL,
+      decision: makeDecision(),
+      diy: DIY,
+      streamTurn,
+      workspace,
+      hookRunner,
+      permissionPolicy: 'full',
+      signal: controller.signal,
+      onLoopEvent: (ev) => events.push(ev),
+    });
+
+    expect(res.ok).toBe(false);
+    expect(execShell).not.toHaveBeenCalled();
+    const toolEnds = events.filter((e) => e.type === 'tool_end');
+    const runErrors = events.filter((e) => e.type === 'run_error');
+    expect(events.filter((e) => e.type === 'tool_start')).toHaveLength(1);
+    expect(toolEnds).toHaveLength(1);
+    expect(runErrors).toHaveLength(1);
+    expect(toolEnds[0]!.toolCallId).toBe('tc-pre-throw');
+    expect(toolEnds[0]!.status).toBe('failed');
+    expect(toolEnds[0]!.isError).toBe(true);
+    expect(toolEnds[0]!.outputPreview).toContain('Hook runner aborted');
+    expect(events.findIndex((e) => e.type === 'tool_end')).toBeLessThan(events.findIndex((e) => e.type === 'run_error'));
+    expect(runErrors[0]!.aborted).toBe(true);
+    const toolResults = res.entries.filter((e) => e.kind === 'tool_result' && e.toolCallId === 'tc-pre-throw');
+    expect(toolResults).toHaveLength(1);
+    expect(toolResults[0]?.toolStatus).toBe('failed');
+    expect(toolResults[0]?.isError).toBe(true);
+    expect(toolResults[0]?.content).toContain('Hook runner aborted');
+  });
+
+  it('settles aborted tool call when signal is already aborted before PreToolUse runs or aborted during warning recording', async () => {
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const hookSpy = vi.fn(async () => ({}));
+    const emitToolExchange = vi.fn();
+    const emitToolEnd = vi.fn();
+    const appendEntry = vi.fn((partial) => ({ id: 'e-1', parentId: null, timestamp: '', harnessMode: 'pi-sovereign' as const, ...partial }));
+
+    const outcome = await runPreToolUseHook({
+      hookRunner: hookSpy,
+      sessionId: 'sess-pre-aborted',
+      signal: preAborted.signal,
+      appendEntry,
+      call: { id: 'tc-already-aborted', name: 'exec_shell', inputJson: '{}', input: {} },
+      deferredPostToolNotes: [],
+      emitToolExchange,
+      emitToolEnd,
+    });
+
+    expect(outcome).toBe('aborted');
+    expect(hookSpy).not.toHaveBeenCalled();
+    expect(emitToolExchange).toHaveBeenCalledTimes(1);
+    expect(emitToolExchange).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'tc-already-aborted' }),
+      'failed',
+      ABORTED_LOOP_MESSAGE,
+      true,
+      undefined,
+    );
+    expect(emitToolEnd).toHaveBeenCalledTimes(1);
+    expect(emitToolEnd).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'tc-already-aborted' }),
+      'failed',
+      true,
+      ABORTED_LOOP_MESSAGE,
+    );
+
+    const warnController = new AbortController();
+    const warnExchange = vi.fn();
+    const warnEnd = vi.fn();
+    const warnOutcome = await runPreToolUseHook({
+      hookRunner: async () => ({ warnings: ['Slow hook warning'] }),
+      sessionId: 'sess-warn-aborted',
+      signal: warnController.signal,
+      appendEntry: (partial) => {
+        warnController.abort();
+        return { id: 'e-2', parentId: null, timestamp: '', harnessMode: 'pi-sovereign' as const, ...partial };
+      },
+      call: { id: 'tc-warn-aborted', name: 'exec_shell', inputJson: '{}', input: {} },
+      deferredPostToolNotes: [],
+      emitToolExchange: warnExchange,
+      emitToolEnd: warnEnd,
+    });
+
+    expect(warnOutcome).toBe('aborted');
+    expect(warnExchange).toHaveBeenCalledTimes(1);
+    expect(warnEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not double-emit tool_end or tool_result when PreToolUse cancel: true coincides with an abort', async () => {
+    const { workspace, execShell } = createWorkspace();
+    const controller = new AbortController();
+    const events: RunStreamSseEvent[] = [];
+
+    const hookRunner: AgentHookRunner = async (input) => {
+      if (input.hookName === 'PreToolUse') {
+        return { cancel: true, errorMessage: 'Blocked by security hook' };
+      }
+      return {};
+    };
+
+    const streamTurn: WireStreamFn = async (): Promise<WireTurnResult> => ({
+      ok: true,
+      text: 'Running shell',
+      thinking: '',
+      toolCalls: [{ id: 'tc-block-abort', name: 'exec_shell', inputJson: '{"command":"echo hi"}', input: { command: 'echo hi' } }],
+      stopReason: 'tool_use',
+      usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      ttftMs: 5,
+      protocolUsed: 'anthropic-messages',
+    });
+
+    const res = await runAdaptiveAgentLoop({
+      prompt: 'Run echo hi',
+      sessionId: 'sess-hooks-block-abort',
+      model: MODEL,
+      decision: makeDecision(),
+      diy: DIY,
+      streamTurn,
+      workspace,
+      hookRunner,
+      permissionPolicy: 'full',
+      signal: controller.signal,
+      onLoopEvent: (ev) => {
+        events.push(ev);
+        if (ev.type === 'tool_end' && ev.toolCallId === 'tc-block-abort') {
+          controller.abort();
+        }
+      },
+    });
+
+    expect(res.ok).toBe(false);
+    expect(execShell).not.toHaveBeenCalled();
+    const toolStarts = events.filter((e) => e.type === 'tool_start');
+    const toolEnds = events.filter((e) => e.type === 'tool_end');
+    const runErrors = events.filter((e) => e.type === 'run_error');
+    expect(toolStarts).toHaveLength(1);
+    expect(toolEnds).toHaveLength(1);
+    expect(toolEnds[0]!.status).toBe('blocked');
+    expect(toolEnds[0]!.isError).toBe(true);
+    expect(runErrors).toHaveLength(1);
+    expect(runErrors[0]!.aborted).toBe(true);
+    const toolCalls = res.entries.filter((e) => e.kind === 'tool_call' && e.toolCallId === 'tc-block-abort');
+    const toolResults = res.entries.filter((e) => e.kind === 'tool_result' && e.toolCallId === 'tc-block-abort');
+    expect(toolCalls).toHaveLength(1);
+    expect(toolCalls[0]?.toolStatus).toBe('blocked');
+    expect(toolResults).toHaveLength(1);
+    expect(toolResults[0]?.toolStatus).toBe('blocked');
   });
 });

@@ -17,6 +17,7 @@ import type {
   WireConversationMessage,
   WireToolCall,
 } from '@osmat/protocol';
+import { settleAbortedToolCall } from './agent-loop-tool-surface.js';
 
 type AppendEntryFn = (
   partial: Omit<SessionTreeEntry, 'id' | 'parentId' | 'timestamp' | 'harnessMode'>,
@@ -110,7 +111,16 @@ export async function runPreToolUseHook(
   },
 ): Promise<'proceed' | 'blocked' | 'aborted'> {
   if (!ctx.hookRunner) return 'proceed';
-  if (ctx.signal?.aborted) return 'aborted';
+  const settleAborted = (content?: string): 'aborted' => {
+    settleAbortedToolCall({
+      call: ctx.call,
+      content,
+      emitToolExchange: ctx.emitToolExchange,
+      emitToolEnd: ctx.emitToolEnd,
+    });
+    return 'aborted';
+  };
+  if (ctx.signal?.aborted) return settleAborted();
   try {
     const out = await ctx.hookRunner(
       {
@@ -125,8 +135,9 @@ export async function runPreToolUseHook(
       },
       ctx.signal ? { signal: ctx.signal } : undefined,
     );
-    if (ctx.signal?.aborted) return 'aborted';
+    if (ctx.signal?.aborted) return settleAborted(out?.errorMessage);
     recordHookWarnings(ctx.appendEntry, 'PreToolUse', out);
+    if (ctx.signal?.aborted) return settleAborted(out?.errorMessage);
     if (out?.cancel) {
       const reason = out.errorMessage?.trim() || `PreToolUse hook blocked "${ctx.call.name}".`;
       const blockedMsg = `[HOOK_BLOCKED:PreToolUse] ${reason}`;
@@ -140,7 +151,9 @@ export async function runPreToolUseHook(
     }
     return 'proceed';
   } catch (err) {
-    if (ctx.signal?.aborted) return 'aborted';
+    if (ctx.signal?.aborted) {
+      return settleAborted(err instanceof Error ? err.message : err == null ? undefined : String(err));
+    }
     const reason = err instanceof Error ? err.message : String(err);
     const blockedMsg = `[HOOK_BLOCKED:PreToolUse] Hook runner failed (fail-closed): ${reason}`;
     ctx.emitToolExchange(ctx.call, 'blocked', blockedMsg, true);
