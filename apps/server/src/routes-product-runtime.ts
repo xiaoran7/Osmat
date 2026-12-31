@@ -97,7 +97,7 @@ export async function handleProductRuntimeRoute(
     const rawMode: HarnessMode = typeof body.harnessMode === 'string' ? (body.harnessMode as HarnessMode) : (existingSession?.harnessMode ?? settings.defaultHarnessMode);
     const harnessMode = resolveEffectiveHarnessMode(rawMode, strengthProfile);
     const { permissionPolicy } = resolveRuntimePermissionConfig({
-      requestedPolicy: parseRequestedPermissionPolicy(body.permissionPolicy),
+      requestedPolicy: parseRequestedPermissionPolicy(body.permissionPolicy) ?? existingSession?.permissionPolicy,
       requestedMode: harnessMode,
     });
     const executionPlane: ExecutionPlane = typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : (existingSession?.executionPlane ?? settings.defaultExecutionPlane);
@@ -313,7 +313,7 @@ export async function handleProductRuntimeRoute(
     const rawMode: HarnessMode = typeof body.harnessMode === 'string' ? (body.harnessMode as HarnessMode) : (session?.harnessMode ?? settings.defaultHarnessMode);
     const requestedMode = resolveEffectiveHarnessMode(rawMode, strengthProfile);
     const webSearchMode: WebSearchMode = isWebSearchMode(body.webSearchMode) ? body.webSearchMode : 'auto';
-    const permissionPolicy = parseRequestedPermissionPolicy(body.permissionPolicy);
+    const requestedPermissionPolicy = parseRequestedPermissionPolicy(body.permissionPolicy);
     const explicitBodyEffort = body.effort === '' ? '' : isReasoningEffort(body.effort) ? body.effort : undefined;
     const requestedEffort = explicitBodyEffort !== undefined
       ? explicitBodyEffort
@@ -350,6 +350,7 @@ export async function handleProductRuntimeRoute(
         ...(personaDefaultsForNew ?? {}),
         ...(explicitBodyEffort !== undefined ? { effort: explicitBodyEffort } : {}),
         ...(requestedModelId ? { modelId: requestedModelId } : {}),
+        ...(requestedPermissionPolicy ? { permissionPolicy: requestedPermissionPolicy } : {}),
         harnessMode: requestedMode, executionPlane: requestedPlane,
       });
     } else {
@@ -366,6 +367,7 @@ export async function handleProductRuntimeRoute(
         ...(persistModel && parsedGenParams.hasField ? { generationParams: parsedGenParams.value ?? null } : {}),
         agentId: requestedAgentId, strengthProfile,
         ...(persistModel ? { modelId: requestedModelId } : {}),
+        ...(persistModel && requestedPermissionPolicy ? { permissionPolicy: requestedPermissionPolicy } : {}),
         harnessMode: requestedMode, executionPlane: requestedPlane,
       }) ?? session;
     }
@@ -601,7 +603,7 @@ export async function handleProductRuntimeRoute(
       const useTieredTools = body.tieredTools !== false;
       const priorCount = session.entries.length;
       const { permissionPolicy: effectivePermissionPolicy, enableLiveApprovals } = resolveRuntimePermissionConfig({
-        requestedPolicy: permissionPolicy,
+        requestedPolicy: requestedPermissionPolicy ?? session.permissionPolicy,
         requestedMode,
         disableApprovals: body.disableApprovals === true,
         enableApprovals: body.enableApprovals === true,
