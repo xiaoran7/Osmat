@@ -84,6 +84,8 @@ pub struct SelfTestBenchmarkReport {
     pub windowed_shell_private_mb: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_release_tray_working_set_mb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_release_tray_private_mb: Option<f64>,
     pub remaining_webview_children_after_close: usize,
     pub cloak_verified: bool,
 }
@@ -97,7 +99,8 @@ pub(crate) fn build_self_test_benchmark_report(
 ) -> SelfTestBenchmarkReport {
     let (idle_tray_working_set_mb, idle_tray_private_mb) = idle_memory_mb.unzip();
     let (windowed_shell_working_set_mb, windowed_shell_private_mb) = windowed_memory_mb.unzip();
-    let post_release_tray_working_set_mb = post_release_memory_mb.map(|(ws, _)| ws);
+    let (post_release_tray_working_set_mb, post_release_tray_private_mb) =
+        post_release_memory_mb.unzip();
     let ok = cloak_verified
         && remaining_webview_children_after_close == 0
         && idle_memory_mb.is_some()
@@ -111,6 +114,7 @@ pub(crate) fn build_self_test_benchmark_report(
         windowed_shell_working_set_mb,
         windowed_shell_private_mb,
         post_release_tray_working_set_mb,
+        post_release_tray_private_mb,
         remaining_webview_children_after_close,
         cloak_verified,
     }
@@ -458,6 +462,10 @@ mod tests {
             value.get("postReleaseTrayWorkingSetMb"),
             Some(&serde_json::json!(14.0))
         );
+        assert_eq!(
+            value.get("postReleaseTrayPrivateMb"),
+            Some(&serde_json::json!(7.0))
+        );
     }
 
     #[test]
@@ -472,6 +480,7 @@ mod tests {
                     "windowedShellWorkingSetMb",
                     "windowedShellPrivateMb",
                     "postReleaseTrayWorkingSetMb",
+                    "postReleaseTrayPrivateMb",
                 ][..],
             ),
             (
@@ -483,13 +492,14 @@ mod tests {
                     "idleTrayWorkingSetMb",
                     "idleTrayPrivateMb",
                     "postReleaseTrayWorkingSetMb",
+                    "postReleaseTrayPrivateMb",
                 ][..],
             ),
             (
                 Some((12.5, 6.25)),
                 Some((48.0, 24.5)),
                 None,
-                &["postReleaseTrayWorkingSetMb"][..],
+                &["postReleaseTrayWorkingSetMb", "postReleaseTrayPrivateMb"][..],
                 &[
                     "idleTrayWorkingSetMb",
                     "idleTrayPrivateMb",

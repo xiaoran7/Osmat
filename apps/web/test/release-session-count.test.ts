@@ -10,6 +10,30 @@ function session(id: string, loaded: number, entryCount?: number): PersistentCha
 }
 
 describe('local usage count on summaries and cache eviction', () => {
+  it('tolerates incomplete old records and accounts for tool input text', () => {
+    const rows = ['active', 'old', 'tool'].map(id => session(id, 1));
+    Object.assign(rows[1]!.entries[0]!, { images: [null, {}], documents: [{}], thinkingBlocks: [{}], toolCalls: {} });
+    rows[2]!.entries[0]!.toolInput = { content: 'x'.repeat(5_000_000) };
+    const pruned = pruneCachedSessionEntries(['old', 'tool'], rows, 'active', null, true);
+    expect(pruned.map(row => row.entries.length)).toEqual([1, 1, 0]);
+  });
+
+  it('drops oversized inactive histories only when they can be reloaded', () => {
+    const rows = ['active', 'streaming', 'small', 'large'].map(id => session(id, 1, 32));
+    const image = { mediaType: 'image/png' as const, dataBase64: 'x'.repeat(5 * 1024 * 1024) };
+    rows[3]!.entries[0]!.images = [image];
+    const order = rows.map(row => row.sessionId);
+    const prune = (enabled: boolean) => pruneCachedSessionEntries(order, rows, 'active', 'streaming', enabled);
+    const pruned = prune(true);
+    expect(pruned.map(row => row.entries.length)).toEqual([1, 1, 1, 0]);
+    expect(pruned[3]!.entryCount).toBe(32);
+    expect(pruned[2]).toBe(rows[2]);
+    rows[0]!.entries[0]!.images = [image];
+    rows[1]!.entries[0]!.images = [image];
+    expect(prune(true).map(row => row.entries.length)).toEqual([1, 1, 0, 0]);
+    expect(prune(false)).toBe(rows);
+  });
+
   it('counts summary rows and hydrated rows without double counting', () => {
     const rows = [session('a', 0, 12), session('b', 0, 8), session('c', 6)];
     expect(rows.reduce((total, row) => total + knownSessionEntryCount(row), 0)).toBe(26);
