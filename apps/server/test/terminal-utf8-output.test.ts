@@ -77,6 +77,18 @@ afterEach(() => {
 });
 
 describe('decodeUtf8Tail & Utf8TailRing', () => {
+  it.each([
+    [['abcdefgh', 'i'], 'bcdefghi'],
+    [['ab', 'cde', 'fghijk'], 'defghijk'],
+    [['X中文', 'Z!'], '中文Z!'],
+    [['中文', 'abcd'], '文abcd'],
+  ] as const)('keeps the complete UTF-8 tail of %j across chunk boundaries', (chunks, expected) => {
+    const ring = new Utf8TailRing(8);
+    for (const chunk of chunks) ring.push(Buffer.from(chunk));
+    expect(ring.toUtf8()).toBe(expected);
+    expect(ring.overflow).toBe(true);
+  });
+
   it('owns its bytes and retains the exact tail across growth, wrap and split characters', () => {
     const limit = 5000;
     const ring = new Utf8TailRing(limit);
