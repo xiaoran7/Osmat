@@ -74,10 +74,41 @@ export function isSpeechPlaybackSupported(): boolean {
 
 export function normalizeReadableText(markdown: string): string {
   if (!markdown) return '';
-  let text = markdown.replace(/\r\n?/g, '\n');
-  text = text.replace(/^[ \t]*```[^\n]*\n[\s\S]*?(?:^[ \t]*```[ \t]*(?:\n|$)|(?![\s\S]))/gm, '\n');
-  text = text.replace(/^[ \t]*~~~[^\n]*\n[\s\S]*?(?:^[ \t]*~~~[ \t]*(?:\n|$)|(?![\s\S]))/gm, '\n');
-  text = text.replace(/```[\s\S]*?```/g, ' ');
+  let fence: { marker: string; depth: number } | undefined;
+  let paragraphDepth = 0;
+  const lines = markdown.split(/\r\n?|\n/).map((line) => {
+    const prefix = /^(?: {0,3}>[ \t]?)*/.exec(line)![0];
+    const depth = prefix.split('>').length - 1;
+    const body = line.slice(prefix.length);
+    const match = /^[ \t]*(`{3,}|~{3,})(.*)$/s.exec(body);
+    if (fence && depth < fence.depth) fence = undefined;
+    if (fence) {
+      if (depth === fence.depth && match?.[1]?.startsWith(fence.marker) && /^[ \t]*$/.test(match[2]!)) fence = undefined;
+      return '';
+    }
+    if (match && (match[1]![0] === '~' || !match[2]!.includes('`'))) {
+      fence = { marker: match[1]!, depth };
+      paragraphDepth = 0;
+      return '';
+    }
+    if (/^[ \t]*$/.test(body)) {
+      paragraphDepth = 0;
+      return '';
+    }
+    if (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)$)/.test(body)) {
+      paragraphDepth = 0;
+      return `\n${body}\n`;
+    }
+    if (depth > paragraphDepth || /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+[^ \t]/.test(body)) {
+      paragraphDepth = depth;
+      return '\n' + body;
+    }
+    return body;
+  });
+  let text = lines.join('\n')
+    .split(/\n(?=\n)/)
+    .map(block => block.replace(/(?<!`)(`{3,})(?!`)[\s\S]*?(?<!`)\1(?!`)/g, ' '))
+    .join('\n');
   text = text.replace(/~~~[\s\S]*?~~~/g, ' ');
   text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
   text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
@@ -86,7 +117,6 @@ export function normalizeReadableText(markdown: string): string {
   text = text.replace(/<https?:\/\/[^>]+>/gi, '');
   text = text.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');
   text = text.replace(/[ \t]+#+[ \t]*$/gm, '');
-  text = text.replace(/^[ \t]*>[ \t]?/gm, '');
   text = text.replace(/^[ \t]*(?:[-*_][ \t]*){3,}$/gm, '');
   text = text.replace(/^[ \t]*[-*+][ \t]+/gm, '');
   text = text.replace(/`([^`\n]+)`/g, '$1');

@@ -209,6 +209,75 @@ describe('speechPlayback utility', () => {
     expect(normalizeReadableText('   \n\t  ')).toBe('');
   });
 
+  it.each(['~~~~', '````'])('matches %s fences by character and minimum length', (fence) => {
+    const other = fence[0] === '~' ? '````' : '~~~~';
+    const block = [fence + 'md', fence.slice(1), other, fence + 'text', 'hidden', fence].join('\n');
+    expect(normalizeReadableText(block)).toBe('');
+    expect(normalizeReadableText(['Summary', block, 'Conclusion'].join('\r\n'))).toBe('Summary\nConclusion');
+    expect(normalizeReadableText([fence, 'hidden', fence + fence, 'After'].join('\n'))).toBe('After');
+    expect(normalizeReadableText(['Intro', fence, 'hidden'].join('\n'))).toBe('Intro');
+  });
+
+  it.each(['\n', '\r\n'])('keeps prose after leading inline code with %j line endings', (newline) => {
+    for (const length of [3, 4, 5, 6]) {
+      const ticks = '`'.repeat(length);
+      for (const indent of ['', ' ', '  ', '   ']) {
+        const line = `${indent}${ticks}foo${ticks} prose`;
+        expect(normalizeReadableText(['Intro', line].join(newline))).toBe('Intro\nprose');
+        expect(normalizeReadableText([line, 'After'].join(newline))).toBe('prose\nAfter');
+      }
+    }
+    expect(normalizeReadableText('```foo`bar\nAfter')).toContain('After');
+    expect(normalizeReadableText('~~~lang`name\nhidden\n~~~\nAfter')).toBe('After');
+  });
+
+  it.each(['\n', '\r\n'])('skips multiline code spans within one paragraph with %j line endings', newline => {
+    for (const ticks of ['```', '````']) {
+      const lines = [`Intro ${ticks}foo`, `  bar${ticks} prose`];
+      expect(normalizeReadableText(lines.join(newline))).toBe('Intro prose');
+      for (const boundary of ['', '  ', '# Chapter', '- Item', '> Quote', '~~~\nhidden\n~~~']) {
+        const readable = normalizeReadableText([lines[0], boundary, lines[1]].join(newline));
+        expect(readable).toContain('foo');
+        expect(readable).toContain('bar');
+      }
+    }
+  });
+
+  it.each(['\r', '\n', '\r\n'])('keeps code spans within the same quoted paragraph with %j line endings', newline => {
+    for (const prefix of ['> ', '>> ', '> > ', '  >\t']) {
+      const start = `${prefix}Intro \`\`\`foo`;
+      const end = `${prefix}bar\`\`\` prose`;
+      expect(normalizeReadableText([start, end].join(newline))).toBe('Intro prose');
+      expect(normalizeReadableText([start, 'bar``` prose'].join(newline))).toBe('Intro prose');
+      expect(normalizeReadableText([start, 'middle', end].join(newline))).toBe('Intro prose');
+      expect(normalizeReadableText([prefix + '```', prefix + 'hidden', 'Outside'].join(newline))).toBe('Outside');
+      for (const boundary of ['', prefix, '# Heading', '- Item', '1. Item', '---', `${prefix}# Heading`, `${prefix}- Item`, `${prefix}> Nested`]) {
+        const readable = normalizeReadableText([start, boundary, end].join(newline));
+        expect(readable).toContain('foo');
+        expect(readable).toContain('bar');
+      }
+    }
+  });
+
+  it.each(['\n', '\r\n'])('only starts an interrupting ordered list at one with %j line endings', newline => {
+    for (const continuation of ['2. bar', '0) bar', '0012. bar', '    1. bar', '1.   ', '+   ']) {
+      const body = ['Intro ```foo', continuation, 'end``` prose'].join(newline);
+      expect(normalizeReadableText(body)).toBe('Intro prose');
+    }
+    for (const start of ['1. bar', '1) bar', '   01. bar']) {
+      const body = ['Intro ```foo', start, 'end``` prose'].join(newline);
+      expect(normalizeReadableText(body)).toContain('bar');
+    }
+  });
+
+  it.each(['\u3000', '\u00a0'])('does not treat %j as Markdown fence padding', (space) => {
+    for (const fence of ['```', '~~~~']) {
+      expect(normalizeReadableText(`Intro\n${space}${fence}literal\nConclusion`)).toContain('Conclusion');
+      const block = ['Intro', fence, `${fence}${space}`, 'hidden', ` \t${fence}\t`, 'Conclusion'];
+      expect(normalizeReadableText(block.join('\n'))).toBe('Intro\nConclusion');
+    }
+  });
+
   it('toggles playback, resolves BCP-47 language from locale, and replaces an active utterance', () => {
     const { speak, cancel, utterances } = installSpeechHost({ languages: ['fr-FR', 'en-GB', 'zh-Hant-TW'] });
     const listener = vi.fn();

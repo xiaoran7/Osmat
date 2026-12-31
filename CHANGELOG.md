@@ -197,6 +197,7 @@
 - 修复未验证本机身份的 `localDirect` 执行器劫持远端会话选择的问题：在 `agentHubNativeHandoff.ts` 新增 `resolveVerifiedLocalRunnerId` 并在 `applyExplicitRemoteSelection` 与 `useAgentHubStore` 预加载过滤中强制校验 `verifiedLocalRunnerId`，使未验证或已降级为仅网关的执行器点击时稳定打开远端会话且不被预加载跳过，同时保留已验证本机直连会话的原生移交与缓存保护。
 - Android 凭据批次写入失败后修复进程内仍读到新配置的问题：按键恢复上次保存的密文，保留无关项；若恢复提交也失败，向调用方报告磁盘状态未确认。
 - 修复 Android 端多键凭据保存（`saveAgentHubConfig`、`saveMagpiePluginConfig`、`saveGatewayConfig` 及旧默认配置清理）逐键异步 `apply()` 与先删后写可能导致的凭据清空或半写入问题：`AndroidMasterKeySupport.SecretStorage` 新增内存暂存批量提交（`commitBatch`），所有加密与删除均在内存中完成并通过单次同步 `SharedPreferences.Editor.commit()` 原子落盘，`commit()` 返回 `false` 时抛出 `IOException` 且不污染内存缓存，Keystore 中途失败时保留既有凭据不变，并补充回归单元测试。
+- 朗读时跳过跨越引用续行的代码，即使后续行省略了引用标记；遇到真实段落边界时保留后面的正文。
 - Hub 打开旧版 v13 数据库时会补建分支分页索引，避免升级后第一次读取已有分支报 `no such index`。不改库版本，不重写会话。
 - 修复远程桌面 JPEG 轮询首帧门控（`RemoteDesktopStage.tsx`、`remoteDesktopInput.ts`）：仅在首帧成功解码绘制到画布或经解码校验后缓冲至 `pendingFirstFrameRef` 时才切换连接态并隐藏状态卡；首帧返回 `unchanged: true`、空载荷或损坏 JPEG 时清空 `lastHash`、按首帧失败阈值（`maxErrs = 2`）退避重试，二次成功即平滑恢复，连续失败则停止轮询并在 `.rd-status-card` 展示本地化错误，保留已连接后的 `unchanged` 空闲退避与 H.264 推流路径，并补充回归单测。
 - 侧聊迁入右栏后，桌面沿用父容器高度，移动抽屉和会话菜单的视口宽度及备用高度按 `--osmat-css-zoom` 折算，避免放大后底部输入栏或菜单项被裁切。已有 `--vvh` 时直接使用，不重复折算。
@@ -390,6 +391,7 @@
 - 本机及远端输入菜单覆盖输入栏，移动端查找、菜单和提示词不自动聚焦文本框。工作圈按 Bash、Python、Git 等活动切换图标。Android 浮窗调整为 304 × 568 dp，支持全屏返回同一会话并保留草稿。
 - 修复系统未提供文本类型时 `Dockerfile` 和 `Makefile` 被误判为二进制附件的问题。本机会话可直接引用内容，AgentHub 远端会话按已有规则以 UTF-8 发送小型文本附件（#1642）。
 - 增加独立侧聊，使用默认模型，不调用工具或改写主会话；可单次引用最近四条可见消息。按工作站关联子会话标题和父级。ACP 执行中可读回用户消息，完成时沿用同一 ID，首段输出前失败时回滚。
+- 本机和工作站朗读消息时按字符和长度匹配代码围栏。围栏缩进与闭合标记后只接受空格和制表符；反引号围栏的信息串不能再含反引号。三个以上等长反引号包围的行内代码可在同一段或同层引用内跨行，遇到分段、标题、引用层级切换、列表或围栏则保留后续正文。只有从 1 开始且有内容的有序列表才能中断段落，其他数字标记不再导致代码被读出。
 - 中英文 README 改用同一会话的桌面修复和手机追问演示，展示包邮规则的代码差异、边界测试和实付对比，附 vivo 真机浏览器截图。
 - 补充 Android 回环监听重绑后的 SSE 回放回归测试（#1121）：过期游标返回 410 `replay_gap`，有效边界游标可按序读到重绑前后的事件。未改变运行时行为。
 - 修复 `@osmat/harness` Shell 守卫对 `sed` 粘连/组合短参数与脚本写文件的漏判：抽离纯同构模块 `packages/harness/src/collab-shell-sed.ts`（`inspectSedMutation`），按左到右解析 `-i` 备份后缀（保持 `-i.bak`/`-ie`/`-i ''` 语义）、`-e`/`-f` 粘连与组合短参（如 `-es/a/b/`、`-nes/a/b/`、`-fscript.sed`、`-nfscript.sed`）及 `--expression`/`--file`，扫描静态内联脚本中的 `w`/`W`/`s///w` 写文件命令（跳过正则、`s///` 替换体、`y///` 转换及 `/dev/null`）并对 `-f`/`--file`、动态脚本和空写入目标执行 fail-closed 拦截，同步补充回归与目标提取单测。
