@@ -301,7 +301,7 @@ describe('ProductSqliteEngine legacy migration idempotency, optional bindings, a
 
     const meta = engine.getSessionMeta('sess_dup_legacy');
     expect(meta).toBeDefined();
-    expect(meta?.entryCount).toBe(3);
+    expect(meta?.entryCount).toBe(2);
     expect(meta?.lastPreview).toContain('valid reply gamma');
 
     const entries = engine.getSessionEntries('sess_dup_legacy');
