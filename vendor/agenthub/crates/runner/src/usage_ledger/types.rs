@@ -88,6 +88,31 @@ pub fn intern(s: &str) -> Arc<str> {
     }
 }
 
+/// Per-query local cache in front of [`intern`] to avoid repeated global `RwLock` lookups.
+#[derive(Default)]
+pub(crate) struct LocalInterner {
+    cache: HashMap<String, Arc<str>>,
+}
+
+impl LocalInterner {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn intern(&mut self, s: String) -> Arc<str> {
+        if let Some(hit) = self.cache.get(&s) {
+            return Arc::clone(hit);
+        }
+        let arc = intern(&s);
+        self.cache.insert(s, Arc::clone(&arc));
+        arc
+    }
+
+    pub(crate) fn intern_opt(&mut self, opt: Option<String>) -> Option<Arc<str>> {
+        opt.map(|s| self.intern(s))
+    }
+}
+
 /// Drops interned strings whose sole remaining reference lives in [`INTERNER`]
 /// (`Arc::strong_count == 1`) and shrinks excess bucket capacity.
 pub(crate) fn prune_interner() -> usize {
