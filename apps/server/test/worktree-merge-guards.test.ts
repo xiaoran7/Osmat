@@ -77,7 +77,7 @@ describe('WorktreeSlotManager merge safety guards', () => {
     expect(existsSync(join(repo, 'src', 'feature.ts'))).toBe(true);
   });
 
-  it('skips git merge --abort and preserves original Git stderr on non-conflict merge failure without MERGE_HEAD', async () => {
+  it('rejects a locked main index before auto-committing the slot or starting a merge', async () => {
     const repo = initGitRepo();
     const arbiter = new RepoArbiter();
     const worktreesRoot = makeTempDir('osmat-merge-guard-wt-');
@@ -87,7 +87,7 @@ describe('WorktreeSlotManager merge safety guards', () => {
     const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Lock Failure Merge' })).slot!;
     writeFileSync(join(slot.worktreePath, 'src', 'locked-merge.ts'), 'export const x = 1;\n', 'utf8');
 
-    // A stale index.lock causes `git merge --no-ff` to fail without creating MERGE_HEAD
+    const slotHead = runGit(slot.worktreePath, ['rev-parse', 'HEAD']);
     const indexLockPath = join(repo, '.git', 'index.lock');
     writeFileSync(indexLockPath, '', 'utf8');
     try {
@@ -98,9 +98,15 @@ describe('WorktreeSlotManager merge safety guards', () => {
       expect(failed.error).toContain('index.lock');
       expect(failed.error).not.toContain('MERGE_HEAD missing');
       expect(existsSync(join(repo, '.git', 'MERGE_HEAD'))).toBe(false);
+      expect(existsSync(indexLockPath)).toBe(true);
+      expect(existsSync(join(repo, 'src', 'locked-merge.ts'))).toBe(false);
+      expect(runGit(slot.worktreePath, ['rev-parse', 'HEAD'])).toBe(slotHead);
+      expect(readFileSync(join(slot.worktreePath, 'src', 'locked-merge.ts'), 'utf8')).toContain('export const x');
     } finally {
       rmSync(indexLockPath, { force: true });
     }
+    expect(await mgr.mergeSlot(slot.slotId)).toMatchObject({ ok: true, cleanedUp: true });
+    expect(existsSync(join(repo, 'src', 'locked-merge.ts'))).toBe(true);
   });
 
   it('supports detached HEAD slot creation and merge, and rejects moved detached HEAD with MAIN_BRANCH_MISMATCH', async () => {

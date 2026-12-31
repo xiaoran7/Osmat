@@ -10,7 +10,7 @@ const FULL_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
 
 export type MainRepoGitStateCheck =
   | { ok: true }
-  | { ok: false; code: 'MAIN_GIT_OPERATION_IN_PROGRESS'; error: string };
+  | { ok: false; code: 'MAIN_GIT_OPERATION_IN_PROGRESS' | 'MERGE_FAILED'; error: string };
 
 export type MainBaseMatchCheck =
   | { ok: true }
@@ -32,6 +32,10 @@ export async function verifyMainRepoGitState(
         error: `Main repository has an in-progress Git operation (${marker}). Finish or abort it before merging.`,
       };
     }
+  }
+  // Git can leave MERGE_HEAD behind if the index is locked and the abort also fails.
+  if (existsSync(join(gitDir, 'index.lock'))) {
+    return { ok: false, code: 'MERGE_FAILED', error: 'Main repository index.lock exists. Retry when the index is available.' };
   }
   return { ok: true };
 }
