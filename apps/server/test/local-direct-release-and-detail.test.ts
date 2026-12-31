@@ -297,7 +297,7 @@ describe('fetchLocalSessionDetailFallback workspace ID mapping and AbortSignal f
     expect((emptyDetail.body.binding as Record<string, unknown>).workspace_path).toBe('');
   });
 
-  it('maps raw OS workspace_path using cachedLiveSnap.workspaceLabels in local-only mode', async () => {
+  it('maps local workspace paths after the idle runner snapshots expire', async () => {
     const runnerId = 'runner-local-only';
     const rawPath = '/srv/projects/osmat';
     const expectedWsId = runnerWorkspaceId(rawPath);
@@ -337,7 +337,25 @@ describe('fetchLocalSessionDetailFallback workspace ID mapping and AbortSignal f
       return Response.json({}, { status: 404 });
     }, runnerId);
 
-    await client.fetchLiveSnapshot();
+    vi.useFakeTimers();
+    try {
+      await client.fetchLocalSessionSnapshot();
+      await client.fetchLiveSnapshot();
+      const epoch = client['epoch'];
+      expect(epoch.cachedLiveSnap?.snap.sessions).toHaveLength(1);
+      expect(epoch.cachedSessionSnap).not.toBeNull();
+      vi.advanceTimersByTime(1_500);
+      await client.fetchLocalSnapshotLight(true);
+      vi.advanceTimersByTime(500);
+      expect(epoch.cachedLiveSnap).toBeNull();
+      expect(epoch.cachedSessionSnap).toBeNull();
+      expect(epoch.cachedLightSnap).not.toBeNull();
+      vi.advanceTimersByTime(1_500);
+      expect(epoch.cachedLightSnap).toBeNull();
+      expect(epoch.lastKnownCursor?.cursor).toBe(5);
+    } finally {
+      vi.useRealTimers();
+    }
     const detail = await client.fetchLocalSessionDetailFallback(runnerId, 'hub-local-only');
     expect(detail.handled).toBe(true);
     expect(detail.status).toBe(200);

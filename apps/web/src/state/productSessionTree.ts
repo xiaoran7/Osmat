@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import {
+  estimateSessionEntryBytes,
   indexSiblingBranches,
   normalizeGenerationParams,
   normalizeLegacyFlatEntryParents,
@@ -382,6 +383,7 @@ export function buildLiveRunPlaceholderSession(
 }
 
 const MAX_RETAINED_SESSION_ENTRIES = 10;
+const MAX_CACHED_SESSION_BYTES = 8 * 1024 * 1024;
 
 /** Records a session as recently opened/hydrated (mutates caller-owned ref array outside React state updaters). */
 export function recordHydratedSession(lruOrder: string[], sessionId: string): void {
@@ -399,7 +401,6 @@ export function knownSessionEntryCount(session: PersistentChatSession): number {
     : session.entries.length;
 }
 
-/** Pure helper keeping full message arrays for the active, streaming, and 10 most recent hydrated sessions (metadata preserved). */
 export function pruneCachedSessionEntries(
   lruOrder: readonly string[],
   sessions: PersistentChatSession[],
@@ -407,21 +408,33 @@ export function pruneCachedSessionEntries(
   streamingId: string | null,
   enabled: boolean,
 ): PersistentChatSession[] {
-  if (!enabled || sessions.length <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
+  if (!enabled || sessions.length <= 1) return sessions;
   const hydratedById = new Map<string, PersistentChatSession>();
-  for (const s of sessions) if (s.entries.length > 0) hydratedById.set(s.sessionId, s);
-  if (hydratedById.size <= MAX_RETAINED_SESSION_ENTRIES) return sessions;
-  const keep = new Set<string>([activeId]);
-  if (streamingId) keep.add(streamingId);
-  for (let i = lruOrder.length - 1; i >= 0 && keep.size < MAX_RETAINED_SESSION_ENTRIES; i -= 1) {
-    const sid = lruOrder[i]!;
-    if (hydratedById.has(sid)) keep.add(sid);
+  for (const session of sessions) {
+    if (session.entries.length) hydratedById.set(session.sessionId, session);
   }
-  if (keep.size < MAX_RETAINED_SESSION_ENTRIES) {
-    for (const s of sessions) {
-      if (keep.size >= MAX_RETAINED_SESSION_ENTRIES) break;
-      if (s.entries.length > 0) keep.add(s.sessionId);
+  const keep = new Set<string>();
+  let remaining = MAX_CACHED_SESSION_BYTES;
+  const retain = (id: string, pinned = false) => {
+    const session = hydratedById.get(id);
+    if (!session) return;
+    hydratedById.delete(id);
+    let bytes = 0;
+    for (const entry of session.entries) {
+      bytes += estimateSessionEntryBytes(entry);
+      if (bytes > remaining) break;
     }
+    if (!pinned && bytes > remaining) return;
+    remaining -= bytes;
+    keep.add(id);
+  };
+  const hasSpace = () => keep.size < MAX_RETAINED_SESSION_ENTRIES && remaining > 0;
+  retain(activeId, true);
+  if (streamingId) retain(streamingId, true);
+  for (let index = lruOrder.length - 1; index >= 0 && hasSpace(); index--) retain(lruOrder[index]!);
+  for (const id of hydratedById.keys()) {
+    if (!hasSpace()) break;
+    retain(id);
   }
   let changed = false;
   const pruned = sessions.map((s) => {

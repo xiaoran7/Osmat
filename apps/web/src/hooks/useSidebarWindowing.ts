@@ -176,8 +176,6 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
   } = params;
 
   const isActive = itemKeys.length > threshold;
-  const isActiveRef = useRef(isActive);
-  isActiveRef.current = isActive;
   const heightCacheRef = useRef<Map<string, number>>(new Map());
   const mountedElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const rowObserverRef = useRef<ResizeObserver | null>(null);
@@ -185,8 +183,18 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
   const [viewportHeight, setViewportHeight] = useState(0);
   const [measureVersion, setMeasureVersion] = useState(0);
   const measureRafRef = useRef<number | null>(null);
-  const itemKeysRef = useRef(itemKeys);
-  itemKeysRef.current = itemKeys;
+  const positions = useMemo(() => {
+    const indexByKey = new Map<string, number>();
+    if (isActive) itemKeys.forEach((key, index) => indexByKey.set(key, index));
+    return indexByKey;
+  }, [itemKeys, isActive]);
+  const layout = useMemo(() => ({
+    offsets: buildRowOffsets({ itemKeys, heights: heightCacheRef.current, threshold, defaultRowHeight, gap }),
+    positions,
+    changes: new Map<number, number>(),
+  }), [itemKeys, positions, threshold, defaultRowHeight, gap, measureVersion]);
+  const layoutRef = useRef(layout);
+  layoutRef.current = layout;
 
   const scheduleMeasureBump = useCallback(() => {
     if (measureRafRef.current !== null || typeof requestAnimationFrame !== 'function') return;
@@ -195,6 +203,22 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
       setMeasureVersion((v) => v + 1);
     });
   }, []);
+
+  const measure = useCallback((key: string, height: number, anchor: number) => {
+    const prevHeight = heightCacheRef.current.get(key) ?? defaultRowHeight;
+    if (height <= 0 || height === prevHeight) return 0;
+    heightCacheRef.current.set(key, height);
+    const { offsets, positions, changes } = layoutRef.current;
+    const index = positions.get(key);
+    if (!offsets || index === undefined) return 0;
+    let rowTop = offsets[index]!;
+    for (const [changedIndex, delta] of changes) {
+      if (changedIndex < index) rowTop += delta;
+    }
+    changes.set(index, (changes.get(index) ?? 0) + height - prevHeight);
+    scheduleMeasureBump();
+    return computeScrollAnchorAdjustment(rowTop, anchor, prevHeight, height);
+  }, [defaultRowHeight, scheduleMeasureBump]);
 
   useEffect(() => () => {
     if (measureRafRef.current !== null && typeof cancelAnimationFrame === 'function') {
@@ -253,7 +277,7 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
     if (!isActive || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver((entries) => {
       const scrollEl = scrollContainerRef.current;
-      let changed = false;
+      const anchor = scrollEl?.scrollTop ?? 0;
       let scrollDelta = 0;
 
       for (const entry of entries) {
@@ -261,34 +285,12 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
         const key = el.dataset.rowKey;
         if (!key) continue;
         const boxHeight = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
-        const nextHeight = Math.round(boxHeight);
-        if (nextHeight <= 0) continue;
-        const prevHeight = heightCacheRef.current.get(key) ?? defaultRowHeight;
-        if (Math.abs(nextHeight - prevHeight) < 0.5) continue;
-
-        if (scrollEl && scrollEl.scrollTop > 0) {
-          const keys = itemKeysRef.current;
-          let rowTop = 0;
-          for (let i = 0; i < keys.length; i += 1) {
-            if (keys[i] === key) break;
-            rowTop += (heightCacheRef.current.get(keys[i]!) ?? defaultRowHeight) + gap;
-          }
-          scrollDelta += computeScrollAnchorAdjustment(
-            rowTop,
-            scrollEl.scrollTop + scrollDelta,
-            prevHeight,
-            nextHeight,
-          );
-        }
-
-        heightCacheRef.current.set(key, nextHeight);
-        changed = true;
+        scrollDelta += measure(key, Math.round(boxHeight), anchor + scrollDelta);
       }
 
       if (scrollEl && Math.abs(scrollDelta) >= 0.5) {
-        scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + scrollDelta);
+        scrollEl.scrollTop = Math.max(0, anchor + scrollDelta);
       }
-      if (changed) scheduleMeasureBump();
     });
 
     rowObserverRef.current = observer;
@@ -300,7 +302,7 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
       observer.disconnect();
       if (rowObserverRef.current === observer) rowObserverRef.current = null;
     };
-  }, [defaultRowHeight, gap, isActive, scheduleMeasureBump, scrollContainerRef]);
+  }, [isActive, measure, scrollContainerRef]);
 
   const measureRowRef = useCallback((key: string, el: HTMLElement | null) => {
     const prevEl = mountedElsRef.current.get(key);
@@ -313,39 +315,15 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
       mountedElsRef.current.set(key, el);
       rowObserverRef.current?.observe(el);
       const measured = Math.round(el.getBoundingClientRect?.().height ?? 0);
-      if (measured > 0) {
-        const cachedHeight = heightCacheRef.current.get(key);
-        const prevHeight = cachedHeight ?? defaultRowHeight;
-        if (Math.abs(measured - prevHeight) >= 0.5) {
-          heightCacheRef.current.set(key, measured);
-          if (isActiveRef.current) {
-            const scrollEl = scrollContainerRef.current;
-            if (scrollEl && scrollEl.scrollTop > 0) {
-              const keys = itemKeysRef.current;
-              let rowTop = 0;
-              for (let i = 0; i < keys.length; i += 1) {
-                if (keys[i] === key) break;
-                rowTop += (heightCacheRef.current.get(keys[i]!) ?? defaultRowHeight) + gap;
-              }
-              const delta = computeScrollAnchorAdjustment(rowTop, scrollEl.scrollTop, prevHeight, measured);
-              if (Math.abs(delta) >= 0.5) scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + delta);
-            }
-            scheduleMeasureBump();
-          }
-        } else if (cachedHeight === undefined) {
-          heightCacheRef.current.set(key, measured);
-        }
-      }
+      const scrollEl = scrollContainerRef.current;
+      const delta = measure(key, measured, scrollEl?.scrollTop ?? 0);
+      if (scrollEl && delta) scrollEl.scrollTop = Math.max(0, scrollEl.scrollTop + delta);
     }
-  }, [defaultRowHeight, gap, scheduleMeasureBump, scrollContainerRef]);
+  }, [measure, scrollContainerRef]);
 
-  const offsets = useMemo(
-    () => buildRowOffsets({ itemKeys, heights: heightCacheRef.current, threshold, defaultRowHeight, gap }),
-    [itemKeys, threshold, defaultRowHeight, gap, measureVersion],
-  );
   const range = computeSidebarWindowRange({
     itemKeys, heights: heightCacheRef.current, scrollTop, viewportHeight, overscan, pinnedIndex,
-  }, offsets);
+  }, layout.offsets);
 
   return { ...range, measureRowRef };
 }

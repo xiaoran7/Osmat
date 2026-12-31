@@ -6,6 +6,7 @@
  */
 import {
   deriveBranchPreview,
+  estimateSessionEntryBytes,
   formatSessionEntryPreview,
   isValidTodoWriteEntry,
   resolveEffectiveSessionLeafId,
@@ -121,14 +122,17 @@ export function applyIncomingEntriesToSession(
   indexById: Map<string, number>,
   incomingEntries: readonly SessionTreeEntry[],
   prevHasBranches: boolean,
-): { deltaRows: Array<{ seq: number; entry: SessionTreeEntry }>; nextHasBranches: boolean } {
+): { deltaRows: Array<{ seq: number; entry: SessionTreeEntry }>; nextHasBranches: boolean; byteDelta: number } {
   let nextHasBranches = prevHasBranches;
+  let byteDelta = 0;
   const deltaRows: Array<{ seq: number; entry: SessionTreeEntry }> = [];
   for (let i = 0; i < incomingEntries.length; i += 1) {
     const cloned = cloneEntry(incomingEntries[i]!);
+    byteDelta += estimateSessionEntryBytes(cloned);
     const prevIdx = indexById.get(cloned.id);
     if (prevIdx !== undefined) {
       const prevEntry = entries[prevIdx]!;
+      byteDelta -= estimateSessionEntryBytes(prevEntry);
       if (
         !nextHasBranches &&
         entries.length > 1 &&
@@ -148,7 +152,7 @@ export function applyIncomingEntriesToSession(
       deltaRows.push({ seq: nextSeq, entry: cloned });
     }
   }
-  return { deltaRows, nextHasBranches };
+  return { deltaRows, nextHasBranches, byteDelta };
 }
 
 /**
@@ -163,7 +167,7 @@ export function applySessionAppendMutation(
   todos: readonly TodoChecklistItem[] | undefined,
   preserveActiveLeaf: boolean,
   now: string,
-): Array<{ seq: number; entry: SessionTreeEntry }> {
+) {
   let indexById = indexes.get(existing.sessionId);
   if (!indexById) {
     indexById = new Map();
@@ -177,7 +181,7 @@ export function applySessionAppendMutation(
     incomingEntries,
     preserveActiveLeaf,
   });
-  const { deltaRows, nextHasBranches } = applyIncomingEntriesToSession(
+  const { deltaRows, nextHasBranches, byteDelta } = applyIncomingEntriesToSession(
     existing.entries,
     indexById,
     incomingEntries,
@@ -202,5 +206,5 @@ export function applySessionAppendMutation(
   meta.lastPreview = useFastPath
     ? deriveIncrementalAppendPreview(meta.lastPreview, incomingEntries)
     : deriveBranchPreview(existing.entries, existing.activeLeafId);
-  return deltaRows;
+  return { deltaRows, byteDelta };
 }
