@@ -218,12 +218,7 @@ export function buildDovetAgentToolsRuntime(params: {
         const baseClientMsgId = explicitClientMsgId ?? `agent-${randomUUID()}`;
         const textClientMsgId = filePath ? derivePartClientMessageId(baseClientMsgId, ':text') : baseClientMsgId;
         const fileClientMsgId = text ? derivePartClientMessageId(baseClientMsgId, ':file') : baseClientMsgId;
-        const extraMeta: DovetMessageMeta = {
-          kind: 'delivery',
-          source: 'osmat-agent',
-          sessionId: params.sessionId,
-          clientMessageId: textClientMsgId,
-          ...(summary ? { summary } : {}),
+        const meeting = {
           ...(typeof call.input.role === 'string' && call.input.role.trim() ? { role: call.input.role.trim().slice(0, 48) } : {}),
           ...(typeof call.input.round === 'number' && Number.isFinite(call.input.round) ? { round: call.input.round } : {}),
           ...(typeof call.input.replyTo === 'number' && Number.isFinite(call.input.replyTo) ? { replyTo: call.input.replyTo } : {}),
@@ -232,7 +227,15 @@ export function buildDovetAgentToolsRuntime(params: {
         const dedup = getDovetSendDeduplicator(store);
         const out: Record<string, unknown> = { ok: true, room };
         if (text) {
-          const sendTextTask = (signal?: AbortSignal) => client.sendText({ text, room, meta: extraMeta, signal });
+          const meta: DovetMessageMeta = {
+            kind: 'delivery',
+            source: 'osmat-agent',
+            sessionId: params.sessionId,
+            clientMessageId: textClientMsgId,
+            ...(summary ? { summary } : {}),
+            ...meeting,
+          };
+          const sendTextTask = (signal?: AbortSignal) => client.sendText({ text, room, meta, signal });
           const textRes = explicitClientMsgId
             ? await dedup.run(
               { serverUrl: client.serverUrl, room, operation: 'text', clientMessageId: textClientMsgId },
@@ -259,6 +262,7 @@ export function buildDovetAgentToolsRuntime(params: {
             filePath,
             room,
             summary,
+            meeting,
             sessionId: params.sessionId,
             clientMessageId: fileClientMsgId,
             allowSidecar,
@@ -304,11 +308,22 @@ export function buildDovetAgentToolsRuntime(params: {
           ...(m.meta?.summary ? { summary: m.meta.summary } : {}),
           time: m.time,
         }));
-        return {
-          ok: true,
-          isError: false,
-          content: JSON.stringify({ ok: true, room: page.room, count: compact.length, total: page.total, items: compact }).slice(0, 14_000),
-        };
+        const encode = (items: typeof compact) => JSON.stringify({
+          ok: true, room: page.room, count: items.length, total: page.total, truncated: items.length < page.items.length, items,
+        });
+        let content = encode(compact);
+        let excess = content.length - 14_000;
+        if (excess > 0) {
+          const oldestFirst = [...compact].sort((a, b) => a.id - b.id);
+          let start = 0;
+          // Drop whole oldest messages, counting JSON escapes and the separating comma.
+          while (excess > 0 && start < compact.length) {
+            excess -= JSON.stringify(oldestFirst[start++]).length + 1;
+          }
+          const kept = new Set(oldestFirst.slice(start));
+          content = encode(compact.filter(item => kept.has(item)));
+        }
+        return { ok: true, isError: false, content };
       }
 
       if (call.name === 'dovet_pull') {

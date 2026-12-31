@@ -462,19 +462,17 @@ describe('@osmat/server Dovet send idempotency, shared upload abort ref-counting
     expect(textPosts).toBe(0);
 
     // 2. Same clientMessageId retried delivers text + file only ONCE
-    const first = await agentRt!.execute({
-      name: 'dovet_deliver',
-      input: { text: 'valid note', path: 'valid.txt', clientMessageId: 'agent-good-1' },
-    });
-    const repeat = await agentRt!.execute({
-      name: 'dovet_deliver',
-      input: { text: 'valid note', path: 'valid.txt', clientMessageId: 'agent-good-1' },
-    });
+    const meeting = { role: 'reviewer', round: 3, replyTo: 42, summary: 'review' };
+    const input = { ...meeting, text: 'valid note', path: 'valid.txt', clientMessageId: 'agent-good-1' };
+    const first = await agentRt!.execute({ name: 'dovet_deliver', input });
+    const repeat = await agentRt!.execute({ name: 'dovet_deliver', input });
     expect(first?.ok).toBe(true);
     expect(repeat?.ok).toBe(true);
     expect(textPosts).toBe(1);
     expect(finishPosts).toBe(1);
     expect(JSON.parse(first!.content)).toEqual(JSON.parse(repeat!.content));
+    expect(stored[0]?.meta).toMatchObject({ ...meeting, source: 'osmat-agent', clientMessageId: 'agent-good-1:text' });
+    expect(stored[1]?.meta).toMatchObject({ ...meeting, source: 'osmat', clientMessageId: 'agent-good-1:file' });
 
     // 3. Partial failure (text committed, file init 502) returns textMessageId and retry skips duplicate text
     failNextUploadInit = true;
@@ -500,18 +498,13 @@ describe('@osmat/server Dovet send idempotency, shared upload abort ref-counting
     // 4. Max-length (128-char) clientMessageId preserves :text/:file <=128 chars and reconciles dropped finish receipt
     const maxLenId = 'm'.repeat(128);
     dropNextFinish = true;
-    const maxFirst = await agentRt!.execute({
-      name: 'dovet_deliver',
-      input: { text: 'max len note', path: 'valid.txt', clientMessageId: maxLenId },
-    });
+    const maxInput = { text: 'max len note', path: 'valid.txt', clientMessageId: maxLenId };
+    const maxFirst = await agentRt!.execute({ name: 'dovet_deliver', input: maxInput });
     expect(maxFirst?.ok).toBe(false);
     expect(textPosts).toBe(3);
     expect(finishPosts).toBe(3);
 
-    const maxRetry = await agentRt!.execute({
-      name: 'dovet_deliver',
-      input: { text: 'max len note', path: 'valid.txt', clientMessageId: maxLenId },
-    });
+    const maxRetry = await agentRt!.execute({ name: 'dovet_deliver', input: maxInput });
     expect(maxRetry?.ok).toBe(true);
     expect(textPosts).toBe(3);
     expect(finishPosts).toBe(3);
@@ -522,6 +515,11 @@ describe('@osmat/server Dovet send idempotency, shared upload abort ref-counting
     expect(expectedFileKey.length).toBe(128);
     expect(stored.some((m) => (m.meta as Record<string, unknown> | undefined)?.clientMessageId === expectedTextKey)).toBe(true);
     expect(stored.some((m) => (m.meta as Record<string, unknown> | undefined)?.clientMessageId === expectedFileKey)).toBe(true);
+
+    const fileOnly = { ...meeting, path: 'valid.txt', clientMessageId: 'agent-file-only' };
+    const sent = await agentRt!.execute({ name: 'dovet_deliver', input: fileOnly });
+    expect(sent?.ok).toBe(true);
+    expect(stored.at(-1)?.meta).toMatchObject({ ...meeting, source: 'osmat', clientMessageId: fileOnly.clientMessageId });
   });
 
   it('fails closed with DOVET_RECONCILE_FAILED when GET /messages returns 503 after dropped receipt, then recovers with 1 copy', async () => {

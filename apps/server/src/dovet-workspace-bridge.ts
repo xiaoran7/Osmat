@@ -174,6 +174,7 @@ export async function deliverWorkspaceFileViaDovet(params: {
   filePath: string;
   room?: string;
   summary?: string;
+  meeting?: Pick<DovetMessageMeta, 'role' | 'round' | 'replyTo'>;
   sessionId?: string;
   clientMessageId?: string;
   allowSidecar?: boolean;
@@ -184,6 +185,7 @@ export async function deliverWorkspaceFileViaDovet(params: {
   const { absPath, fileName } = validateWorkspaceFileForDovet(params.workspaceRoot, params.filePath, params.allowSidecar);
   const bytes = new Uint8Array(await readFile(absPath));
   const meta: DovetMessageMeta = {
+    ...params.meeting,
     kind: 'delivery',
     source: 'osmat',
     workspace: basename(params.workspaceRoot) || 'workspace',

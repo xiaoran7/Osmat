@@ -110,6 +110,33 @@ describe('@osmat/server Dovet route redaction & live agent tool checks', () => {
     expect(seenAuthHeaders).toEqual([`Bearer ${rotatedAuth}`, null]);
   });
 
+  it('keeps the newest complete inbox messages within the serialized JSON limit', async () => {
+    const store = new DovetPluginStore({ localConfigPaths: [], env: {} });
+    store.updateConfig({ enabled: true, serverUrl: 'https://relay.example.com', enableAgentTools: true });
+    const text = '"\n'.repeat(160);
+    const items = Array.from({ length: 50 }, (_, i) => ({ id: 50 - i, type: 'text', text }));
+    const runtime = buildDovetAgentToolsRuntime({
+      dovetPluginStore: store,
+      workspaceRoot: makeDir('osmat-dovet-inbox-'),
+      sessionId: 'sess-inbox',
+      fetchImpl: async () => Response.json({ code: 200, result: { items, total: 60 } }),
+    })!;
+    const inbox = async () => {
+      const result = await runtime.execute({ name: 'dovet_inbox', input: { limit: 50 } });
+      expect(result?.ok).toBe(true);
+      expect(result!.content.length).toBeLessThanOrEqual(14_000);
+      return JSON.parse(result!.content) as { items: { id: number; text: string }[]; count: number };
+    };
+    const page = await inbox();
+    expect(page).toMatchObject({ count: page.items.length, total: 60, truncated: true });
+    expect(page.count).toBeGreaterThan(0);
+    expect(page.count).toBeLessThan(50);
+    expect(page.items.map(item => item.id)).toEqual(items.slice(0, page.count).map(item => item.id));
+    expect(page.items.every(item => item.text === text)).toBe(true);
+    items.length = 1;
+    expect(await inbox()).toMatchObject({ count: 1, total: 60, truncated: false, items: [{ id: 50, text }] });
+  });
+
   it('redacts live authCode in dovet-agent-tools unexpected catch errors', async () => {
     const wsDir = makeDir('osmat-dovet-tools-catch-ws-');
     const store = new DovetPluginStore({ localConfigPaths: [] });
