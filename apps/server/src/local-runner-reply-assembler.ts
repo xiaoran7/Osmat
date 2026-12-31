@@ -158,6 +158,14 @@ export interface CollectRepliesOptions {
   after?: number;
 }
 
+function remainingReplyText(text: string, prefix: string): string {
+  if (text.startsWith(prefix)) return text.slice(prefix.length);
+  // Some runners trim the completed message while preserving whitespace in deltas.
+  const visiblePrefix = prefix.trimStart();
+  if (text === visiblePrefix.trimEnd()) return '';
+  return text.startsWith(visiblePrefix) ? text.slice(visiblePrefix.length) : text;
+}
+
 export function collectRepliesAndLatestState(
   frames: Array<{ cursor: number; payload: Record<string, unknown> }>,
   options?: CollectRepliesOptions,
@@ -232,9 +240,7 @@ export function collectRepliesAndLatestState(
       const priorPrefix = deltaCache
         ? deltaCache.getPrefixAtOrBefore(runnerId, hubSessionId, extracted.itemId, boundaryCursor)
         : '';
-      const pageText = priorPrefix && extracted.text.startsWith(priorPrefix)
-        ? extracted.text.slice(priorPrefix.length)
-        : extracted.text;
+      const pageText = remainingReplyText(extracted.text, priorPrefix);
       const existing = deltaByItemId.get(extracted.itemId);
       if (existing) {
         if (pageText.length > 0) {

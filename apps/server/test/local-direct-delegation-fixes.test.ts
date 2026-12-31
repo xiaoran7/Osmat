@@ -222,6 +222,24 @@ describe('local-direct delegation fixes (cursor scoping, suffix dedup, pre-deliv
     expect(remoteRes.data).toMatchObject({ runnerId: remoteRunnerId, cursor: 9000, status: 'queued' });
   });
 
+  it.each([
+    ['hello world\n', 'hello world', ''],
+    ['\nhello ', 'hello world', 'world'],
+    ['hello ', 'hello world', 'world'],
+    ['hello ', 'helloworld', 'helloworld'],
+    ['hello ', 'replacement', 'replacement'],
+  ])('reconciles streamed prefix %j with a trimmed completion %j', (prefix, text, expected) => {
+    const deltaCache = new LocalReplyDeltaCache();
+    const opts = { runnerId: 'local', hubSessionId: 'session', deltaCache, after: 1 };
+    deltaCache.recordDelta('local', 'session', 'agy_msg_5', 1, prefix);
+    const frames = [{
+      cursor: 2, payload: { type: 'event', event: { kind: 'item/completed', item: { id: 'agy_msg_5', type: 'agentMessage', text } } },
+    }];
+    const expectedReplies = expected ? [{ cursor: 2, text: expected, itemId: 'agy_msg_5' }] : [];
+    expect(collectRepliesAndLatestState(frames, opts).replies).toEqual(expectedReplies);
+    expect(collectRepliesAndLatestState(frames, opts).replies).toEqual(expectedReplies);
+  });
+
   it('deduplicates cross-page delta and item/completed suffixes idempotently across retries and LRU eviction', () => {
     const cache = new LocalReplyDeltaCache(4);
     const baseOpts = { runnerId: 'r1', hubSessionId: 'h1', deltaCache: cache };
