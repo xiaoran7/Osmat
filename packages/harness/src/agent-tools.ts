@@ -186,7 +186,7 @@ export function buildHarnessToolSchemas(
     },
     {
       name: 'write_file',
-      description: 'Create or overwrite a workspace file with UTF-8 content and capture a rollback checkpoint.',
+      description: 'Create or overwrite a workspace file with UTF-8 content and save a rollback checkpoint.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -199,7 +199,7 @@ export function buildHarnessToolSchemas(
     editSchema,
     {
       name: 'delete_file',
-      description: 'Delete a workspace file safely inside the jailed root and capture a rollback checkpoint.',
+      description: 'Delete a workspace file safely inside the jailed root and save a rollback checkpoint.',
       inputSchema: {
         type: 'object',
         properties: {

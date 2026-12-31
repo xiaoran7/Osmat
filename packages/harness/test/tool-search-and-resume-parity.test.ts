@@ -175,6 +175,16 @@ describe('@osmat/harness — tool_search camelCase/CJK recall & failed auto-acti
     }
   });
 
+  it.each(['管理工作流', '工作流管理', '截图', '截屏'])('ranks the intended desktop tools for %s', (query) => {
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Discover deferred tools', 'desktop'), makeDiy(), 'pi-sovereign');
+    const opts = { surface: 'desktop' as const, adbConnected: false, subagentDepth: 0 };
+    const active = buildHarnessToolSchemas(decision, { ...opts, tiered: true });
+    const tools = buildHarnessToolSchemas(decision, opts);
+    const workflow = query.includes('工作流');
+    const ranked = rankDeferredTools(tools, new Map(active.map(t => [t.name, t])), query, workflow ? 2 : 1);
+    expect(ranked.map(t => t.name).sort()).toEqual(workflow ? ['skill_manage', 'skill_view'] : ['desktop_inspect']);
+  });
+
   it('preserves query casing in live executeProgressiveToolSearch for camelCase and CJK queries', async () => {
     const diy = makeDiy();
     const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Search tools in camelCase and Chinese', 'desktop'), diy, 'pi-sovereign');

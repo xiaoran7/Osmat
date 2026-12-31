@@ -119,6 +119,10 @@ function splitSearchTokens(text: string): string[] {
     if (span.length > 2 && span.charCodeAt(0) >= 0x4e00 && span.charCodeAt(0) <= 0x9fff) {
       for (let i = 0; i <= span.length - 2; i += 1) {
         tokens.push(span.slice(i, i + 2));
+        if (span.length > 3 && i + 3 <= span.length) {
+          const alias = span.slice(i, i + 3);
+          if (TOOL_SEARCH_ALIASES.has(alias)) tokens.push(alias);
+        }
       }
     }
   }
