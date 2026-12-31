@@ -1,10 +1,14 @@
 package dev.tanner.osmat.security
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.text.BreakIterator
 import java.time.Instant
+import java.time.LocalDate
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
 import java.util.Locale
 
 /**
@@ -21,6 +25,51 @@ internal object SessionSearchSupport {
     private const val VARIATION_SELECTOR_EMOJI = 0xFE0F
     private const val SKIN_TONE_START = 0x1F3FB
     private const val SKIN_TONE_END = 0x1F3FF
+    const val MAX_HITS_PER_SESSION = 20
+    private val VALID_ROLES = setOf("all", "user", "assistant", "tool")
+    private val STRICT_INT_REGEX = Regex("^-?\\d+$")
+
+    data class SessionSearchOptions(
+        val role: String? = null,
+        val updatedAfterMs: Long? = null,
+        val workspacePath: String? = null,
+        val groupId: String? = null,
+        val modelId: String? = null,
+        val includeArchived: Boolean = false,
+        val hitsPerSession: Int = 1,
+    )
+
+    data class SessionSearchMatch(
+        val entryId: String? = null,
+        val role: String? = null,
+        val snippet: String,
+    ) {
+        fun toJson(): JsonObject = buildJsonObject {
+            if (!entryId.isNullOrBlank()) put("entryId", entryId)
+            if (!role.isNullOrBlank()) put("role", role)
+            put("snippet", snippet)
+        }
+    }
+
+    sealed class ParsedSessionSearchRequest {
+        data class Valid(
+            val query: String,
+            val limit: Int,
+            val offset: Int,
+            val options: SessionSearchOptions,
+        ) : ParsedSessionSearchRequest()
+
+        data class Invalid(
+            val error: String = "invalid_search_param",
+            val message: String,
+        ) : ParsedSessionSearchRequest() {
+            fun toJson(): JsonObject = buildJsonObject {
+                put("ok", false)
+                put("error", error)
+                put("message", message)
+            }
+        }
+    }
 
     data class SessionSearchHit(
         val sessionId: String,
@@ -28,6 +77,9 @@ internal object SessionSearchSupport {
         val updatedAt: String,
         val snippet: String,
         val entryId: String? = null,
+        val role: String? = null,
+        val matchCount: Int? = null,
+        val matches: List<SessionSearchMatch>? = null,
     ) {
         fun toJson(): JsonObject = buildJsonObject {
             put("sessionId", sessionId)
@@ -35,6 +87,123 @@ internal object SessionSearchSupport {
             put("updatedAt", updatedAt)
             put("snippet", snippet)
             if (!entryId.isNullOrBlank()) put("entryId", entryId)
+            if (!role.isNullOrBlank()) put("role", role)
+            if (matchCount != null && matchCount >= 1) put("matchCount", matchCount)
+            if (!matches.isNullOrEmpty()) {
+                put("matches", buildJsonArray { matches.forEach { add(it.toJson()) } })
+            }
+        }
+    }
+
+    private data class MessageHitCandidate(
+        val index: Int,
+        val body: String,
+        val range: IntRange,
+    )
+
+    private fun parseUpdatedAfterMs(raw: String): Long? {
+        if (raw.all { it in '0'..'9' }) {
+            val ms = raw.toLongOrNull() ?: return null
+            if (ms < 0L) return null
+            return try {
+                Instant.ofEpochMilli(ms).toEpochMilli()
+            } catch (_: Exception) {
+                null
+            }
+        }
+        return try {
+            Instant.parse(raw).toEpochMilli()
+        } catch (_: Exception) {
+            try {
+                OffsetDateTime.parse(raw).toInstant().toEpochMilli()
+            } catch (_: Exception) {
+                try {
+                    LocalDate.parse(raw).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        }
+    }
+
+    private fun parseOptionalBool(raw: String): Boolean? = when (raw.lowercase(Locale.ROOT)) {
+        "true", "1" -> true
+        "false", "0" -> false
+        else -> null
+    }
+
+    fun parseSearchRequest(queryParams: Map<String, String>): ParsedSessionSearchRequest {
+        val query = queryParams["q"]?.trim().orEmpty()
+        val limit = queryParams["limit"]?.trim()?.toIntOrNull()?.coerceIn(1, 100) ?: 20
+        val offset = queryParams["offset"]?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+
+        var role: String? = null
+        val roleParam = queryParams["role"]?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (roleParam.isNotEmpty()) {
+            if (roleParam !in VALID_ROLES) {
+                return ParsedSessionSearchRequest.Invalid(
+                    message = """Invalid "role" parameter; expected one of: all, user, assistant, tool.""",
+                )
+            }
+            if (roleParam != "all") role = roleParam
+        }
+
+        var updatedAfterMs: Long? = null
+        val updatedAfterParam = queryParams["updatedAfter"]?.trim().orEmpty()
+        if (updatedAfterParam.isNotEmpty()) {
+            updatedAfterMs = parseUpdatedAfterMs(updatedAfterParam) ?: return ParsedSessionSearchRequest.Invalid(
+                message = """Invalid "updatedAfter" parameter; expected an ISO-8601 timestamp or epoch milliseconds.""",
+            )
+        }
+
+        val workspacePath = queryParams["workspacePath"]?.trim()?.takeIf { it.isNotEmpty() }
+        val groupId = queryParams["groupId"]?.trim()?.takeIf { it.isNotEmpty() }
+        val modelId = queryParams["modelId"]?.trim()?.takeIf { it.isNotEmpty() }
+
+        var includeArchived = false
+        val includeArchivedParam = queryParams["includeArchived"]?.trim().orEmpty()
+        if (includeArchivedParam.isNotEmpty()) {
+            includeArchived = parseOptionalBool(includeArchivedParam) ?: return ParsedSessionSearchRequest.Invalid(
+                message = """Invalid "includeArchived" parameter; expected true, false, 1, or 0.""",
+            )
+        }
+
+        var hitsPerSession = 1
+        val hitsPerSessionParam = queryParams["hitsPerSession"]?.trim().orEmpty()
+        if (hitsPerSessionParam.isNotEmpty()) {
+            val parsedHits = if (STRICT_INT_REGEX.matches(hitsPerSessionParam)) hitsPerSessionParam.toIntOrNull() else null
+            if (parsedHits == null || parsedHits < 1 || parsedHits > MAX_HITS_PER_SESSION) {
+                return ParsedSessionSearchRequest.Invalid(
+                    message = """Invalid "hitsPerSession" parameter; expected an integer between 1 and $MAX_HITS_PER_SESSION.""",
+                )
+            }
+            hitsPerSession = parsedHits
+        }
+
+        return ParsedSessionSearchRequest.Valid(
+            query = query,
+            limit = limit,
+            offset = offset,
+            options = SessionSearchOptions(
+                role = role,
+                updatedAfterMs = updatedAfterMs,
+                workspacePath = workspacePath,
+                groupId = groupId,
+                modelId = modelId,
+                includeArchived = includeArchived,
+                hitsPerSession = hitsPerSession,
+            ),
+        )
+    }
+
+    private fun matchesMessageRole(messageRole: String, filterRole: String?): Boolean {
+        if (filterRole == null) return true
+        val normalized = messageRole.trim().lowercase(Locale.ROOT)
+        return when (filterRole) {
+            "user" -> normalized == "user"
+            "assistant" -> normalized == "assistant"
+            "tool" -> SessionStoreSupport.isToolRole(normalized) || normalized == "tool_call"
+            else -> false
         }
     }
 
@@ -375,12 +544,39 @@ internal object SessionSearchSupport {
         offset: Int = 0,
         includeArchived: Boolean = false,
         activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
+    ): List<SessionSearchHit> = searchSessions(
+        sessions = sessions,
+        query = query,
+        limit = limit,
+        offset = offset,
+        options = SessionSearchOptions(includeArchived = includeArchived),
+        activeAccount = activeAccount,
+    )
+
+    fun searchSessions(
+        sessions: List<SecureConfigStore.StoredSessionRecord>,
+        query: String,
+        limit: Int = 20,
+        offset: Int = 0,
+        options: SessionSearchOptions,
+        activeAccount: PcSessionContextSupport.AgentHubAccountScope? = null,
     ): List<SessionSearchHit> {
         val clean = normalizeQueryWhitespace(query)
         if (clean.isEmpty()) return emptyList()
         val capped = limit.coerceIn(1, 100)
         val safeOffset = offset.coerceAtLeast(0)
-        val candidates = if (includeArchived) sessions else sessions.filterNot { it.archived }
+        val role = options.role?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() && it != "all" }
+        val groupId = options.groupId?.trim()?.takeIf { it.isNotEmpty() }
+        val modelId = options.modelId?.trim()?.takeIf { it.isNotEmpty() }
+        val updatedAfterMs = options.updatedAfterMs
+        val hitsPerSession = options.hitsPerSession.coerceIn(1, MAX_HITS_PER_SESSION)
+
+        val candidates = sessions.filter { record ->
+            (options.includeArchived || !record.archived) &&
+                (groupId == null || record.groupId == groupId) &&
+                (modelId == null || record.modelId == modelId) &&
+                (updatedAfterMs == null || record.updatedAt >= updatedAfterMs)
+        }
         if (candidates.isEmpty()) return emptyList()
 
         val ordered = candidates.sortedWith(
@@ -393,9 +589,8 @@ internal object SessionSearchSupport {
         var matchedCount = 0
 
         for (record in ordered) {
-            var matchedIdx = -1
-            var matchedBody: String? = null
-            var matchedBodyRange: IntRange? = null
+            var sessionMatchCount = 0
+            val hitCandidates = ArrayList<MessageHitCandidate>(hitsPerSession)
             val toolCallNames = if (activeAccount != null) {
                 PcSessionContextSupport.buildToolCallNameIndex(record.messages)
             } else {
@@ -403,6 +598,7 @@ internal object SessionSearchSupport {
             }
             for (idx in record.messages.indices.reversed()) {
                 val msg = record.messages[idx]
+                if (!matchesMessageRole(msg.role, role)) continue
                 val visibleContent = PcSessionContextSupport.visibleToolContentForAccount(
                     msg,
                     activeAccount,
@@ -425,40 +621,56 @@ internal object SessionSearchSupport {
                         hitRange = null
                     }
                 }
-                if (body != null) {
-                    matchedIdx = idx
-                    matchedBody = body
-                    matchedBodyRange = hitRange
-                    break
+                if (body != null && hitRange != null) {
+                    sessionMatchCount += 1
+                    if (hitCandidates.size < hitsPerSession) {
+                        hitCandidates.add(MessageHitCandidate(idx, body, hitRange))
+                    }
                 }
             }
-            val titleRange = if (matchedBody == null) findNormalizedRange(record.title, clean) else null
-            if (matchedBody == null && titleRange == null) continue
+            val titleRange = if (sessionMatchCount == 0 && role == null) findNormalizedRange(record.title, clean) else null
+            if (sessionMatchCount == 0 && titleRange == null) continue
 
             val matchPosition = matchedCount++
             if (matchPosition < safeOffset) continue
 
             val updatedIso = Instant.ofEpochMilli(record.updatedAt).toString()
-            if (matchedBody != null) {
-                val entryId = SessionStoreSupport.resolveSearchEntryId(record, matchedIdx)
-                    ?: record.messages[matchedIdx].entryId.ifBlank { "${record.id}_msg_$matchedIdx" }
+            if (sessionMatchCount > 0) {
+                val builtMatches = hitCandidates.map { candidate ->
+                    val msg = record.messages[candidate.index]
+                    val entryId = SessionStoreSupport.resolveSearchEntryId(record, candidate.index)
+                        ?: msg.entryId.ifBlank { "${record.id}_msg_${candidate.index}" }
+                    SessionSearchMatch(
+                        entryId = entryId,
+                        role = msg.role.trim().takeIf { it.isNotEmpty() },
+                        snippet = extractSearchSnippetInternal(candidate.body, clean, 180, candidate.range),
+                    )
+                }
+                val primary = builtMatches.first()
                 pageHits.add(
                     SessionSearchHit(
                         sessionId = record.id,
                         title = record.title,
                         updatedAt = updatedIso,
-                        snippet = extractSearchSnippetInternal(matchedBody, clean, 180, matchedBodyRange),
-                        entryId = entryId,
+                        snippet = primary.snippet,
+                        entryId = primary.entryId,
+                        role = primary.role,
+                        matchCount = sessionMatchCount,
+                        matches = if (hitsPerSession > 1) builtMatches else null,
                     ),
                 )
             } else {
+                val snippet = extractSearchSnippetInternal(record.title, clean, 180, titleRange)
                 pageHits.add(
                     SessionSearchHit(
                         sessionId = record.id,
                         title = record.title,
                         updatedAt = updatedIso,
-                        snippet = extractSearchSnippetInternal(record.title, clean, 180, titleRange),
+                        snippet = snippet,
                         entryId = null,
+                        role = null,
+                        matchCount = 1,
+                        matches = if (hitsPerSession > 1) listOf(SessionSearchMatch(snippet = snippet)) else null,
                     ),
                 )
             }

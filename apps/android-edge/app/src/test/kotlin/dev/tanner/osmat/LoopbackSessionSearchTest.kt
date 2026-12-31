@@ -273,6 +273,145 @@ class LoopbackSessionSearchTest {
         }
     }
 
+    @Test
+    fun getSessionsSearchSupportsFiltersMultiHitResultsAndRejectsInvalidParams() {
+        val tempRoot = Files.createTempDirectory("osmat-loopback-search-filters-").toFile()
+        val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey(), storageDir = File(tempRoot, "store"))
+        try {
+            val baseTs = 1_760_000_000_000L
+            store.upsertSession(
+                SecureConfigStore.StoredSessionRecord(
+                    id = "sess-filtered",
+                    title = "筛选命中会话",
+                    modelId = "gpt-5",
+                    groupId = "grp-dev",
+                    updatedAt = baseTs + 20_000L,
+                    messages = listOf(
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "user",
+                            content = "first filter-probe user message",
+                            timestampMs = baseTs + 10_000L,
+                            entryId = "f-u1",
+                        ),
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "tool",
+                            content = "second filter-probe tool output",
+                            timestampMs = baseTs + 15_000L,
+                            entryId = "f-t1",
+                            toolName = "shell",
+                        ),
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "tool_result",
+                            content = "third filter-probe tool_result output",
+                            timestampMs = baseTs + 18_000L,
+                            entryId = "f-t2",
+                            toolName = "shell",
+                        ),
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "tool_call",
+                            content = "fourth filter-probe tool_call payload",
+                            timestampMs = baseTs + 20_000L,
+                            entryId = "f-t3",
+                            toolName = "shell",
+                        ),
+                    ),
+                ),
+            )
+            store.upsertSession(
+                SecureConfigStore.StoredSessionRecord(
+                    id = "sess-title-suppressed",
+                    title = "标题包含 filter-probe",
+                    modelId = "gpt-5",
+                    groupId = "grp-dev",
+                    updatedAt = baseTs + 25_000L,
+                    messages = listOf(
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "user",
+                            content = "正文无匹配词",
+                            timestampMs = baseTs + 25_000L,
+                            entryId = "ts-u1",
+                        ),
+                    ),
+                ),
+            )
+            store.upsertSession(
+                SecureConfigStore.StoredSessionRecord(
+                    id = "sess-old-other",
+                    title = "旧模型会话",
+                    modelId = "claude-4",
+                    groupId = "grp-other",
+                    updatedAt = baseTs + 5_000L,
+                    messages = listOf(
+                        SecureConfigStore.StoredSessionMessage(
+                            role = "tool_result",
+                            content = "old filter-probe tool_result",
+                            timestampMs = baseTs + 5_000L,
+                            entryId = "old-t1",
+                        ),
+                    ),
+                ),
+            )
+
+            LoopbackControlServer(
+                requestedPort = 0,
+                assetLoader = { null },
+                configStore = store,
+                posixShell = EmbeddedPosixShell(workspaceRoot = File(tempRoot, "ws")),
+                authToken = "search-secret",
+            ).use { server ->
+                val port = server.start()
+                val headers = mapOf("X-Osmat-Token" to "search-secret")
+
+                // 1. Combined filters + multi-hit + accepted workspacePath no-op + role-filtered title suppression
+                val updatedAfterIso = java.net.URLEncoder.encode(
+                    java.time.Instant.ofEpochMilli(baseTs + 15_000L).toString(),
+                    StandardCharsets.UTF_8.name(),
+                )
+                val wsPath = java.net.URLEncoder.encode("/workspace/ignored-on-android", StandardCharsets.UTF_8.name())
+                val (codeOk, bodyOk) = rawGet(
+                    port,
+                    "/v1/sessions/search?q=filter-probe&role=tool&groupId=grp-dev&modelId=gpt-5&updatedAfter=$updatedAfterIso&workspacePath=$wsPath&hitsPerSession=2",
+                    headers,
+                )
+                assertEquals(200, codeOk)
+                val objOk = json.parseToJsonElement(bodyOk).jsonObject
+                assertEquals(true, objOk["ok"]?.jsonPrimitive?.booleanOrNull)
+                assertEquals(1, objOk["count"]?.jsonPrimitive?.intOrNull)
+                val hit = objOk["hits"]!!.jsonArray.single().jsonObject
+                assertEquals("sess-filtered", hit["sessionId"]?.jsonPrimitive?.content)
+                assertEquals("f-t3", hit["entryId"]?.jsonPrimitive?.content)
+                assertEquals("tool_call", hit["role"]?.jsonPrimitive?.content)
+                assertEquals(3, hit["matchCount"]?.jsonPrimitive?.intOrNull)
+                val matches = hit["matches"]!!.jsonArray
+                assertEquals(2, matches.size)
+                assertEquals("f-t3", matches[0].jsonObject["entryId"]?.jsonPrimitive?.content)
+                assertEquals("tool_call", matches[0].jsonObject["role"]?.jsonPrimitive?.content)
+                assertEquals("f-t2", matches[1].jsonObject["entryId"]?.jsonPrimitive?.content)
+                assertEquals("tool_result", matches[1].jsonObject["role"]?.jsonPrimitive?.content)
+
+                // 2. Invalid query parameters return HTTP 400 with error=invalid_search_param
+                val invalidQueries = listOf(
+                    "/v1/sessions/search?q=filter-probe&role=system",
+                    "/v1/sessions/search?q=filter-probe&updatedAfter=not-a-timestamp",
+                    "/v1/sessions/search?q=filter-probe&includeArchived=maybe",
+                    "/v1/sessions/search?q=filter-probe&hitsPerSession=0",
+                    "/v1/sessions/search?q=filter-probe&hitsPerSession=21",
+                    "/v1/sessions/search?q=filter-probe&hitsPerSession=1.5",
+                )
+                for (path in invalidQueries) {
+                    val (codeErr, bodyErr) = rawGet(port, path, headers)
+                    assertEquals("Expected HTTP 400 for $path", 400, codeErr)
+                    val errObj = json.parseToJsonElement(bodyErr).jsonObject
+                    assertEquals(false, errObj["ok"]?.jsonPrimitive?.booleanOrNull)
+                    assertEquals("invalid_search_param", errObj["error"]?.jsonPrimitive?.content)
+                    assertTrue(errObj["message"]?.jsonPrimitive?.content.orEmpty().isNotBlank())
+                }
+            }
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+
     private fun rawGet(port: Int, path: String, headers: Map<String, String>): Pair<Int, String> {
         Socket().use { sock ->
             sock.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 3_000)
