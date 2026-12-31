@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { tryLoadNodeSqlite } from '../src/product-sqlite-schema.js';
 import { RepoArbiter } from '../src/repo-arbiter.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 
@@ -141,6 +142,33 @@ describe('WorktreeSlotManager merge safety guards', () => {
     expect(readFileSync(join(repo, 'src', 'detached.ts'), 'utf8')).toContain('detached = true');
     expect(existsSync(slot.worktreePath)).toBe(false);
     expect(mgr.getSlot(slot.slotId)?.status).toBe('merged');
+  });
+
+  it('preserves legacy slots with a literal HEAD base even when retrying cleanup', async () => {
+    const repo = initGitRepo();
+    runGit(repo, ['checkout', '--detach', 'HEAD']);
+    const arbiter = new RepoArbiter();
+    const dataDir = makeTempDir('osmat-merge-guard-data-');
+    const mgr = new WorktreeSlotManager({ arbiter, dataDir, worktreesRoot: join(dataDir, 'worktrees') });
+    closables.push(arbiter, mgr);
+    const slot = (await mgr.createSlot({ repoPath: repo, taskTitle: 'Legacy HEAD' })).slot!;
+    const file = join(slot.worktreePath, 'src', 'pending.ts');
+    writeFileSync(file, 'export const pending = true;\n');
+    const sqlite = tryLoadNodeSqlite()!;
+    const db = new sqlite.DatabaseSync(mgr.dbPath);
+    try {
+      for (const status of ['active', 'merged']) {
+        db.prepare("UPDATE worktree_slots SET base_branch = 'HEAD', status = ? WHERE slot_id = ?").run(status, slot.slotId);
+        expect(await mgr.mergeSlot(slot.slotId)).toMatchObject({
+          ok: false, cleanedUp: false, code: 'MAIN_BRANCH_MISMATCH',
+        });
+        expect(mgr.getSlot(slot.slotId)?.status).toBe(status);
+        expect(existsSync(file)).toBe(true);
+        expect(runGit(slot.worktreePath, ['rev-parse', 'HEAD'])).toBe(slot.baseBranch);
+      }
+    } finally {
+      db.close();
+    }
   });
 
   it('retries cleanup idempotently on mergeSlot after SLOT_CLEANUP_FAILED without duplicating the merge commit', async () => {

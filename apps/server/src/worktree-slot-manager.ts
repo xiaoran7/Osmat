@@ -484,6 +484,13 @@ export class WorktreeSlotManager {
     if (!slot || !existsSync(slot.worktreePath)) {
       return { ok: false, slotId, cleanedUp: false, code: 'SLOT_NOT_FOUND', error: `Slot "${slotId}" does not exist on disk.` };
     }
+    // A legacy literal HEAD makes HEAD..HEAD empty even when the slot has unmerged commits.
+    if (slot.baseBranch === 'HEAD') {
+      return {
+        ok: false, slotId, cleanedUp: false, code: 'MAIN_BRANCH_MISMATCH',
+        error: 'This slot has no fixed base. Preserve its changes and recreate it from the intended branch before merging.',
+      };
+    }
     if (slot.status === 'merged') {
       if (opts?.cleanupAfterMerge !== false) {
         const removed = await this.removeSlotSerialized(slotId, { markStatus: 'merged' });
