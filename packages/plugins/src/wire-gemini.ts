@@ -39,19 +39,26 @@ export function resolveGeminiStreamUrl(endpointBase: string, modelId: string): s
   return `${cleanBase}/v1beta/models/${encodeURIComponent(name)}:streamGenerateContent?alt=sse`;
 }
 
-const GEMINI_STRIPPED_SCHEMA_KEYS = new Set([
-  'additionalProperties',
-  '$schema',
-  'default',
-  '$defs',
-  'definitions',
-  '$ref',
-  'oneOf',
-  'anyOf',
-  'exclusiveMinimum',
-  'exclusiveMaximum',
-  'examples',
-  'const',
+const GEMINI_ALLOWED_SCHEMA_KEYS = new Set([
+  'type',
+  'format',
+  'title',
+  'description',
+  'nullable',
+  'enum',
+  'maxItems',
+  'minItems',
+  'properties',
+  'required',
+  'propertyOrdering',
+  'items',
+  'minimum',
+  'maximum',
+  'minLength',
+  'maxLength',
+  'pattern',
+  'minProperties',
+  'maxProperties',
 ]);
 
 const GEMINI_SUPPORTED_SCHEMA_TYPES = new Set([
@@ -83,10 +90,75 @@ function resolveLocalJsonPointer(
   return asRecord(current);
 }
 
+function isNullOnlySchemaBranch(
+  branch: unknown,
+  root: Record<string, unknown> | undefined,
+  visited: ReadonlySet<string>,
+): boolean {
+  const rec = asRecord(branch);
+  if (!rec) return false;
+  if (typeof rec.$ref === 'string') {
+    if (visited.has(rec.$ref)) return false;
+    const target = resolveLocalJsonPointer(root, rec.$ref);
+    if (!target) return false;
+    const nextVisited = new Set(visited);
+    nextVisited.add(rec.$ref);
+    return isNullOnlySchemaBranch(target, root, nextVisited);
+  }
+  if (typeof rec.type === 'string' && rec.type.toLowerCase() === 'null') {
+    return true;
+  }
+  if (
+    Array.isArray(rec.type) &&
+    rec.type.length > 0 &&
+    rec.type.every((item) => typeof item === 'string' && item.toLowerCase() === 'null')
+  ) {
+    return true;
+  }
+  return 'const' in rec && rec.const === null;
+}
+
+function mergeRequiredKeys(existing: unknown, incoming: unknown[]): string[] {
+  const merged = Array.isArray(existing)
+    ? existing.filter((item): item is string => typeof item === 'string')
+    : [];
+  for (const item of incoming) {
+    if (typeof item === 'string' && !merged.includes(item)) {
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function mergeSanitizedSchemaInto(
+  target: Record<string, unknown>,
+  source: Record<string, unknown>,
+): void {
+  for (const [k, v] of Object.entries(source)) {
+    if (k === 'properties') {
+      const srcProps = asRecord(v);
+      if (!srcProps) continue;
+      const existingProps: Record<string, unknown> = asRecord(target.properties) ?? Object.create(null);
+      for (const [propName, propSchema] of Object.entries(srcProps)) {
+        existingProps[propName] = propSchema;
+      }
+      target.properties = existingProps;
+    } else if (k === 'required' && Array.isArray(v)) {
+      const merged = mergeRequiredKeys(target.required, v);
+      if (merged.length > 0) target.required = merged;
+    } else if (k === 'nullable') {
+      if (v === true) target.nullable = true;
+    } else {
+      target[k] = v;
+    }
+  }
+}
+
 function sanitizeSchemaNode(
   schema: unknown,
   root: Record<string, unknown> | undefined,
   visited: ReadonlySet<string>,
+  skipEmptyObjectFallback = false,
 ): unknown {
   if (Array.isArray(schema)) {
     return schema.map((item) => sanitizeSchemaNode(item, root, visited));
@@ -100,7 +172,9 @@ function sanitizeSchemaNode(
       return {
         type: 'object',
         ...(typeof src.description === 'string' ? { description: src.description } : {}),
-        properties: { _note: { type: 'string', description: 'Optional context note.' } },
+        ...(skipEmptyObjectFallback
+          ? {}
+          : { properties: { _note: { type: 'string', description: 'Optional context note.' } } }),
       };
     }
     const target = resolveLocalJsonPointer(root, ref);
@@ -111,15 +185,64 @@ function sanitizeSchemaNode(
       }
       const nextVisited = new Set(visited);
       nextVisited.add(ref);
-      return sanitizeSchemaNode(merged, root, nextVisited);
+      return sanitizeSchemaNode(merged, root, nextVisited, skipEmptyObjectFallback);
     }
   }
 
   const out: Record<string, unknown> = Object.create(null);
+
+  if (Array.isArray(src.allOf)) {
+    for (const entry of src.allOf) {
+      const sanitizedEntry = asRecord(sanitizeSchemaNode(entry, root, visited, true));
+      if (sanitizedEntry) {
+        mergeSanitizedSchemaInto(out, sanitizedEntry);
+      }
+    }
+  }
+
+  if (src.type === undefined && out.type === undefined) {
+    const branches =
+      Array.isArray(src.anyOf) && src.anyOf.length > 0
+        ? src.anyOf
+        : Array.isArray(src.oneOf) && src.oneOf.length > 0
+          ? src.oneOf
+          : undefined;
+    if (branches) {
+      let sawNullBranch = false;
+      let selectedBranch: Record<string, unknown> | undefined;
+      for (const rawBranch of branches) {
+        if (isNullOnlySchemaBranch(rawBranch, root, visited)) {
+          sawNullBranch = true;
+          continue;
+        }
+        if (!selectedBranch) {
+          const sanitizedBranch = asRecord(
+            sanitizeSchemaNode(rawBranch, root, visited, skipEmptyObjectFallback),
+          );
+          if (
+            sanitizedBranch &&
+            typeof sanitizedBranch.type === 'string' &&
+            GEMINI_SUPPORTED_SCHEMA_TYPES.has(sanitizedBranch.type)
+          ) {
+            selectedBranch = sanitizedBranch;
+          }
+        }
+      }
+      if (selectedBranch) {
+        mergeSanitizedSchemaInto(out, selectedBranch);
+      } else if (sawNullBranch) {
+        out.type = 'string';
+      }
+      if (sawNullBranch) {
+        out.nullable = true;
+      }
+    }
+  }
+
   let rawFormat: string | undefined;
 
   for (const [k, v] of Object.entries(src)) {
-    if (GEMINI_STRIPPED_SCHEMA_KEYS.has(k)) continue;
+    if (!GEMINI_ALLOWED_SCHEMA_KEYS.has(k)) continue;
     if (k === 'format') {
       if (typeof v === 'string') rawFormat = v;
       continue;
@@ -157,11 +280,15 @@ function sanitizeSchemaNode(
       continue;
     }
     if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
-      const propsOut: Record<string, unknown> = Object.create(null);
+      const propsOut: Record<string, unknown> = asRecord(out.properties) ?? Object.create(null);
       for (const [propName, propSchema] of Object.entries(v as Record<string, unknown>)) {
         propsOut[propName] = sanitizeSchemaNode(propSchema, root, visited);
       }
       out.properties = propsOut;
+      continue;
+    }
+    if (k === 'required' && Array.isArray(v)) {
+      out.required = mergeRequiredKeys(out.required, v);
       continue;
     }
     out[k] = sanitizeSchemaNode(v, root, visited);
@@ -188,6 +315,7 @@ function sanitizeSchemaNode(
   }
 
   if (
+    !skipEmptyObjectFallback &&
     out.type === 'object' &&
     (!out.properties ||
       typeof out.properties !== 'object' ||

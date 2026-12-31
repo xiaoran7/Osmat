@@ -218,6 +218,174 @@ describe('Gemini MCP tool schema sanitization', () => {
     expect(props.withCombinators).toEqual({ type: 'string' });
     expect((props.emptyObj!.properties as Record<string, unknown>)._note).toBeDefined();
   });
+
+  it('normalizes anyOf/oneOf combinators without sibling type, handles all-null fallback, and preserves outer metadata', () => {
+    const params = extractFirstGeminiToolParams({
+      name: 'mcp_combinators',
+      description: 'Normalize Zod and Pydantic combinators',
+      inputSchema: {
+        type: 'object',
+        $defs: {
+          NullSentinel: { const: null },
+        },
+        properties: {
+          optionalTag: {
+            anyOf: [{ type: 'string', minLength: 1 }, { type: 'null' }],
+            description: 'Optional tag',
+          },
+          constNullUnion: {
+            oneOf: [{ $ref: '#/$defs/NullSentinel' }, { type: 'boolean' }],
+            description: 'Flag or null',
+          },
+          idOrSlug: {
+            oneOf: [{ type: 'integer', minimum: 1 }, { type: 'string' }],
+            description: 'Numeric ID or slug',
+          },
+          alwaysNullAnyOf: {
+            anyOf: [{ type: 'null' }, { const: null }],
+            description: 'Null-only anyOf',
+          },
+          alwaysNullOneOf: {
+            oneOf: [{ type: 'null' }],
+          },
+        },
+      },
+    });
+
+    const props = params.properties as Record<string, Record<string, unknown>>;
+    expect(props.optionalTag).toEqual({
+      type: 'string',
+      minLength: 1,
+      nullable: true,
+      description: 'Optional tag',
+    });
+    expect(props.constNullUnion).toEqual({
+      type: 'boolean',
+      nullable: true,
+      description: 'Flag or null',
+    });
+    expect(props.idOrSlug).toEqual({
+      type: 'integer',
+      minimum: 1,
+      description: 'Numeric ID or slug',
+    });
+    expect(props.alwaysNullAnyOf).toEqual({
+      type: 'string',
+      nullable: true,
+      description: 'Null-only anyOf',
+    });
+    expect(props.alwaysNullOneOf).toEqual({
+      type: 'string',
+      nullable: true,
+    });
+  });
+
+  it('unwraps allOf with $ref merging, breaks cyclic allOf+$ref chains, and strips unsupported Draft 2020-12 keywords', () => {
+    const params = extractFirstGeminiToolParams({
+      name: 'mcp_allof_and_allowlist',
+      description: 'Merge allOf and enforce Gemini v1beta Schema allowlist',
+      inputSchema: {
+        $id: 'https://example.com/schemas/query.json',
+        type: 'object',
+        $defs: {
+          Filter: {
+            type: 'object',
+            description: 'Base filter',
+            properties: {
+              field: { type: 'string' },
+              cursor: { anyOf: [{ type: 'string' }, { type: 'null' }] },
+            },
+            required: ['field'],
+          },
+          CyclicNode: {
+            allOf: [
+              {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                },
+                required: ['id'],
+              },
+              {
+                properties: {
+                  parent: {
+                    allOf: [{ $ref: '#/$defs/CyclicNode' }],
+                    description: 'Parent cyclic node',
+                  },
+                },
+              },
+            ],
+          },
+        },
+        properties: {
+          filter: {
+            allOf: [
+              { $ref: '#/$defs/Filter' },
+              {
+                properties: {
+                  limit: { type: 'integer', minimum: 1, multipleOf: 5 },
+                },
+                required: ['field', 'limit'],
+              },
+            ],
+            description: 'Query filter override',
+            properties: {
+              tags: {
+                type: 'array',
+                items: { type: 'string' },
+                uniqueItems: true,
+              },
+            },
+            required: ['tags'],
+          },
+          tree: { $ref: '#/$defs/CyclicNode' },
+          strictMap: {
+            type: 'object',
+            not: { required: ['forbidden'] },
+            patternProperties: { '^x-': { type: 'string' } },
+            readOnly: true,
+            writeOnly: false,
+            properties: {
+              name: { type: 'string', not: { enum: ['admin'] } },
+            },
+          },
+        },
+      },
+    });
+
+    expect(params.$id).toBeUndefined();
+    const props = params.properties as Record<string, Record<string, unknown>>;
+
+    expect(props.filter).toEqual({
+      type: 'object',
+      description: 'Query filter override',
+      properties: {
+        field: { type: 'string' },
+        cursor: { type: 'string', nullable: true },
+        limit: { type: 'integer', minimum: 1 },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['field', 'limit', 'tags'],
+    });
+    expect(props.filter!.allOf).toBeUndefined();
+
+    const treeProps = props.tree!.properties as Record<string, Record<string, unknown>>;
+    expect(treeProps.id).toEqual({ type: 'string' });
+    expect(treeProps.parent!.type).toBe('object');
+    expect(treeProps.parent!.description).toBe('Parent cyclic node');
+    expect((treeProps.parent!.properties as Record<string, unknown>)._note).toBeDefined();
+
+    expect(props.strictMap).toEqual({
+      type: 'object',
+      properties: {
+        name: { type: 'string' },
+      },
+    });
+    expect(props.strictMap!.not).toBeUndefined();
+    expect(props.strictMap!.patternProperties).toBeUndefined();
+    expect(props.strictMap!.readOnly).toBeUndefined();
+    expect(props.strictMap!.writeOnly).toBeUndefined();
+  });
 });
 
 describe('Gemini 2.5 Flash thinking budget cap', () => {
