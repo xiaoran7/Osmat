@@ -201,6 +201,21 @@ fn tracker_preserves_normal_bounds_when_maximized_and_ignores_minimized() {
 }
 
 #[test]
+fn tracker_follows_maximized_move_even_if_normal_bounds_straddled_both_screens() {
+    let mut tracker = PlacementTracker::default();
+    let left = test_bounds(0, 0, 1920, 1040, 1.0);
+    let right = test_bounds(1920, 0, 1920, 1040, 1.0);
+    tracker.update(test_bounds(800, 90, 1280, 820, 1.0), false, false);
+    let original = tracker.update(left, true, false).unwrap();
+    assert_eq!(original.x, 800);
+    let moved = tracker.update(right, true, false).unwrap();
+    let restored = clamp_placement_to_monitors(&moved, &[left, right]).unwrap();
+    assert!(restored.x >= right.x);
+    assert!(restored.maximized);
+    assert_eq!((restored.width, restored.height), (1280, 820));
+}
+
+#[test]
 fn tracker_rescales_and_reanchors_maximized_window_on_monitor_or_dpi_change() {
     let mut tracker = PlacementTracker::default();
     tracker

@@ -246,11 +246,13 @@ impl PlacementTracker {
         let next = if maximized {
             match &self.current {
                 Some(prev) if prev.is_valid() => {
-                    let overlaps = intersection_area(prev, &bounds) > 0;
+                    let overlap = intersection_area(prev, &bounds) as u64;
+                    let normal_area = u64::from(prev.width) * u64::from(prev.height);
                     let prev_scale = prev.scale_factor.clamp(0.5, 8.0);
                     let next_scale = scale_factor.clamp(0.5, 8.0);
                     let scale_changed = (next_scale - prev_scale).abs() > 1e-6;
-                    if overlaps && !scale_changed {
+                    // Restore selects the monitor with the largest intersection.
+                    if overlap > normal_area / 2 && !scale_changed {
                         WindowPlacement {
                             maximized: true,
                             scale_factor,
@@ -265,7 +267,7 @@ impl PlacementTracker {
                             .clamp(min_w, width);
                         let next_h = scale_dimension(prev.height, prev.scale_factor, next_scale)
                             .clamp(min_h, height);
-                        let (next_x, next_y) = if overlaps {
+                        let (next_x, next_y) = if overlap > 0 {
                             let max_x = i64::from(x) + i64::from(width) - i64::from(next_w);
                             let max_y = i64::from(y) + i64::from(height) - i64::from(next_h);
                             (

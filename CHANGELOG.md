@@ -473,7 +473,7 @@
 - 修复 Android 端切换主模型服务商后 Magpie `pinnedAccount` 与 `reusePrimaryEndpoint` 跨源残留问题：将 `pinnedAccount` 纳入 `credentialOrigin` 绑定与跨源清理，并在主网关切换至不同 origin 时解绑 `reusePrimaryEndpoint` 且保留原 Magpie 地址，确保新服务商的对话与模型探测请求不再携带 `X-Magpie-*` 或 `CF-Access-*` 请求头。
 
 - Windows 文件操作回调显式持有路径，解决 Rust 闭包类型推断失败；文件下的子路径与真实缺失目录分别返回 400 和 404。ACP 工具配对测试在清理前关闭 SQLite。
-
+- Windows 跨屏窗口最大化后移动到另一台同缩放显示器时，重开会保留目标屏和原窗口尺寸。
 - 离线归档迁移到账号待同步队列时，目标写入失败会保留原队列，存储恢复后可继续同步。
 
 - Windows 桌面宿主启动内嵌 Node Hub 时无条件注入 `OSMAT_RUNNER_SUPERVISED_BY_HOST=1` 与 `OSMAT_AUTO_START_RUNNER=0`（即使启动时 `osmat-runner.exe` 缺失也由 Tauri 单一托管，防止 Node 在 `FloorJobCage` 外拉起重复 Runner）；交互式停止 `stop_osmat_runner_interactive` 在获取 `runner_op_lock` 前递增 `RUNNER_LIFECYCLE_GEN` 并唤醒看门狗，旧版 Runner 接管在启动前复检 `op_gen`，显著缩短启动/接管期停止延迟并保持 `409 EXTERNAL_RUNNER_PROTECTED` 外部 Runner 保护不变。
