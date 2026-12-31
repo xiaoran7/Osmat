@@ -6,6 +6,7 @@ import dev.tanner.osmat.security.BranchSessionResult
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.SecureConfigStore
 import dev.tanner.osmat.security.SessionCapacityExceededException
+import dev.tanner.osmat.security.SessionSearchSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -128,28 +129,29 @@ internal class LoopbackSessionAndRunRoutes(
             }
 
             method == "GET" && path == "/v1/sessions/search" -> {
-                val q = req.query["q"]?.trim().orEmpty()
-                val limit = req.query["limit"]?.toIntOrNull()?.coerceIn(1, 100) ?: 20
-                val offset = req.query["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-                val includeArchived = req.query["includeArchived"] == "1" ||
-                    req.query["includeArchived"].equals("true", ignoreCase = true)
-                val activeAccount = activeAccountScope()
-                val hits = configStore.searchSessions(
-                    q,
-                    limit,
-                    offset,
-                    includeArchived = includeArchived,
-                    activeAccount = activeAccount,
+                val parsed = SessionSearchSupport.parseSearchRequest(req.query)
+                if (parsed is SessionSearchSupport.ParsedSessionSearchRequest.Invalid) {
+                    respond(400, parsed.toJson().toString())
+                    return true
+                }
+                val valid = parsed as SessionSearchSupport.ParsedSessionSearchRequest.Valid
+                val hits = SessionSearchSupport.searchSessions(
+                    sessions = configStore.listSessions(),
+                    query = valid.query,
+                    limit = valid.limit,
+                    offset = valid.offset,
+                    options = valid.options,
+                    activeAccount = activeAccountScope(),
                 )
                 respond(
                     200,
                     buildJsonObject {
                         put("ok", true)
-                        put("query", q)
+                        put("query", valid.query)
                         put("hits", buildJsonArray { hits.forEach { add(it.toJson()) } })
                         put("count", hits.size)
-                        put("offset", offset)
-                        put("limit", limit)
+                        put("offset", valid.offset)
+                        put("limit", valid.limit)
                     }.toString(),
                 )
                 return true

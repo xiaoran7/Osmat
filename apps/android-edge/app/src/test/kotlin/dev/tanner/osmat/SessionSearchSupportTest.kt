@@ -568,4 +568,158 @@ class SessionSearchSupportTest {
             )
         }
     }
+
+    @Test
+    fun parseSearchRequestValidatesAllFilterParametersAndRejectsInvalidValues() {
+        val valid = SessionSearchSupport.parseSearchRequest(
+            mapOf(
+                "q" to "  deploy  ",
+                "limit" to "50",
+                "offset" to "5",
+                "role" to "TOOL",
+                "updatedAfter" to "2026-01-15T08:00:00+08:00",
+                "workspacePath" to "/workspace/mobile",
+                "groupId" to "grp-ops",
+                "modelId" to "claude-sonnet",
+                "includeArchived" to "1",
+                "hitsPerSession" to "5",
+            ),
+        ) as SessionSearchSupport.ParsedSessionSearchRequest.Valid
+        assertEquals("deploy", valid.query)
+        assertEquals(50, valid.limit)
+        assertEquals(5, valid.offset)
+        assertEquals("tool", valid.options.role)
+        assertEquals(java.time.Instant.parse("2026-01-15T00:00:00Z").toEpochMilli(), valid.options.updatedAfterMs)
+        assertEquals("/workspace/mobile", valid.options.workspacePath)
+        assertEquals("grp-ops", valid.options.groupId)
+        assertEquals("claude-sonnet", valid.options.modelId)
+        assertTrue(valid.options.includeArchived)
+        assertEquals(5, valid.options.hitsPerSession)
+
+        val roleAll = SessionSearchSupport.parseSearchRequest(
+            mapOf("q" to "x", "role" to "all", "updatedAfter" to "1760000000000", "includeArchived" to "0"),
+        ) as SessionSearchSupport.ParsedSessionSearchRequest.Valid
+        assertEquals(null, roleAll.options.role)
+        assertEquals(1_760_000_000_000L, roleAll.options.updatedAfterMs)
+        assertFalse(roleAll.options.includeArchived)
+
+        val dateOnly = SessionSearchSupport.parseSearchRequest(
+            mapOf("q" to "x", "updatedAfter" to "2026-02-01"),
+        ) as SessionSearchSupport.ParsedSessionSearchRequest.Valid
+        assertEquals(java.time.Instant.parse("2026-02-01T00:00:00Z").toEpochMilli(), dateOnly.options.updatedAfterMs)
+
+        val invalidCases = listOf(
+            mapOf("q" to "x", "role" to "system"),
+            mapOf("q" to "x", "updatedAfter" to "not-a-date"),
+            mapOf("q" to "x", "updatedAfter" to "-10"),
+            mapOf("q" to "x", "includeArchived" to "yes"),
+            mapOf("q" to "x", "hitsPerSession" to "0"),
+            mapOf("q" to "x", "hitsPerSession" to "21"),
+            mapOf("q" to "x", "hitsPerSession" to "2.5"),
+            mapOf("q" to "x", "hitsPerSession" to "abc"),
+        )
+        for (params in invalidCases) {
+            val parsed = SessionSearchSupport.parseSearchRequest(params)
+            assertTrue("Expected Invalid for $params, got $parsed", parsed is SessionSearchSupport.ParsedSessionSearchRequest.Invalid)
+            val invalid = parsed as SessionSearchSupport.ParsedSessionSearchRequest.Invalid
+            assertEquals("invalid_search_param", invalid.error)
+            assertTrue(invalid.message.isNotBlank())
+        }
+    }
+
+    @Test
+    fun searchSessionsAppliesFiltersMultiHitAggregationAndRoleTitleSuppression() {
+        val baseTs = 1_760_000_000_000L
+        val sessions = listOf(
+            SecureConfigStore.StoredSessionRecord(
+                id = "sess-multi",
+                title = "多命中会话",
+                modelId = "model-a",
+                groupId = "grp-1",
+                updatedAt = baseTs + 30_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(role = "user", content = "needle user 1", entryId = "m-u1"),
+                    SecureConfigStore.StoredSessionMessage(role = "assistant", content = "needle assistant 1", entryId = "m-a1"),
+                    SecureConfigStore.StoredSessionMessage(role = "tool", content = "needle tool 1", entryId = "m-t1"),
+                    SecureConfigStore.StoredSessionMessage(role = "tool_result", content = "needle tool_result 2", entryId = "m-t2"),
+                    SecureConfigStore.StoredSessionMessage(role = "tool_call", content = "needle tool_call 3", entryId = "m-t3"),
+                ),
+            ),
+            SecureConfigStore.StoredSessionRecord(
+                id = "sess-title-only",
+                title = "仅标题包含 needle",
+                modelId = "model-a",
+                groupId = "grp-1",
+                updatedAt = baseTs + 20_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(role = "user", content = "正文不含目标词", entryId = "t-u1"),
+                ),
+            ),
+            SecureConfigStore.StoredSessionRecord(
+                id = "sess-other-meta",
+                title = "其他分组与模型",
+                modelId = "model-b",
+                groupId = "grp-2",
+                updatedAt = baseTs + 10_000L,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(role = "user", content = "needle in other meta", entryId = "o-u1"),
+                ),
+            ),
+            SecureConfigStore.StoredSessionRecord(
+                id = "sess-archived",
+                title = "归档会话",
+                modelId = "model-a",
+                groupId = "grp-1",
+                updatedAt = baseTs + 40_000L,
+                archived = true,
+                messages = listOf(
+                    SecureConfigStore.StoredSessionMessage(role = "assistant", content = "needle archived", entryId = "a-1"),
+                ),
+            ),
+        )
+
+        // Multi-hit aggregation with hitsPerSession = 2 collects newest 2 matches and counts all 5
+        val multiHits = SessionSearchSupport.searchSessions(
+            sessions,
+            "needle",
+            options = SessionSearchSupport.SessionSearchOptions(groupId = "grp-1", modelId = "model-a", hitsPerSession = 2),
+        )
+        assertEquals(listOf("sess-multi", "sess-title-only"), multiHits.map { it.sessionId })
+        val first = multiHits[0]
+        assertEquals("m-t3", first.entryId)
+        assertEquals("tool_call", first.role)
+        assertEquals(5, first.matchCount)
+        assertEquals(listOf("m-t3", "m-t2"), first.matches?.map { it.entryId })
+        val firstJson = first.toJson()
+        assertEquals("tool_call", firstJson["role"].toString().trim('"'))
+        assertEquals("5", firstJson["matchCount"].toString())
+        assertTrue(firstJson.containsKey("matches"))
+
+        // Title-only fallback works without role filter and is suppressed when role is set
+        val titleHit = multiHits[1]
+        assertEquals(null, titleHit.entryId)
+        assertEquals(null, titleHit.role)
+        assertEquals(1, titleHit.matchCount)
+        assertEquals(1, titleHit.matches?.size)
+
+        // role=tool matches tool, tool_result, and tool_call and suppresses title-only session
+        val toolHits = SessionSearchSupport.searchSessions(
+            sessions,
+            "needle",
+            options = SessionSearchSupport.SessionSearchOptions(role = "tool", hitsPerSession = 5),
+        )
+        assertEquals(listOf("sess-multi"), toolHits.map { it.sessionId })
+        assertEquals(3, toolHits.single().matchCount)
+        assertEquals(listOf("m-t3", "m-t2", "m-t1"), toolHits.single().matches?.map { it.entryId })
+
+        // updatedAfterMs filters inclusively (>=) and respects includeArchived
+        val recentWithArchived = SessionSearchSupport.searchSessions(
+            sessions,
+            "needle",
+            options = SessionSearchSupport.SessionSearchOptions(updatedAfterMs = baseTs + 30_000L, includeArchived = true),
+        )
+        assertEquals(listOf("sess-archived", "sess-multi"), recentWithArchived.map { it.sessionId })
+        assertEquals(null, recentWithArchived[1].matches)
+        assertEquals(5, recentWithArchived[1].matchCount)
+    }
 }
