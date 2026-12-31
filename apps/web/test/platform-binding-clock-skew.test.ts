@@ -178,7 +178,7 @@ async function clickButton(btn: ReactElement): Promise<void> {
 }
 
 function makeFakeGatewayFetch(
-  bindingHandler: () => Response,
+  bindingHandler: () => Response | Promise<Response>,
 ): typeof fetch {
   return vi.fn(async (input: RequestInfo | URL) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -273,6 +273,51 @@ describe('platform device binding clock-skew handling', () => {
     )));
     const indeterminate = await createPlatformDeviceBinding();
     expect(indeterminate.ttlMs).toBeNull();
+  });
+
+  it('disables copying the previous code while its replacement is being generated', async () => {
+    const response = (binding_code: string) => Response.json({
+      binding_code, expires_at: new Date(SERVER_NOW_MS + TEN_MIN_MS).toISOString(), expires_in: 600,
+    });
+    let finish!: (value: Response) => void;
+    const replacement = new Promise<Response>((resolve) => { finish = resolve; });
+    let first = true;
+    vi.stubGlobal('fetch', makeFakeGatewayFetch(() => {
+      if (!first) return replacement;
+      first = false;
+      return response('FIRST');
+    }));
+    const store = { pushToast: vi.fn() } as unknown as OsmatProductStore;
+    await clickButton(findButtonByText(renderPanel(store), '生成绑定码'));
+    await clickButton(findButtonByText(renderPanel(store), '生成绑定码'));
+    const copy = findButtonByText(renderPanel(store), '复制');
+    expect((copy.props as { disabled: boolean }).disabled).toBe(true);
+    await clickButton(copy);
+    expect(writeTextMock).not.toHaveBeenCalled();
+    finish(response('SECOND'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(textContent(renderPanel(store))).not.toContain('已复制');
+  });
+
+  it('does not report a late copy of the old code as a copy of the regenerated binding', async () => {
+    let seq = 0;
+    vi.stubGlobal('fetch', makeFakeGatewayFetch(() => Response.json({
+      binding_code: 'TEST-' + ++seq, expires_at: new Date(SERVER_NOW_MS + TEN_MIN_MS).toISOString(), expires_in: 600,
+    })));
+    const store = { pushToast: vi.fn() } as unknown as OsmatProductStore;
+    let finish!: () => void;
+    writeTextMock.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    await clickButton(findButtonByText(renderPanel(store), '生成绑定码'));
+    await clickButton(findButtonByText(renderPanel(store), '复制'));
+    expect(writeTextMock).toHaveBeenCalledWith('TEST-1');
+    await clickButton(findButtonByText(renderPanel(store), '生成绑定码'));
+    finish();
+    await Promise.resolve();
+    expect(textContent(renderPanel(store))).not.toContain('已复制');
+    expect(store.pushToast).not.toHaveBeenCalledWith('绑定码已复制');
+    await clickButton(findButtonByText(renderPanel(store), '复制'));
+    expect(writeTextMock).toHaveBeenLastCalledWith('TEST-2');
+    expect(textContent(renderPanel(store))).toContain('已复制');
   });
 
   it('keeps a fresh 10-minute binding code active and copyable at +11m client clock skew, then expires after 10m', async () => {
