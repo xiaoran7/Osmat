@@ -297,6 +297,7 @@ export async function executeLiveOmoDagPrelude(params: {
   emitDag(dag);
 
   const totalUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+  const maxReportChars = 2_400;
   const wave1Results = await Promise.all(
     wave1Nodes.map(async (node) => {
       const started = Date.now();
@@ -334,10 +335,13 @@ export async function executeLiveOmoDagPrelude(params: {
       } catch {
         report = out.content;
       }
+      // Truncating a line can hide a directive or turn an example into one.
+      const last = out.subResult?.entries.findLast((entry) => entry.kind === 'assistant');
       return {
         nodeId: node.id,
         ok: out.ok,
-        report: report.slice(0, 2400),
+        signal: out.ok && last?.content && !last.toolCalls?.length ? parseEscalationSignal(last.content) : null,
+        report: report.slice(0, maxReportChars),
         durationMs: Math.max(1, Date.now() - started),
         modelUsed: workerModel.id,
       };
@@ -366,10 +370,9 @@ export async function executeLiveOmoDagPrelude(params: {
     dag.map((n) => {
       const r = byId.get(n.id);
       if (!r) return n;
-      const sig = r.ok ? parseEscalationSignal(r.report) : null;
-      if (sig && !escalationTarget) {
-        escalationTarget = sig.targetCategory;
-        escalationReason = sig.reason;
+      if (r.signal && !escalationTarget) {
+        escalationTarget = r.signal.targetCategory;
+        escalationReason = r.signal.reason.slice(0, maxReportChars);
       }
       return {
         ...n,

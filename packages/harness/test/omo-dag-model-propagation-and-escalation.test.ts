@@ -306,6 +306,30 @@ describe('@osmat/harness — OMO DAG model propagation and escalation guards', (
     expect(res.resolvedModel).toBe(WORKHORSE_MODEL.id);
   });
 
+  const directive = 'ESCALATE: deep-high';
+  it.each([
+    ['directive beyond the context limit', 'x'.repeat(2500) + '\n' + directive, FRONTIER_MODEL.id],
+    ['directive beyond the report limit', 'x'.repeat(8100) + '\n' + directive, FRONTIER_MODEL.id],
+    ['example cut at the category', 'x'.repeat(2399 - directive.length) + '\n' + directive + ' is only an example', WORKHORSE_MODEL.id],
+  ])('uses the complete Wave 1 reply for escalation: %s', async (_label, report, expectedModel) => {
+    const prompt = 'Refactor multi-module architecture';
+    const result = await runAdaptiveAgentLoop({
+      prompt,
+      sessionId: 's_dag_long_report',
+      model: WORKHORSE_MODEL,
+      availableModels: [FAST_MODEL, WORKHORSE_MODEL, FRONTIER_MODEL],
+      decision: routeTaskAndModel(WORKHORSE_MODEL, analyzeTaskPrompt(prompt, 'desktop'), DIY, 'omo-dag'),
+      diy: DIY,
+      workspace: createMemWorkspace(),
+      streamTurn: async (req) => {
+        const explore = req.sessionId.includes('-sub-') && req.systemBlocks.join('\n').includes('explore:');
+        return makeOkTurn(req.model, explore ? report : 'Done.');
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.resolvedModel).toBe(expectedModel);
+  });
+
   it('rejects negated, quoted, blockquoted, inline, and fenced ESCALATE mentions while parsing standalone directives', async () => {
     // Negated & mid-sentence prose
     expect(parseEscalationSignal('No need to ESCALATE: ultrabrain')).toBeNull();
