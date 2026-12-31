@@ -36,6 +36,9 @@ export interface MagpiePluginRouteContext {
   modelsTransport?: (connection: MagpieEffectiveConnection) => Promise<MagpiePluginTransportResponse>;
 }
 
+const PROBE_DISABLED_MESSAGE = 'Magpie 云网关插件尚未启用，请先启用插件或显式提供探测地址。';
+const ROUTE_DISABLED_MESSAGE = 'Magpie 云网关插件尚未启用，请先在「设置 -> Magpie 网关」开启。';
+
 function ensureCurrentStore(res: ServerResponse, ctx: MagpiePluginRouteContext): boolean {
   if (!ctx.getCurrentStore) return true;
   const current = ctx.getCurrentStore();
@@ -56,6 +59,26 @@ function ensureCurrentStore(res: ServerResponse, ctx: MagpiePluginRouteContext):
     message: 'Magpie plugin was reinstalled while the request was in flight; retry against the new instance.',
   });
   return false;
+}
+
+function ensureLifecycleActiveAfterAwait(
+  res: ServerResponse,
+  ctx: MagpiePluginRouteContext,
+  options: { requireEnabled: boolean; disabledMessage: string },
+): boolean {
+  if (res.writableEnded || res.destroyed) return false;
+  if (!ensureCurrentStore(res, ctx)) return false;
+  if (options.requireEnabled && !ctx.magpiePluginStore.getRawConfig().enabled) {
+    sendJson(res, 403, {
+      ok: false,
+      code: 'MAGPIE_PLUGIN_DISABLED',
+      error: 'MAGPIE_PLUGIN_DISABLED',
+      enabled: false,
+      message: options.disabledMessage,
+    });
+    return false;
+  }
+  return true;
 }
 
 function sendMagpieError(res: ServerResponse, err: unknown): void {
@@ -193,18 +216,20 @@ export async function handleMagpiePluginRoute(
 
   // 2. Live Connectivity Probe (supports draft URL/key override with strict same-origin secret isolation)
   if (method === 'POST' && pathname === '/v1/plugins/magpie/probe') {
+    let requireEnabledForProbe = false;
     try {
       const body = await readJsonBody(req);
       if (!ensureCurrentStore(res, ctx)) return true;
       const rawCfg = ctx.magpiePluginStore.getRawConfig();
       const rawDraftBase = typeof body.baseUrl === 'string' ? body.baseUrl.trim() : undefined;
-      if (!rawCfg.enabled && (body.reusePrimaryEndpoint === true || !rawDraftBase)) {
+      requireEnabledForProbe = body.reusePrimaryEndpoint === true || !rawDraftBase;
+      if (requireEnabledForProbe && !rawCfg.enabled) {
         sendJson(res, 403, {
           ok: false,
           code: 'MAGPIE_PLUGIN_DISABLED',
           error: 'MAGPIE_PLUGIN_DISABLED',
           enabled: false,
-          message: 'Magpie 云网关插件尚未启用，请先启用插件或显式提供探测地址。',
+          message: PROBE_DISABLED_MESSAGE,
         });
         return true;
       }
@@ -246,6 +271,9 @@ export async function handleMagpiePluginRoute(
           cfClientId: targetCfId,
           cfClientSecret: targetCfSecret,
         });
+        if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: requireEnabledForProbe, disabledMessage: PROBE_DISABLED_MESSAGE })) {
+          return true;
+        }
         sendJson(res, result.status, result.body);
         return true;
       }
@@ -263,6 +291,9 @@ export async function handleMagpiePluginRoute(
         client.getStatusline(),
         client.listModels({ timeoutMs: 6_000 }),
       ]);
+      if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: requireEnabledForProbe, disabledMessage: PROBE_DISABLED_MESSAGE })) {
+        return true;
+      }
       const [helloRes, limitRes, statusRes, modelsRes] = probeResults;
       const hello = helloRes.status === 'fulfilled' ? helloRes.value : null;
       const limit = limitRes.status === 'fulfilled' ? limitRes.value : null;
@@ -293,6 +324,9 @@ export async function handleMagpiePluginRoute(
           : {}),
       });
     } catch (err) {
+      if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: requireEnabledForProbe, disabledMessage: PROBE_DISABLED_MESSAGE })) {
+        return true;
+      }
       sendMagpieError(res, err);
     }
     return true;
@@ -307,7 +341,7 @@ export async function handleMagpiePluginRoute(
       code: 'MAGPIE_PLUGIN_DISABLED',
       error: 'MAGPIE_PLUGIN_DISABLED',
       enabled: false,
-      message: 'Magpie 云网关插件尚未启用，请先在「设置 -> Magpie 网关」开启。',
+      message: ROUTE_DISABLED_MESSAGE,
     });
     return true;
   }
@@ -384,11 +418,17 @@ export async function handleMagpiePluginRoute(
     if (method === 'GET' && pathname === '/v1/plugins/magpie/models') {
       if (ctx.modelsTransport) {
         const result = await ctx.modelsTransport(activeConnection);
+        if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: true, disabledMessage: ROUTE_DISABLED_MESSAGE })) {
+          return true;
+        }
         sendJson(res, result.status, result.body);
         return true;
       }
       const client = createConfiguredClient(ctx);
       const models = await client.listModels();
+      if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: true, disabledMessage: ROUTE_DISABLED_MESSAGE })) {
+        return true;
+      }
       sendJson(res, 200, { ok: true, count: models.length, models });
       return true;
     }
@@ -528,6 +568,9 @@ export async function handleMagpiePluginRoute(
       return true;
     }
   } catch (err) {
+    if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: true, disabledMessage: ROUTE_DISABLED_MESSAGE })) {
+      return true;
+    }
     sendMagpieError(res, err);
     return true;
   }

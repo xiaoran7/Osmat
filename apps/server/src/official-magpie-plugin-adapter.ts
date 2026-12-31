@@ -27,6 +27,7 @@ import type {
 import { MagpiePluginStore } from './magpie-plugin-store.js';
 import { createMagpieMcpToolRuntime } from './magpie-runtime-tools.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
+import { killProcessTreeSafe } from './process-tree.js';
 import {
   handleMagpiePluginRoute,
   invalidateMagpieDashboardCache,
@@ -95,6 +96,7 @@ export interface OfficialMagpieAcpInvocation {
   nodeExecutable?: string;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export interface OfficialMagpieAcpBatchResult {
@@ -104,6 +106,7 @@ export interface OfficialMagpieAcpBatchResult {
 }
 
 const DEFAULT_ACP_TIMEOUT_MS = 6_000;
+const ACP_KILL_GRACE_MS = 250;
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(MODULE_DIR, '../../..');
 
@@ -177,12 +180,14 @@ async function startReadOnlyFetchRelay(options: {
       .fetchImpl(upstreamUrl, { method: 'GET', headers, redirect: 'error', signal: controller.signal })
       .then(async (upstreamRes) => {
         const text = await upstreamRes.text();
+        if (res.writableEnded || res.destroyed) return;
         res.writeHead(upstreamRes.status, {
           'Content-Type': upstreamRes.headers.get('content-type') || 'application/json',
         });
         res.end(text);
       })
       .catch((err) => {
+        if (res.writableEnded || res.destroyed) return;
         const info = describeFetchError(err);
         res.writeHead(502, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: info.detail, code: info.code }));
@@ -198,21 +203,33 @@ async function startReadOnlyFetchRelay(options: {
   });
 
   const addr = server.address() as AddressInfo;
+  let closePromise: Promise<void> | null = null;
   return {
     baseUrl: `http://127.0.0.1:${addr.port}`,
     token,
-    close: () =>
-      new Promise<void>((resolveClose) => {
-        controller.abort();
-        server.close(() => resolveClose());
-        server.closeAllConnections();
-      }),
+    close: () => {
+      if (!closePromise) {
+        closePromise = new Promise<void>((resolveClose) => {
+          controller.abort();
+          server.close(() => resolveClose());
+          server.closeAllConnections();
+        });
+      }
+      return closePromise;
+    },
   };
+}
+
+function createAbortedAcpError(): MagpieCloudError {
+  return new MagpieCloudError(499, 'MAGPIE_ACP_ABORTED', 'Official Magpie ACP invocation was aborted.');
 }
 
 export async function invokeOfficialMagpieAcp(
   invocation: OfficialMagpieAcpInvocation,
 ): Promise<OfficialMagpieAcpBatchResult> {
+  if (invocation.signal?.aborted) {
+    throw createAbortedAcpError();
+  }
   const hasCfHeaders = Boolean(invocation.cfClientId?.trim() || invocation.cfClientSecret?.trim());
   const validation = validateMagpieEndpoint(invocation.baseUrl, hasCfHeaders);
   if (!validation.ok) {
@@ -264,6 +281,9 @@ export async function invokeOfficialMagpieAcp(
   };
 
   try {
+    if (invocation.signal?.aborted) {
+      throw createAbortedAcpError();
+    }
     return await new Promise<OfficialMagpieAcpBatchResult>((resolveRpc, rejectRpc) => {
       const child = spawn(invocation.nodeExecutable || process.execPath, [invocation.adapterEntryPath], {
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -274,17 +294,42 @@ export async function invokeOfficialMagpieAcp(
       const pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
       let nextId = 1;
       let settled = false;
+      let childExited = false;
+      let killEscalationTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearKillTimer = () => {
+        if (killEscalationTimer) {
+          clearTimeout(killEscalationTimer);
+          killEscalationTimer = null;
+        }
+      };
 
       const cleanup = () => {
         clearTimeout(timer);
+        invocation.signal?.removeEventListener('abort', onAbort);
         rl.close();
         try {
           child.stdin.end();
         } catch {
           // ignore
         }
-        if (!child.killed) {
-          child.kill();
+        if (!childExited && child.exitCode === null && child.signalCode === null) {
+          try {
+            child.kill('SIGTERM');
+          } catch {
+            // ignore
+          }
+          if (!killEscalationTimer && child.pid) {
+            killEscalationTimer = setTimeout(() => {
+              killEscalationTimer = null;
+              if (!childExited && child.exitCode === null && child.signalCode === null) {
+                void killProcessTreeSafe(child.pid ?? null, child).catch(() => {
+                  // ignore teardown errors
+                });
+              }
+            }, ACP_KILL_GRACE_MS);
+            killEscalationTimer.unref();
+          }
         }
       };
 
@@ -295,6 +340,15 @@ export async function invokeOfficialMagpieAcp(
         for (const entry of pending.values()) entry.reject(err);
         pending.clear();
         rejectRpc(err);
+      };
+
+      const onAbort = () => {
+        if (relay) {
+          void relay.close().catch(() => {
+            // ignore
+          });
+        }
+        failAll(createAbortedAcpError());
       };
 
       const timer = setTimeout(() => {
@@ -332,15 +386,27 @@ export async function invokeOfficialMagpieAcp(
       child.stdin.on('error', () => failAll(new MagpieCloudError(502, 'MAGPIE_ACP_EXITED', 'ACP input closed')));
 
       child.on('error', (err) => {
+        childExited = true;
+        clearKillTimer();
         failAll(new MagpieCloudError(503, 'MAGPIE_ACP_SPAWN_FAILED', err.message));
       });
 
       child.on('exit', (code, signal) => {
+        childExited = true;
+        clearKillTimer();
         if (!settled && pending.size > 0) {
           const detail = `exit code ${code ?? 'null'} signal ${signal ?? 'none'}`;
           failAll(new MagpieCloudError(502, 'MAGPIE_ACP_EXITED', `Official Magpie ACP process exited unexpectedly: ${detail}`));
         }
       });
+
+      if (invocation.signal) {
+        if (invocation.signal.aborted) {
+          onAbort();
+          return;
+        }
+        invocation.signal.addEventListener('abort', onAbort, { once: true });
+      }
 
       const sendRequest = <T>(method: string, params: Record<string, unknown> = {}): Promise<T> => {
         const id = nextId++;
@@ -418,9 +484,18 @@ export function createOfficialMagpiePluginAdapter(
     return resolved;
   };
 
+  const activeControllers = new Set<AbortController>();
+  const abortInFlight = (): void => {
+    for (const controller of Array.from(activeControllers)) {
+      controller.abort();
+    }
+    activeControllers.clear();
+  };
+
   async function probeViaOfficialAcp(
     target: MagpiePluginProbeTarget,
     routeOptions?: MagpiePluginRouteOptions,
+    signal?: AbortSignal,
   ): Promise<MagpiePluginTransportResponse> {
     const validation = validateMagpieEndpoint(target.baseUrl, Boolean(target.cfClientId || target.cfClientSecret));
     if (!validation.ok) {
@@ -437,6 +512,7 @@ export function createOfficialMagpiePluginAdapter(
       nodeExecutable: options.nodeExecutable,
       timeoutMs: options.acpTimeoutMs,
       fetchImpl: routeOptions?.fetchImpl,
+      signal,
     });
 
     const probe = acpRes.probe;
@@ -476,6 +552,7 @@ export function createOfficialMagpiePluginAdapter(
   async function listModelsViaOfficialAcp(
     eff: MagpieEffectiveConnection,
     routeOptions?: MagpiePluginRouteOptions,
+    signal?: AbortSignal,
   ): Promise<MagpiePluginTransportResponse> {
     const validation = validateMagpieEndpoint(eff.baseUrl, Boolean(eff.cfClientId || eff.cfClientSecret));
     if (!validation.ok) {
@@ -492,6 +569,7 @@ export function createOfficialMagpiePluginAdapter(
       nodeExecutable: options.nodeExecutable,
       timeoutMs: options.acpTimeoutMs,
       fetchImpl: routeOptions?.fetchImpl,
+      signal,
     });
 
     const modelsRes = acpRes.models;
@@ -525,19 +603,37 @@ export function createOfficialMagpiePluginAdapter(
   return {
     adapterId: 'official-magpie-acp',
     getPublicConfig: () => store.getPublicConfig(),
-    updateConfig: (patch) => store.updateConfig(patch),
+    updateConfig: (patch) => {
+      const updated = store.updateConfig(patch);
+      if (!updated.enabled) abortInFlight();
+      return updated;
+    },
     resolveEffectiveConnection: (override) => store.resolveEffectiveConnection(override),
     modelHeaders: (endpointBase) => store.modelHeaders(endpointBase),
     invalidateDashboardCache: () => invalidateMagpieDashboardCache(store),
-    handleRoute: (req, res, reqUrl, routeOptions) =>
-      handleMagpiePluginRoute(req, res, reqUrl, {
+    abortInFlight,
+    handleRoute: (req, res, reqUrl, routeOptions) => {
+      const controller = new AbortController();
+      activeControllers.add(controller);
+      const onResClose = () => {
+        if (!res.writableEnded) controller.abort();
+      };
+      res.once('close', onResClose);
+      return handleMagpiePluginRoute(req, res, reqUrl, {
         magpiePluginStore: store,
         getCurrentStore: routeOptions?.getCurrentStore,
         fetchImpl: routeOptions?.fetchImpl,
-        onConfigChanged: routeOptions?.onConfigChanged,
-        probeTransport: (target) => probeViaOfficialAcp(target, routeOptions),
-        modelsTransport: (connection) => listModelsViaOfficialAcp(connection, routeOptions),
-      }),
+        onConfigChanged: () => {
+          if (!store.getRawConfig().enabled) abortInFlight();
+          routeOptions?.onConfigChanged?.();
+        },
+        probeTransport: (target) => probeViaOfficialAcp(target, routeOptions, controller.signal),
+        modelsTransport: (connection) => listModelsViaOfficialAcp(connection, routeOptions, controller.signal),
+      }).finally(() => {
+        res.off('close', onResClose);
+        activeControllers.delete(controller);
+      });
+    },
     createMcpToolRuntime: (fetchImpl) => createMagpieMcpToolRuntime(store, fetchImpl),
   };
 }

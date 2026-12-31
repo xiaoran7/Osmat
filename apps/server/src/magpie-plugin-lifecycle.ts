@@ -287,6 +287,7 @@ export class MagpiePluginLifecycleHost {
     }
     this.state = 'installed_disabled';
     this.persistManifest();
+    this.adapter?.abortInFlight?.();
     this.onStateChanged?.(this.adapter, this.state);
     return { lifecycle: this.getStatus(), config: store.getPublicConfig() };
   }
@@ -309,6 +310,7 @@ export class MagpiePluginLifecycleHost {
     this.state = 'not_installed';
     this.migratedFromLegacy = false;
     this.persistManifest();
+    prevAdapter?.abortInFlight?.();
     this.onStateChanged?.(prevAdapter, this.state);
     return this.getStatus();
   }
@@ -316,7 +318,15 @@ export class MagpiePluginLifecycleHost {
   public syncStateFromStore(): void {
     if (!this.isInstalled()) return;
     if (this.injectedAdapter) {
-      this.state = this.injectedAdapter.getPublicConfig().enabled ? 'installed_enabled' : 'installed_disabled';
+      const nextState: MagpiePluginLifecycleState = this.injectedAdapter.getPublicConfig().enabled
+        ? 'installed_enabled'
+        : 'installed_disabled';
+      if (nextState !== this.state) {
+        this.state = nextState;
+        if (nextState === 'installed_disabled') {
+          this.injectedAdapter.abortInFlight?.();
+        }
+      }
       return;
     }
     if (!this.store) return;
@@ -325,6 +335,9 @@ export class MagpiePluginLifecycleHost {
       : 'installed_disabled';
     if (nextState !== this.state) {
       this.state = nextState;
+      if (nextState === 'installed_disabled') {
+        this.adapter?.abortInFlight?.();
+      }
       this.persistManifest();
     }
   }
