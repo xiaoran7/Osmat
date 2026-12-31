@@ -38,6 +38,23 @@ describe('Myers multi-hunk unified diff engine (buildUnifiedDiffPatch)', () => {
     expect(deleted.patch).toContain('+++ /dev/null');
   });
 
+  it.each([
+    ['a\n', 'a', '-a\n+a\n\\ No newline at end of file'],
+    ['a', 'a\n', '-a\n\\ No newline at end of file\n+a'],
+    ['a', 'b', '-a\n\\ No newline at end of file\n+b\n\\ No newline at end of file'],
+  ])('keeps the final line terminator in a change from %j to %j', (before, after, expected) => {
+    const result = buildUnifiedDiffPatch('demo', before, after, true);
+    expect(result).toMatchObject({ additions: 1, deletions: 1 });
+    expect(result.patch).toBe('--- a/demo\n+++ b/demo\n@@ -1,1 +1,1 @@\n' + expected + '\n');
+  });
+
+  it('marks unterminated context and file creation without counting the marker as a line', () => {
+    const context = buildUnifiedDiffPatch('demo', 'old\nend', 'new\nend', true);
+    expect(context.patch).toContain('@@ -1,2 +1,2 @@\n-old\n+new\n end\n\\ No newline at end of file');
+    expect(buildUnifiedDiffPatch('demo', '', 'new', false).patch).toContain('+new\n\\ No newline at end of file');
+    expect(buildUnifiedDiffPatch('demo', 'old', '', true).patch).toContain('-old\n\\ No newline at end of file');
+  });
+
   it('handles identical content and CRLF normalization', () => {
     const same = buildUnifiedDiffPatch('a.txt', 'hello\r\nworld\r\n', 'hello\nworld\n', true);
     expect(same.additions).toBe(0);
@@ -49,7 +66,7 @@ describe('Myers multi-hunk unified diff engine (buildUnifiedDiffPatch)', () => {
     const res = buildUnifiedDiffPatch('big.txt', '', after, false, { maxPatchLines: 25 });
     expect(res.additions).toBe(120);
     expect(res.deletions).toBe(0);
-    expect(res.patch).toContain('... (diff patch truncated)');
+    expect(res.patch.endsWith('\n... (diff patch truncated)')).toBe(true);
   });
 
   it('handles single-line insertion and deletion (d = 1)', () => {
@@ -70,6 +87,7 @@ describe('Myers multi-hunk unified diff engine (buildUnifiedDiffPatch)', () => {
         '+INSERTED',
         ' gamma',
         ' delta',
+        '',
       ].join('\n'),
     );
 
@@ -85,6 +103,7 @@ describe('Myers multi-hunk unified diff engine (buildUnifiedDiffPatch)', () => {
         '-beta',
         ' gamma',
         ' delta',
+        '',
       ].join('\n'),
     );
   });

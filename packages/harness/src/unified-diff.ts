@@ -32,10 +32,14 @@ function normalizeNewlines(text: string): string {
   return text.indexOf('\r') === -1 ? text : text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
-function splitContentLines(norm: string, keepTrailingEmpty: boolean): string[] {
-  if (norm.length === 0) return [];
-  const trimmed = !keepTrailingEmpty && norm.endsWith('\n') ? norm.slice(0, -1) : norm;
-  return trimmed.split('\n');
+function splitContentLines(norm: string): string[] {
+  // Keep the terminator on the line so Myers distinguishes "a" from "a\n".
+  return norm.match(/[^\n]*\n|[^\n]+/g) ?? [];
+}
+
+function appendPatchLine(lines: string[], prefix: string, line: string): void {
+  if (line.endsWith('\n')) lines.push(prefix + line.slice(0, -1));
+  else lines.push(prefix + line, '\\ No newline at end of file');
 }
 
 /**
@@ -182,16 +186,12 @@ function buildHunks(
         truncated = true;
         break;
       }
-      if (op.kind === 'eq') lines.push(` ${op.line}`);
-      else if (op.kind === 'del') lines.push(`-${op.line}`);
-      else lines.push(`+${op.line}`);
+      appendPatchLine(lines, op.kind === 'eq' ? ' ' : op.kind === 'del' ? '-' : '+', op.line);
     }
     if (truncated) break;
   }
 
-  if (truncated) {
-    lines.push('... (diff patch truncated)');
-  }
+  lines.push(truncated ? '... (diff patch truncated)' : '');
   return lines;
 }
 
@@ -221,8 +221,8 @@ export function buildUnifiedDiffPatch(
   const hasNew = normAfter.length > 0;
 
   if (!hasOld || !hasNew) {
-    const removedSlice = hasOld ? splitContentLines(normBefore, false) : [];
-    const addedSlice = hasNew ? splitContentLines(normAfter, false) : [];
+    const removedSlice = hasOld ? splitContentLines(normBefore) : [];
+    const addedSlice = hasNew ? splitContentLines(normAfter) : [];
     const oldHunkStart = removedSlice.length === 0 ? 0 : 1;
     const newHunkStart = addedSlice.length === 0 ? 0 : 1;
     const oldHeader = existedBefore ? `--- a/${filePath}` : '--- /dev/null';
@@ -239,7 +239,7 @@ export function buildUnifiedDiffPatch(
         truncated = true;
         break;
       }
-      patchLines.push(`-${removedSlice[i]!}`);
+      appendPatchLine(patchLines, '-', removedSlice[i]!);
     }
     if (!truncated) {
       for (let i = 0; i < addedSlice.length; i += 1) {
@@ -247,10 +247,10 @@ export function buildUnifiedDiffPatch(
           truncated = true;
           break;
         }
-        patchLines.push(`+${addedSlice[i]!}`);
+        appendPatchLine(patchLines, '+', addedSlice[i]!);
       }
     }
-    if (truncated) patchLines.push('... (diff patch truncated)');
+    patchLines.push(truncated ? '... (diff patch truncated)' : '');
     return {
       additions: addedSlice.length,
       deletions: removedSlice.length,
@@ -258,11 +258,8 @@ export function buildUnifiedDiffPatch(
     };
   }
 
-  const onlyTrailingNlDiff =
-    (normBefore === `${normAfter}\n` && !normAfter.endsWith('\n')) ||
-    (normAfter === `${normBefore}\n` && !normBefore.endsWith('\n'));
-  const oldLines = splitContentLines(normBefore, onlyTrailingNlDiff);
-  const newLines = splitContentLines(normAfter, onlyTrailingNlDiff);
+  const oldLines = splitContentLines(normBefore);
+  const newLines = splitContentLines(normAfter);
 
   // Fast O(N) common prefix & suffix trimming
   let prefix = 0;
