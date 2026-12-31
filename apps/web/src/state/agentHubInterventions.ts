@@ -7,24 +7,16 @@
  */
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import {
-  deliveredQuestionId,
-  mapCoreApproval,
-  mapCoreQuestion,
-  type RemoteCommandRecord,
-  type RemotePendingApproval,
-  type RemotePendingQuestion,
-  type RemoteRunnerInfo,
-  type RemoteSessionInfo,
+  deliveredQuestionId, mapCoreApproval, mapCoreQuestion,
+  type RemoteCommandRecord, type RemotePendingApproval, type RemotePendingQuestion,
+  type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import { clearQuestionDraftsForResolved, clearQuestionDraftsForTurn } from './questionDraftStore';
 import {
-  ensurePrevFirstSeenOrder,
-  preserveFirstSeenAtMs,
-  sortPendingApprovals,
-  sortPendingQuestions,
-  stampFirstSeenAtMs,
+  ensurePrevFirstSeenOrder, preserveFirstSeenAtMs, stampFirstSeenAtMs,
+  sortPendingApprovals, sortPendingQuestions,
 } from './agentHubInterventionOrder';
 
 export interface GlobalRemoteApproval extends RemotePendingApproval {
@@ -256,9 +248,7 @@ export function recordAuthoritativeInterventionCursors(
   for (const runner of nextRunners) {
     const prevR = prevById.get(runner.id);
     const rawR = rawById.get(runner.id);
-    const genChanged = Boolean(
-      prevR?.hostGeneration && runner.hostGeneration && prevR.hostGeneration !== runner.hostGeneration,
-    );
+    const genChanged = prevR?.hostGeneration && runner.hostGeneration && prevR.hostGeneration !== runner.hostGeneration;
     if (genChanged || (!opts.gatewayPartial && !runner.online)) {
       next.delete(runner.id);
       continue;

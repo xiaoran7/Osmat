@@ -101,6 +101,29 @@ describe('shell-ignore-guard (extractShellIgnoreTargets)', () => {
       expect.objectContaining({ path: 'input.txt', kind: 'read', source: 'uniq' }),
       expect.objectContaining({ path: '.osmatignore', kind: 'write', source: 'uniq' }),
     ]);
+
+    expect(extractShellIgnoreTargets('gawk -i inplace \'{ sub(/a/, "b"); print }\' .osmatignore').targets).toEqual([
+      expect.objectContaining({ path: '.osmatignore', kind: 'write', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk --include=inplace -v x=1 \'{ print }\' k=v .env').targets).toEqual([
+      expect.objectContaining({ path: '.env', kind: 'write', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk -e \'{ print $1 > ".osmatignore" }\' secrets/in.txt').targets).toEqual([
+      expect.objectContaining({ path: '.osmatignore', kind: 'write', source: 'awk' }),
+      expect.objectContaining({ path: 'secrets/in.txt', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('awk \'{ print $1 >> "secrets/out.txt" }\' input.txt').targets).toEqual([
+      expect.objectContaining({ path: 'secrets/out.txt', kind: 'write', source: 'awk' }),
+      expect.objectContaining({ path: 'input.txt', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk -E script.awk secrets/data.csv').targets).toEqual([
+      expect.objectContaining({ path: 'script.awk', kind: 'read', source: 'awk' }),
+      expect.objectContaining({ path: 'secrets/data.csv', kind: 'read', source: 'awk' }),
+    ]);
   });
 
   it('extracts shell input and output redirections', () => {

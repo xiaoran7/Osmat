@@ -225,6 +225,12 @@
 .mp-tab-btn:hover {
   color: var(--remote-ink);
 }
+@media (max-width: 389px) {
+  .mp-tab-btn {
+    flex-grow: 1;
+    padding-inline: 5px;
+  }
+}
 .mp-tab-btn:focus-visible {
   outline: 2px solid var(--cds-clay-ink);
   outline-offset: -2px;

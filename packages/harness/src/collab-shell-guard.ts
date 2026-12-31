@@ -7,6 +7,7 @@
  */
 import type { ArbiterConflictCode, CollabDispatchMode, WriteScopeSpec } from '@osmat/protocol';
 import { evaluateGitCommandPolicy, parseGitInvocation } from './collab-git-parser.js';
+import { inspectAwkMutation } from './collab-shell-awk.js';
 import { inspectFindExecGitPolicy, inspectFindExecShellMutation } from './collab-shell-find.js';
 import { inspectSedMutation } from './collab-shell-sed.js';
 import {
@@ -217,6 +218,9 @@ function inspectCommandMutation(
   }
 
   if (cmd === 'sed') return inspectSedMutation(args, viaXargs);
+  if (cmd === 'awk' || cmd === 'gawk' || cmd === 'mawk' || cmd === 'nawk') {
+    return inspectAwkMutation(args, viaXargs);
+  }
 
   if (cmd === 'perl') {
     let inPlace = false;

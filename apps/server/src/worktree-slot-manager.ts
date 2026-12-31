@@ -11,21 +11,14 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type {
-  OverlapConflictAlert,
-  OverlapConflictHolder,
-  WorkspaceDecisionRecord,
-  WorktreeMergeResult,
-  WorktreeSlotDiffPayload,
-  WorktreeSlotRecord,
+  OverlapConflictAlert, OverlapConflictHolder, WorkspaceDecisionRecord,
+  WorktreeMergeResult, WorktreeSlotDiffPayload, WorktreeSlotRecord,
 } from '@osmat/protocol';
 import { closeSqliteWithWalTruncate, openSqliteWithCorruptRecovery, tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
 import { resolveCanonicalRepoIdentity, type RepoArbiter } from './repo-arbiter.js';
 import {
-  addWorktreeBranchWithPruneRetry,
-  buildCreatedWorktreeSlotRecord,
-  prepareWorktreeSlotTarget,
-  rollbackCreatedWorktree,
-  type CreateWorktreeSlotInput,
+  addWorktreeBranchWithPruneRetry, buildCreatedWorktreeSlotRecord,
+  prepareWorktreeSlotTarget, rollbackCreatedWorktree, type CreateWorktreeSlotInput,
 } from './worktree-create-helpers.js';
 import { collectWorktreeSlotDiff } from './worktree-diff-helpers.js';
 import {
@@ -44,13 +37,8 @@ import {
 } from './worktree-git-helpers.js';
 import { isSlotManagedLocalPath } from './worktree-include-guard.js';
 import {
-  cleanupRemovedWorktreeSlots,
-  reconcileInterruptedMerges,
-  restoreSlotLink,
-  safeAbortGitOperation,
-  scheduleInterruptedSlotCleanup,
-  verifyMainBaseMatch,
-  verifyMainRepoGitState,
+  cleanupRemovedWorktreeSlots, reconcileInterruptedMerges, restoreSlotLink,
+  safeAbortGitOperation, scheduleInterruptedSlotCleanup, verifyMainBaseMatch, verifyMainRepoGitState,
 } from './worktree-merge-helpers.js';
 
 const SLOT_SCAN_CONCURRENCY = 4;

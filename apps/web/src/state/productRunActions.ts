@@ -29,14 +29,12 @@ import {
   resolveHubApiUrl, resolveProductApprovalDetailed, sortSessionsList,
 } from './productApiClient';
 import {
-  abortActiveProductRun, attachActiveProductRunStream, fetchActiveProductRuns,
-  steerActiveProductRun, streamProductRun, syncAndroidSessionOverlay, truncateProductSessionEntries,
-  type ActiveRunDescriptor,
+  abortActiveProductRun, attachActiveProductRunStream, fetchActiveProductRuns, steerActiveProductRun,
+  streamProductRun, syncAndroidSessionOverlay, truncateProductSessionEntries, type ActiveRunDescriptor,
 } from './productSseClient';
 import {
   buildCompiledPromptScopeKey, createRunStreamEventProcessor, mapHarnessToPermissionPolicy,
-  tagCompiledPromptPreview, toResolvedMode,
-  type StreamEventProcessorContext,
+  tagCompiledPromptPreview, toResolvedMode, type StreamEventProcessorContext,
 } from './productRunStreamProcessor';
 import {
   findNativeApprovalById, markNativeApprovalFailed, markNativeApprovalSubmitting, nativeApprovalKey,
@@ -47,17 +45,11 @@ import {
 import {
   reconcileDetachedRunDisconnect, resyncSessionSnapshotOnReplayGap,
 } from './productRunDisconnectReconciler';
-import {
-  useProductRunBranchActions,
-  type SendPromptOptions,
-} from './productRunBranchActions';
+import { useProductRunBranchActions, type SendPromptOptions } from './productRunBranchActions';
 import { captureGatewayScopeGuard } from './productGatewaySwitch';
 import {
-  buildExpectedSteerRunConfig,
-  selectActiveCompareGroupRuns,
-  type ProductRunActionsDeps,
-  type ReattachActiveSessionRunOptions,
-  type SteerActiveRunOptions,
+  buildExpectedSteerRunConfig, selectActiveCompareGroupRuns,
+  type ProductRunActionsDeps, type ReattachActiveSessionRunOptions, type SteerActiveRunOptions,
 } from './productRunActionTypes';
 
 export { tagCompiledPromptPreview };

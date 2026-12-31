@@ -6,7 +6,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
 import { rowToSessionMeta } from '../src/product-sqlite-schema.js';
 import { summaryRowToSession } from '../src/product-store-helpers.js';
@@ -37,12 +37,17 @@ describe('SQLite cold-boot lazy statement cache and row mapping contracts', () =
 
     // Seed a migrated DB with pinned, active, and archived sessions
     const seed = new ProductStore({ dataDir, workspaceRoot: wsDir });
-    seed.createSession({ sessionId: 's_old', title: 'Older', pinned: false, archived: false });
-    seed.createSession({ sessionId: 's_pin', title: 'Pinned', pinned: true, archived: false });
-    seed.createSession({ sessionId: 's_arch', title: 'Archived', pinned: false, archived: true });
-    seed.updateSession('s_old', { updatedAt: '2026-12-01T00:00:00.000Z' });
-    seed.updateSession('s_pin', { updatedAt: '2026-12-01T00:01:00.000Z' });
-    seed.updateSession('s_arch', { updatedAt: '2026-12-01T00:05:00.000Z' });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime('2026-12-01T00:00:00.000Z');
+      seed.createSession({ sessionId: 's_old', title: 'Older', pinned: false, archived: false });
+      vi.setSystemTime('2026-12-01T00:01:00.000Z');
+      seed.createSession({ sessionId: 's_pin', title: 'Pinned', pinned: true, archived: false });
+      vi.setSystemTime('2026-12-01T00:05:00.000Z');
+      seed.createSession({ sessionId: 's_arch', title: 'Archived', pinned: false, archived: true });
+    } finally {
+      vi.useRealTimers();
+    }
     await seed.flush();
     seed.close();
 

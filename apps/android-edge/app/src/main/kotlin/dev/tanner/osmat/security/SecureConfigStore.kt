@@ -335,9 +335,7 @@ class SecureConfigStore private constructor(
     fun resolveProfileApiKeyForProbe(profileId: String?, effectiveBase: String): String? =
         GatewayModelProfiles.resolveProfileApiKeyForProbe(getGatewayConfig().modelProfiles, profileId, effectiveBase)
 
-    fun getAgentHubConfig(): AgentHubGatewayConfig = synchronized(configLock) {
-        AgentHubConfigSupport.read(::getSecret)
-    }
+    fun getAgentHubConfig(): AgentHubGatewayConfig = synchronized(configLock) { AgentHubConfigSupport.read(::getSecret) }
 
     fun saveAgentHubConfig(
         baseUrl: String? = null,
@@ -375,8 +373,7 @@ class SecureConfigStore private constructor(
         readMagpiePluginConfigUnlocked()
     }
 
-    private fun readMagpiePluginConfigUnlocked(): MagpiePluginConfig =
-        MagpiePluginConfigSupport.readConfig(::getSecret, magpieKeys)
+    private fun readMagpiePluginConfigUnlocked() = MagpiePluginConfigSupport.readConfig(::getSecret, magpieKeys)
 
     fun saveMagpiePluginConfig(
         enabled: Boolean? = null,
