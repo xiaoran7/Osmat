@@ -173,6 +173,7 @@ export class WorkspaceDreams {
       this.save(key, { ...state, ...patch });
     }
     this.running.get(key)?.abort();
+    if ('recall' in patch) return;
     clearTimeout(this.timers.get(key));
     this.timers.delete(key);
   }

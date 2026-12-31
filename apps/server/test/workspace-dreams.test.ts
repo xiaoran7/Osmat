@@ -97,6 +97,34 @@ describe('Workspace memory', () => {
     }
   });
 
+  it('keeps the scheduled idle summary on time when recall is disabled', async () => {
+    const root = tmpdir();
+    const store = new ProductStore({ workspaceRoot: root });
+    const { dreams } = store;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const { sessionId } = store.createSession({ title: 'Style' });
+      store.appendSessionEntries(sessionId, [{
+        id: 'style', parentId: null, timestamp: new Date().toISOString(),
+        kind: 'user', harnessMode: 'pi-sovereign', content: 'Use blue headings',
+      }]);
+      const summarize = vi.fn(async () => '{"summary":"Blue headings"}');
+      dreams.change(root, 0, { automatic: true });
+      dreams.schedule(root, summarize);
+      await vi.advanceTimersByTimeAsync(60_000);
+      dreams.change(root, 1, { recall: false });
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(summarize).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(summarize).toHaveBeenCalledTimes(1);
+      expect(dreams.view(root)).toMatchObject({ automatic: true, recall: false, text: 'Blue headings' });
+      expect(dreams.context(root)).toBe('');
+    } finally {
+      store.close();
+      vi.useRealTimers();
+    }
+  });
+
   it('debounces idle runs, filters other scopes, survives restart, and fences failed or stale writes', async () => {
     const dataDir = mkdtempSync(join(tmpdir(), 'osmat-dream-'));
     const root = join(dataDir, 'work');

@@ -110,6 +110,26 @@ class AndroidDreamsTest {
         }
     }
 
+    @Test fun disablingRecallKeepsPendingIdleDream() = withStore { store, wire, root ->
+        AndroidDreams(store, wire, root, { false }, { _, _ -> emptyList() }, idleMs = 100).use { dreams ->
+            fun request(body: String = "") = dreams.handle(LoopbackHttpCodec.ParsedHttpRequest(
+                if (body.isEmpty()) "GET" else "POST", "/v1/memory/dream", emptyMap(), emptyMap(), body,
+            ))
+            fun memory() = Json.parseToJsonElement(request().second).jsonObject["memory"]!!.jsonObject
+            assertEquals(200, request("""{"action":"automatic","automatic":true,"revision":0}""").first)
+            synchronized(dreams) {
+                dreams.schedule("demo")
+                assertEquals(200, request("""{"action":"recall","recall":false,"revision":1}""").first)
+            }
+            assertTrue(wire.started.await(3, TimeUnit.SECONDS))
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+            while (memory()["running"]!!.jsonPrimitive.booleanOrNull == true && System.nanoTime() < deadline) Thread.sleep(10)
+            assertEquals("设计系统", memory()["text"]!!.jsonPrimitive.content)
+            assertEquals("", dreams.context("heading"))
+            assertEquals(1, wire.requests.size)
+        }
+    }
+
     @Test fun idleDreamCannotOverwriteAnEdit() = withStore { store, wire, root ->
         AndroidDreams(store, wire, root, { false }, { _, _ -> emptyList() }, idleMs = 30).use { dreams ->
             fun update(body: String) = dreams.handle(LoopbackHttpCodec.ParsedHttpRequest("POST", "/v1/memory/dream",

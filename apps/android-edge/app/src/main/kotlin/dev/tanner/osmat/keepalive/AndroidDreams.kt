@@ -149,7 +149,8 @@ internal class AndroidDreams(
     @Synchronized
     private fun change(body: JsonObject): String? {
         if (body["revision"].longOrNull() != state.revision) return "conflict"
-        val next = when (body["action"].strOrNull()) {
+        val action = body["action"].strOrNull()
+        val next = when (action) {
             "automatic" -> state.copy(automatic = body["automatic"].boolOrNull() ?: return "invalid_request")
             "recall" -> state.copy(recall = body["recall"].boolOrNull() ?: return "invalid_request")
             "edit" -> {
@@ -167,7 +168,7 @@ internal class AndroidDreams(
             failure = ERROR_SUMMARY_SAVE_FAILED
             return failure
         }
-        pending?.cancel(false)
+        if (action != "recall") pending?.cancel(false)
         cancelRequest()
         return null
     }
