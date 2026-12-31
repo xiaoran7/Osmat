@@ -9,6 +9,7 @@ use crate::plugins::InstalledPluginRecord;
 
 pub(crate) const PLUGIN_REVOKED_MESSAGE: &str = "插件已禁用，会话已终止";
 pub(crate) const PLUGIN_APPROVALS_UNSUPPORTED_MESSAGE: &str = "插件未声明审批权限，会话已终止";
+pub(crate) const PLUGIN_WORKSPACE_REVOKED_MESSAGE: &str = "插件工作区权限已变更，会话已终止";
 
 /// Policy boundary for host-side plugin authorization decisions.
 ///
@@ -17,10 +18,6 @@ pub(crate) const PLUGIN_APPROVALS_UNSUPPORTED_MESSAGE: &str = "插件未声明�
 /// transport routing to storage details.
 pub(crate) trait PluginAuthPolicy {
     fn resolve_enabled_plugin(&self, plugin_id: &str) -> Option<InstalledPluginRecord>;
-
-    fn is_plugin_enabled(&self, plugin_id: &str) -> bool {
-        self.resolve_enabled_plugin(plugin_id).is_some()
-    }
 
     fn is_workspace_forbidden(&self, path: &Path) -> bool {
         crate::remote_network::is_forbidden_workspace_dir(path)
@@ -113,10 +110,6 @@ impl PluginAuthPolicy for HostPluginAuthPolicy {
     fn resolve_enabled_plugin(&self, plugin_id: &str) -> Option<InstalledPluginRecord> {
         crate::plugins::get_enabled_plugin(plugin_id)
     }
-
-    fn is_plugin_enabled(&self, plugin_id: &str) -> bool {
-        crate::plugins::is_plugin_enabled(plugin_id)
-    }
 }
 
 /// Returns `true` for normalized approval request methods emitted from ACP
@@ -199,22 +192,44 @@ impl MultiProviderTransport {
         }
     }
 
-    /// Sweeps all ACP sessions whose owning plugin is disabled or uninstalled
-    /// under `policy`, terminating their subprocesses immediately.
+    fn is_session_workspace_allowed(
+        &self,
+        sid: &str,
+        rec: &InstalledPluginRecord,
+        policy: &dyn PluginAuthPolicy,
+    ) -> bool {
+        match self.acp_cached_cwds.get(sid) {
+            Some(cwd) if !cwd.as_os_str().is_empty() && cwd.as_path() != Path::new(".") => policy
+                .validate_workspace_cwd(rec, cwd.as_path(), None)
+                .is_ok(),
+            _ => rec.allowed_workspaces.is_empty(),
+        }
+    }
+
+    /// Sweeps all ACP sessions whose owning plugin is disabled, uninstalled, or
+    /// no longer allowed to access the session's workspace under `policy`,
+    /// terminating their subprocesses immediately.
     pub(crate) fn sweep_revoked_plugin_sessions_with_policy(
         &mut self,
         policy: &dyn PluginAuthPolicy,
         out: &mut Vec<Value>,
     ) -> usize {
-        let revoked_sessions: Vec<String> = self
+        let revoked_sessions: Vec<(String, &'static str)> = self
             .acp_session_plugins
             .iter()
-            .filter(|(_, plugin_id)| !policy.is_plugin_enabled(plugin_id))
-            .map(|(sid, _)| sid.clone())
+            .filter_map(|(sid, plugin_id)| {
+                let Some(rec) = policy.resolve_enabled_plugin(plugin_id) else {
+                    return Some((sid.clone(), PLUGIN_REVOKED_MESSAGE));
+                };
+                if !self.is_session_workspace_allowed(sid, &rec, policy) {
+                    return Some((sid.clone(), PLUGIN_WORKSPACE_REVOKED_MESSAGE));
+                }
+                None
+            })
             .collect();
         let count = revoked_sessions.len();
-        for sid in revoked_sessions {
-            self.reap_acp_session(&sid, PLUGIN_REVOKED_MESSAGE, out);
+        for (sid, msg) in revoked_sessions {
+            self.reap_acp_session(&sid, msg, out);
         }
         count
     }
@@ -249,19 +264,26 @@ impl MultiProviderTransport {
         let Some(owner_sid) = self.acp_pending_requests.get(&actual_id).cloned() else {
             return Err(NativeError::rejected("pending_request_not_found"));
         };
-        if let Some(plugin_id) = self.acp_session_plugins.get(&owner_sid).cloned()
-            && let Err(err) = policy.authorize_approval_response(&plugin_id)
-        {
-            let reap_msg = if err.code == "plugin_approvals_unsupported" {
-                PLUGIN_APPROVALS_UNSUPPORTED_MESSAGE
-            } else {
-                PLUGIN_REVOKED_MESSAGE
+        if let Some(plugin_id) = self.acp_session_plugins.get(&owner_sid).cloned() {
+            let auth_err = match policy.authorize_approval_response(&plugin_id) {
+                Ok(rec) => (!self.is_session_workspace_allowed(&owner_sid, &rec, policy))
+                    .then(|| NativeError::rejected("plugin_workspace_forbidden")),
+                Err(err) => Some(err),
             };
-            let mut cleanup_events = Vec::new();
-            self.reap_acp_session(&owner_sid, reap_msg, &mut cleanup_events);
-            self.acp_pending_requests.remove(&actual_id);
-            self.acp_buffered_events.extend(cleanup_events);
-            return Err(err);
+            if let Some(err) = auth_err {
+                let reap_msg = if err.code == "plugin_approvals_unsupported" {
+                    PLUGIN_APPROVALS_UNSUPPORTED_MESSAGE
+                } else if err.code == "plugin_workspace_forbidden" {
+                    PLUGIN_WORKSPACE_REVOKED_MESSAGE
+                } else {
+                    PLUGIN_REVOKED_MESSAGE
+                };
+                let mut cleanup_events = Vec::new();
+                self.reap_acp_session(&owner_sid, reap_msg, &mut cleanup_events);
+                self.acp_pending_requests.remove(&actual_id);
+                self.acp_buffered_events.extend(cleanup_events);
+                return Err(err);
+            }
         }
         let Some(server) = self.acp_servers.get_mut(&owner_sid) else {
             self.acp_pending_requests.remove(&actual_id);
