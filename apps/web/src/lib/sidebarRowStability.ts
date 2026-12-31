@@ -5,7 +5,11 @@
  * reference and preserve `React.memo` on `SidebarSessionRow`.
  * Author: Tanner
  */
-import type { AgentHubSidebarSubItem, SessionLiveStatus } from './agenthubSessionTree';
+import type {
+  AgentHubSidebarItem,
+  AgentHubSidebarSubItem,
+  SessionLiveStatus,
+} from './agenthubSessionTree';
 import type { RemoteRunnerInfo } from './agenthubRemoteClient';
 import { uniqueRunnerDevices } from './agenthubRunnerLabels';
 import { canonicalSubagentLookupKeys } from './agenthubSubagentTree';
@@ -59,6 +63,37 @@ function areSubItemsEqual(
   return true;
 }
 
+function areRemoteDisplayFieldsEqual(a: AgentHubSidebarItem, b: AgentHubSidebarItem): boolean {
+  return (
+    a.hubSessionId === b.hubSessionId &&
+    a.providerSessionId === b.providerSessionId &&
+    a.boundSession?.hostGeneration === b.boundSession?.hostGeneration &&
+    a.boundSession?.currentTurnId === b.boundSession?.currentTurnId &&
+    a.runnerOnline === b.runnerOnline &&
+    a.executionState === b.executionState &&
+    a.controlConnected === b.controlConnected &&
+    a.desktopActive === b.desktopActive &&
+    a.candidate?.providerSessionId === b.candidate?.providerSessionId &&
+    a.candidate?.workspacePath === b.candidate?.workspacePath &&
+    a.pendingCount === b.pendingCount &&
+    isStatusEqual(a.status, b.status) &&
+    areSubItemsEqual(a.childItems, b.childItems)
+  );
+}
+
+function areMirrorItemsEqual(
+  a: AgentHubSidebarItem | undefined,
+  b: AgentHubSidebarItem | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.key === b.key &&
+    a.runnerId === b.runnerId &&
+    areRemoteDisplayFieldsEqual(a, b)
+  );
+}
+
 export function areConversationsDisplayEqual(prev: Conversation, next: Conversation): boolean {
   if (prev === next) return true;
   if (
@@ -90,26 +125,12 @@ export function areConversationsDisplayEqual(prev: Conversation, next: Conversat
       prev.session.workspacePath === next.session.workspacePath &&
       prev.session.workspaceLabel === next.session.workspaceLabel &&
       prev.session.activeLeafId === next.session.activeLeafId &&
-      prev.mirror?.runnerId === next.mirror?.runnerId &&
-      prev.mirror?.hubSessionId === next.mirror?.hubSessionId &&
-      prev.mirror?.providerSessionId === next.mirror?.providerSessionId
+      areMirrorItemsEqual(prev.mirror, next.mirror)
     );
   }
 
   if (prev.kind !== 'local' && next.kind !== 'local') {
-    return (
-      prev.hubSessionId === next.hubSessionId &&
-      prev.providerSessionId === next.providerSessionId &&
-      prev.boundSession?.hostGeneration === next.boundSession?.hostGeneration &&
-      prev.boundSession?.currentTurnId === next.boundSession?.currentTurnId &&
-      prev.runnerOnline === next.runnerOnline &&
-      prev.executionState === next.executionState &&
-      prev.controlConnected === next.controlConnected &&
-      prev.desktopActive === next.desktopActive &&
-      prev.candidate?.providerSessionId === next.candidate?.providerSessionId &&
-      prev.candidate?.workspacePath === next.candidate?.workspacePath &&
-      areSubItemsEqual(prev.childItems, next.childItems)
-    );
+    return areRemoteDisplayFieldsEqual(prev, next);
   }
 
   return false;
