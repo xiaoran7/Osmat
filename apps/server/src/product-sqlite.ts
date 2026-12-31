@@ -473,9 +473,17 @@ export class ProductSqliteEngine {
   }
 
   private writeSessionFullSync(s: PersistentChatSession): void {
-    const entries = Array.isArray(s.entries)
+    const rawEntries = Array.isArray(s.entries)
       ? s.entries.filter((e): e is SessionTreeEntry => Boolean(e) && typeof e === 'object' && !Array.isArray(e))
       : [];
+    const dedupedById = new Map<string, SessionTreeEntry>();
+    for (let i = 0; i < rawEntries.length; i += 1) {
+      const e = rawEntries[i]!;
+      const key = e.id ?? `entry_${i}`;
+      if (dedupedById.has(key)) dedupedById.delete(key);
+      dedupedById.set(key, e);
+    }
+    const entries = Array.from(dedupedById.values());
     const todos = Array.isArray(s.todos) ? s.todos : [];
     const preview = deriveBranchPreview(entries, s.activeLeafId);
     if (this.ftsMode !== 'none') this.clearSessionFtsByRowIds(s.sessionId);
@@ -485,21 +493,11 @@ export class ProductSqliteEngine {
     const ftsWriter = this.getFtsWriter();
     if (ftsWriter) ftsWriter.upsertTitle(s.sessionId, title);
     const stUpsertEntry = this.stmt('upsertEntry');
-    const stSelectEntryRowId = ftsWriter ? this.stmt('selectEntryRowId') : undefined;
-    for (let i = 0; i < entries.length; i += 1) {
-      const e = entries[i]!;
-      const entryId = e.id ?? `entry_${i}`;
-      const entryKind = e.kind ?? 'system';
-      const existingRow = stSelectEntryRowId ? stSelectEntryRowId.get(s.sessionId, entryId) : undefined;
-      const res = stUpsertEntry.run(s.sessionId, entryId, i, entryKind, JSON.stringify(e));
-      if (ftsWriter) {
-        ftsWriter.upsertEntry(
-          s.sessionId,
-          existingRow?.row_id !== undefined ? Number(existingRow.row_id) : undefined,
-          res.lastInsertRowid,
-          e.content ?? '',
-        );
-      }
+    let seq = 0;
+    for (const [entryId, e] of dedupedById) {
+      const res = stUpsertEntry.run(s.sessionId, entryId, seq, e.kind ?? 'system', JSON.stringify(e));
+      ftsWriter?.upsertEntry(s.sessionId, undefined, res.lastInsertRowid, e.content ?? '');
+      seq += 1;
     }
   }
 

@@ -9,7 +9,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionTreeEntry } from '@osmat/protocol';
 import { ProductStore } from '../src/product-store.js';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
-import { buildSessionPageFromFull, hasSessionBranches, isStrictlyLinearSessionEntries } from '../src/session-page-helpers.js';
+import {
+  buildSessionPageFromFull,
+  hasSessionBranches,
+  isStrictlyLinearSessionEntries,
+  readColdBranchPage,
+  tryBuildColdSessionPage,
+} from '../src/session-page-helpers.js';
 
 const TS = '2026-12-27T00:00:00.000Z';
 
@@ -553,5 +559,143 @@ describe('cold linear SQLite session pagination & v12 -> v13 migration', () => {
     const full2 = store2.getSession('s_branch_todo')!;
     expect(store2.getSessionPage('s_branch_todo', opts)).toEqual(coldPage2);
     expect(buildSessionPageFromFull(full2, opts)).toEqual(coldPage2);
+  });
+
+  it('deduplicates duplicate entry IDs in writeSessionFullSync so entryCount, seq, and cold paging stay consistent after reopen', async () => {
+    const sqliteMod = tryLoadNodeSqlite();
+    if (!sqliteMod) return;
+    const dataDir = await makeTempDir('osmat-dup-entry-count-');
+
+    const seed = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    seed.scheduleCreateSession({
+      sessionId: 's_dup_linear',
+      title: 'Dup Linear',
+      pinned: false,
+      archived: false,
+      workspaceLabel: '.osmat-workspace',
+      agentId: 'osmat',
+      strengthProfile: 'auto',
+      effort: '',
+      modelId: '',
+      harnessMode: 'pi-sovereign',
+      createdAt: TS,
+      updatedAt: TS,
+      todos: [],
+      entries: [
+        mkEntry('u1', null, 'user', 'q1'),
+        mkEntry('a1', 'u1', 'assistant', 'draft reply'),
+        mkEntry('a1', 'u1', 'assistant', 'final reply'),
+      ],
+    });
+    seed.scheduleCreateSession({
+      sessionId: 's_dup_move',
+      title: 'Dup Move',
+      pinned: false,
+      archived: false,
+      workspaceLabel: '.osmat-workspace',
+      agentId: 'osmat',
+      strengthProfile: 'auto',
+      effort: '',
+      modelId: '',
+      harnessMode: 'pi-sovereign',
+      createdAt: TS,
+      updatedAt: TS,
+      todos: [],
+      entries: [
+        mkEntry('u1', null, 'user', 'stale prompt'),
+        mkEntry('a1', 'u1', 'assistant', 'reply'),
+        mkEntry('u1', null, 'user', 'updated prompt'),
+      ],
+    });
+    seed.flushSync();
+    seed.close();
+
+    const reopened = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { reopened.close(); });
+    const rawDb = new sqliteMod.DatabaseSync(join(dataDir, 'osmat-product.db'));
+    cleanups.push(async () => { rawDb.close(); });
+
+    const listed = new Map(reopened.listSessionMeta(true).map((m) => [m.sessionId, m]));
+
+    // 1. Linear duplicate: last-write-wins content, contiguous seq, cold linear & branch pages succeed
+    const linearMeta = reopened.getSessionMeta('s_dup_linear')!;
+    expect(linearMeta.entryCount).toBe(2);
+    expect(listed.get('s_dup_linear')?.entryCount).toBe(2);
+    const linearRows = rawDb.prepare(
+      'SELECT entry_id, seq, payload_json FROM session_entries WHERE session_id = ? ORDER BY seq ASC',
+    ).all('s_dup_linear') as Array<{ entry_id: string; seq: number; payload_json: string }>;
+    expect(linearRows.map((r) => [r.entry_id, r.seq])).toEqual([['u1', 0], ['a1', 1]]);
+    expect((JSON.parse(linearRows[1]!.payload_json) as SessionTreeEntry).content).toBe('final reply');
+
+    const linearColdPage = tryBuildColdSessionPage(reopened, linearMeta, { activeBranchOnly: true, tail: true, limit: 10 });
+    expect(linearColdPage).toBeDefined();
+    expect(linearColdPage?.totalEntries).toBe(2);
+    expect(linearColdPage?.session.entries.map((e) => e.content)).toEqual(['q1', 'final reply']);
+    const linearBranchPage = readColdBranchPage(rawDb, linearMeta, { activeBranchOnly: true, tail: true, limit: 10 });
+    expect(linearBranchPage).toBeDefined();
+    expect(linearBranchPage?.totalEntries).toBe(2);
+
+    // 2. Non-adjacent duplicate: last-write-wins moves entry to final position with contiguous seq 0..1
+    const moveMeta = reopened.getSessionMeta('s_dup_move')!;
+    expect(moveMeta.entryCount).toBe(2);
+    expect(listed.get('s_dup_move')?.entryCount).toBe(2);
+    const moveRows = rawDb.prepare(
+      'SELECT entry_id, seq, payload_json FROM session_entries WHERE session_id = ? ORDER BY seq ASC',
+    ).all('s_dup_move') as Array<{ entry_id: string; seq: number; payload_json: string }>;
+    expect(moveRows.map((r) => [r.entry_id, r.seq])).toEqual([['a1', 0], ['u1', 1]]);
+    expect((JSON.parse(moveRows[1]!.payload_json) as SessionTreeEntry).content).toBe('updated prompt');
+
+    const moveColdPage = tryBuildColdSessionPage(reopened, moveMeta, { activeBranchOnly: true, tail: true, limit: 10 });
+    expect(moveColdPage).toBeDefined();
+    const moveBranchPage = readColdBranchPage(rawDb, moveMeta, { activeBranchOnly: true, tail: true, limit: 10 });
+    expect(moveBranchPage).toBeDefined();
+  });
+
+  it('retains distinct entry_${i} keys for entries missing id in writeSessionFullSync', async () => {
+    const sqliteMod = tryLoadNodeSqlite();
+    if (!sqliteMod) return;
+    const dataDir = await makeTempDir('osmat-missing-entry-id-');
+
+    const seed = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    const missing0 = { parentId: null, timestamp: TS, kind: 'user', harnessMode: 'pi-sovereign', content: 'anon 0' } as unknown as SessionTreeEntry;
+    const missing1 = { parentId: null, timestamp: TS, kind: 'assistant', harnessMode: 'pi-sovereign', content: 'anon 1' } as unknown as SessionTreeEntry;
+    seed.scheduleCreateSession({
+      sessionId: 's_missing_ids',
+      title: 'Missing IDs',
+      pinned: false,
+      archived: false,
+      workspaceLabel: '.osmat-workspace',
+      agentId: 'osmat',
+      strengthProfile: 'auto',
+      effort: '',
+      modelId: '',
+      harnessMode: 'pi-sovereign',
+      createdAt: TS,
+      updatedAt: TS,
+      todos: [],
+      entries: [missing0, missing1, mkEntry('e-valid', null, 'user', 'named')],
+    });
+    seed.flushSync();
+    seed.close();
+
+    const reopened = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { reopened.close(); });
+    const rawDb = new sqliteMod.DatabaseSync(join(dataDir, 'osmat-product.db'));
+    cleanups.push(async () => { rawDb.close(); });
+
+    expect(reopened.getSessionMeta('s_missing_ids')?.entryCount).toBe(3);
+    const rows = rawDb.prepare(
+      'SELECT entry_id, seq, payload_json FROM session_entries WHERE session_id = ? ORDER BY seq ASC',
+    ).all('s_missing_ids') as Array<{ entry_id: string; seq: number; payload_json: string }>;
+    expect(rows.map((r) => [r.entry_id, r.seq])).toEqual([
+      ['entry_0', 0],
+      ['entry_1', 1],
+      ['e-valid', 2],
+    ]);
+    expect(rows.map((r) => (JSON.parse(r.payload_json) as SessionTreeEntry).content)).toEqual([
+      'anon 0',
+      'anon 1',
+      'named',
+    ]);
   });
 });
