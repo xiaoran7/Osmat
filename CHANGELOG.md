@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `magpie_mcp` 运行时工具与 `MagpieCloudClient` 忽略会话取消信号及放行晚到回执的问题：为 `MagpieCloudClient.listMcpTools` 与 `callMcpTool` 增加可选 `signal?: AbortSignal` 并透传至 `requestRaw`；`createMagpieMcpToolRuntime` 接入 `ExtraToolExecutor` 的 `options?.signal`，预取消直接 fail-closed 返回 `MAGPIE_REQUEST_ABORTED`（零出站请求），在途取消立即中止 HTTP 请求，并在 `await` 返回后复核中止状态、插件启用态、MCP 服务器白名单与网关同源绑定（`hasSameUrlOrigin`），拒绝在途停用、移出白名单或切换源站后的晚到回执。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
