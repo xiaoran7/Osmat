@@ -252,6 +252,24 @@ describe('windowsFilePath safe percent decoding and validation', () => {
 });
 
 describe('MarkdownView unbracketed Windows space links and safe href filtering', () => {
+  it('handles balanced brackets in file labels without swallowing adjacent links', () => {
+    const content = '[报告[2026].txt](D:/资料/报告[2026].txt#L3) [第二[版[2]]](https://example.org/2) [邻居](https://example.org/3)';
+    const html = renderToStaticMarkup(createElement(MarkdownView, { content }));
+    expect(html).toContain('title="D:\\资料\\报告[2026].txt"');
+    expect(html).not.toContain('[报告[2026].txt](');
+    expect(html).toContain('href="https://example.org/2"');
+    expect(html).toContain('href="https://example.org/3"');
+    expect(html).toContain('第二[版[2]]');
+  });
+
+  it('preserves escapes and URL checks for bracketed labels', () => {
+    const content = '[a\\]b](https://example.org/ok) [安全[检查]](javascript:alert(1)) ![icon[1]](https://example.org/i.png)';
+    const html = renderToStaticMarkup(createElement(MarkdownView, { content }));
+    expect(html).toContain('href="https://example.org/ok"');
+    expect(html).not.toContain('href="javascript:');
+    expect(html).not.toContain('href="https://example.org/i.png"');
+  });
+
   it('parses unbracketed Windows file links with spaces and literal percent signs', () => {
     const md = [
       '查看 [季度报告](C:\\Users\\Tanner\\My Docs\\report.md) 与 [进度](C:/Users/Tanner/My%20Docs/100% done.md:12)。',

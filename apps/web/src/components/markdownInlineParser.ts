@@ -30,8 +30,15 @@ const BARE_URL_CJK_STOP =
   '\\u3001\\u3002\\u3008-\\u3011\\u3014-\\u301b\\u301d-\\u301f' +
   '\\uff01\\uff02\\uff07-\\uff09\\uff0c\\uff0e\\uff1a-\\uff1c\\uff1e\\uff1f\\uff3b\\uff3d\\uff5b\\uff5d\\uff5f-\\uff64' +
   '\\u2014\\u2018-\\u201f\\u2026';
-const MD_IMAGE_TOKEN_SOURCE = '!\\[([^\\]\\n]*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
-const MD_LINK_TOKEN_SOURCE = '\\[([^\\]\\n]+)\\]\\((<[^<>\\n]+>|(?:[\\\\/]?[a-zA-Z]:[\\\\/](?:[^()\\n]|\\([^()\\n]*\\))+)|(?:\\/(?!\\/|\\\\|\\s)(?:[^()/\\n]|\\([^()/\\n]*\\))+\\/(?:[^()\\n]|\\([^()\\n]*\\))+)|(?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
+// Match balanced labels up to the inline renderer's depth limit. Branches have disjoint first characters.
+function labelAtom(depth: number): string {
+  const char = String.raw`\\[^\n]|[^\[\]\\\n]`;
+  return depth ? `(?:${char}|\\[${labelAtom(depth - 1)}*\\])` : `(?:${char})`;
+}
+
+const MD_LABEL_ATOM = labelAtom(3);
+const MD_IMAGE_TOKEN_SOURCE = '!\\[(' + MD_LABEL_ATOM + '*)\\]\\(((?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
+const MD_LINK_TOKEN_SOURCE = '\\[(' + MD_LABEL_ATOM + '+)\\]\\((<[^<>\\n]+>|(?:[\\\\/]?[a-zA-Z]:[\\\\/](?:[^()\\n]|\\([^()\\n]*\\))+)|(?:\\/(?!\\/|\\\\|\\s)(?:[^()/\\n]|\\([^()/\\n]*\\))+\\/(?:[^()\\n]|\\([^()\\n]*\\))+)|(?:[^()\\s]|\\([^()\\s]*\\))+)\\)';
 
 function inlineSpanAtom(delimiter: string, closingBoundary?: string) {
   const mathSpan = buildInlineMathSpanSource(closingBoundary);
