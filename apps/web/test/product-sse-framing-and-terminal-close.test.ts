@@ -71,6 +71,25 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it.each([
+  [false, undefined, false],
+  [false, 'osmat', false],
+  [true, 'osmat', true],
+  [true, 'codex', false],
+] as const)('sends suggestedReplies=%s for agent %s as suggestNextPrompt=%s', async (suggestedReplies, agentId, expected) => {
+  vi.stubGlobal('window', {
+    location: new URL('https://example.org/'),
+    localStorage: { getItem: () => JSON.stringify({ chat: { suggestedReplies } }) },
+  });
+  let body: unknown;
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    body = JSON.parse(String(init.body));
+    return makeChunkedSseResponse(['event: run_done\ndata: {"type":"run_done","finalText":"ok"}\n\n']);
+  });
+  await streamProductRun(baseStreamParams(new AbortController().signal, () => {}, { agentId }));
+  expect(body).toMatchObject({ suggestNextPrompt: expected });
+});
+
 describe('productSseFraming pure helpers', () => {
   it('normalizes split CRLF and standalone CR sequences across chunk boundaries', () => {
     const step1 = normalizeSseChunk('data: {"a":1}\r', false);

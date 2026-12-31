@@ -569,6 +569,7 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
   }
 
   const headers: Record<string, string> = { 'Content-Type': 'application/json', Accept: 'text/event-stream' };
+  const chatPrefs = readStoredUiPrefs().chat;
   const baseInit: RequestInit = {
     method: 'POST', headers, signal: params.signal,
     body: JSON.stringify({
@@ -585,9 +586,9 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       ...(params.truncateBeforeEntryId ? { truncateBeforeEntryId: params.truncateBeforeEntryId } : {}),
       ...(params.branchParentId !== undefined ? { branchParentId: params.branchParentId } : {}),
       ...(params.persistModel !== undefined ? { persistModel: params.persistModel } : {}),
-      contextPolicy: parseContextPolicy(readStoredUiPrefs().chat.contextPolicy),
+      contextPolicy: parseContextPolicy(chatPrefs.contextPolicy),
       enableApprovals: true,
-      suggestNextPrompt: params.agentId === 'osmat' || !params.agentId,
+      suggestNextPrompt: chatPrefs.suggestedReplies && (params.agentId === 'osmat' || !params.agentId),
       harnessMode: params.harnessMode, executionPlane: params.executionPlane, effort: params.effort ?? '',
       ...(params.generationParams ? { generationParams: params.generationParams } : {}),
       upstreamBaseUrl: params.settings.upstreamBaseUrl, apiBaseUrl: params.settings.upstreamBaseUrl,
