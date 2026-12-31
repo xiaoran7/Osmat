@@ -141,9 +141,12 @@ mod tests {
         let local = [
             json!({"id":"desktop","desktop_active":true,"last_activity_at_ms":1234}),
             json!({"id":"other","desktop_active":false}),
+            json!({"id":"local","archived":true,"name":"historical"}),
         ];
-        crate::collectors::codex::merge_local_codex_threads(&mut native, &local);
-        assert_eq!(native.len(), 2);
+        crate::collectors::codex::merge_local_codex_threads(&mut native, local);
+        assert_eq!(native.len(), 3);
+        assert_eq!(native[2]["name"], "historical");
+        assert_eq!(native[2]["archived"], true);
         assert_eq!(native[0]["status"]["type"], "active");
         assert_eq!(native[1]["status"]["activeFlags"][0], "waitingOnApproval");
         for (kind, expected) in [

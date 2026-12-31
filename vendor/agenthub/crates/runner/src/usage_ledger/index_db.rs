@@ -134,6 +134,43 @@ pub(crate) struct ColdSpillItem {
     pub(crate) records: Vec<LedgerRecord>,
 }
 
+/// Shared 18-column projection for `usage_records` queries (column 0 is `file_path`;
+/// columns 1..=17 are decoded by [`decode_usage_record_row`]).
+pub(crate) const USAGE_RECORD_COLUMNS: &str = "file_path, t, asked, agent, provider, model, session, cwd, \
+    input, output, cache_read, cache_write, duration_ms, ttft_ms, error, \
+    cost, retried, recovered";
+
+/// Decodes columns 1..=17 of a [`USAGE_RECORD_COLUMNS`] row into a [`LedgerRecord`].
+/// Callers inspect column 0 (`file_path`) first so excluded hot paths skip string interning.
+pub(crate) fn decode_usage_record_row(
+    row: &rusqlite::Row<'_>,
+    interner: &mut LocalInterner,
+) -> rusqlite::Result<LedgerRecord> {
+    let agent_str: String = row.get(3)?;
+    let duration_ms = row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64);
+    let ttft_ms = row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64);
+    let error: Option<String> = row.get(14)?;
+    Ok(LedgerRecord {
+        t: row.get(1)?,
+        asked: row.get(2)?,
+        agent: agent_static(&agent_str),
+        provider: interner.intern(row.get::<_, String>(4)?),
+        model: interner.intern(row.get::<_, String>(5)?),
+        session: interner.intern(row.get::<_, String>(6)?),
+        cwd: interner.intern(row.get::<_, String>(7)?),
+        input: row.get::<_, i64>(8)?.max(0) as u64,
+        output: row.get::<_, i64>(9)?.max(0) as u64,
+        cache_read: row.get::<_, i64>(10)?.max(0) as u64,
+        cache_write: row.get::<_, i64>(11)?.max(0) as u64,
+        duration_ms,
+        ttft_ms,
+        error: interner.intern_opt(error),
+        cost: row.get(15)?,
+        retried: row.get::<_, i64>(16)? != 0,
+        recovered: row.get::<_, i64>(17)? != 0,
+    })
+}
+
 /// Persistent SQLite cold archive (`~/.agenthub/usage_index.db`) storing
 /// historical transcripts/rollouts so unchanged old files stay out of RAM.
 pub(crate) struct UsageIndexDb {
@@ -425,22 +462,9 @@ impl UsageIndexDb {
         if !self.is_current_schema() {
             return Ok(Vec::new());
         }
-        let mut stmt = self.connection.prepare(
-            "SELECT file_path, t, asked, agent, provider, model, session, cwd,
-                    input, output, cache_read, cache_write, duration_ms, ttft_ms, error,
-                    cost, retried, recovered
-               FROM usage_records
-              WHERE t >= ?1",
-        )?;
-        let mut local_intern: HashMap<String, Arc<str>> = HashMap::new();
-        let mut intern_local = |s: String| -> Arc<str> {
-            if let Some(hit) = local_intern.get(&s) {
-                return Arc::clone(hit);
-            }
-            let arc = intern(&s);
-            local_intern.insert(s, Arc::clone(&arc));
-            arc
-        };
+        let sql = format!("SELECT {USAGE_RECORD_COLUMNS} FROM usage_records WHERE t >= ?1");
+        let mut stmt = self.connection.prepare(&sql)?;
+        let mut interner = LocalInterner::new();
         let mut rows = stmt.query([min_since_ms])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
@@ -448,29 +472,7 @@ impl UsageIndexDb {
             if !exclude_hot.is_empty() && exclude_hot.contains(Path::new(&file_path)) {
                 continue;
             }
-            let agent = row.get::<_, String>(3)?;
-            let duration_ms = row.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u64);
-            let ttft_ms = row.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64);
-            let error = row.get::<_, Option<String>>(14)?;
-            out.push(LedgerRecord {
-                t: row.get(1)?,
-                asked: row.get(2)?,
-                agent: agent_static(&agent),
-                provider: intern_local(row.get::<_, String>(4)?),
-                model: intern_local(row.get::<_, String>(5)?),
-                session: intern_local(row.get::<_, String>(6)?),
-                cwd: intern_local(row.get::<_, String>(7)?),
-                input: row.get::<_, i64>(8)?.max(0) as u64,
-                output: row.get::<_, i64>(9)?.max(0) as u64,
-                cache_read: row.get::<_, i64>(10)?.max(0) as u64,
-                cache_write: row.get::<_, i64>(11)?.max(0) as u64,
-                duration_ms,
-                ttft_ms,
-                error: error.map(&mut intern_local),
-                cost: row.get(15)?,
-                retried: row.get::<_, i64>(16)? != 0,
-                recovered: row.get::<_, i64>(17)? != 0,
-            });
+            out.push(decode_usage_record_row(row, &mut interner)?);
         }
         Ok(out)
     }
