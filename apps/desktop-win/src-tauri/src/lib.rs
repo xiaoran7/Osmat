@@ -627,6 +627,7 @@ pub fn run_desktop_host() {
                         taskbar_status::on_window_focused(window, *focused);
                     }
                     WindowEvent::Destroyed => {
+                        handle_main_window_metric_event(window, event);
                         reset_emitted_maximized_state();
                         taskbar_status::reset();
                         window.state::<dictation::Dictation>().cancel();

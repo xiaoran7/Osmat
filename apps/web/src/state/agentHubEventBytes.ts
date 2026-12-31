@@ -1,4 +1,19 @@
+import type { RemoteCommandRecord } from '@xiaoran7/agenthub-remote-core/fold';
 import type { RemoteEventEnvelope } from '../lib/agenthubRemoteClient';
+import { commandPrompt } from '../lib/remoteFollowUps';
+
+export function estimateCommandBytes(commands: readonly RemoteCommandRecord[]): number {
+  let bytes = commands.length * 256;
+  for (const record of commands) {
+    const prompt = commandPrompt(record);
+    if (!prompt) continue;
+    bytes += (prompt.text?.length ?? 0) * 2;
+    if (Array.isArray(prompt.attachments)) {
+      for (const attachment of prompt.attachments) bytes += (attachment?.data?.length ?? 0) * 2;
+    }
+  }
+  return bytes;
+}
 
 function estimateItemBytes(item: unknown): number {
   if (!item || typeof item !== 'object') return 0;

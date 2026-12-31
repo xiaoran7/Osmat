@@ -21,7 +21,7 @@ import { isCommittedRemoteReceiptStatus } from '../lib/remoteFollowUps';
 import { promptTitleFromEvents } from './remoteSessionTitles';
 import { collectTurnRetries, type TurnRetries } from '../lib/remoteTurnRetry';
 import { shouldRejectRegressiveBackgroundSnapshot } from './agentHubDiff';
-import { estimateEventsBytes } from './agentHubEventBytes';
+import { estimateCommandBytes, estimateEventsBytes } from './agentHubEventBytes';
 import { isRemoteFrameForSession } from './agentHubFsm';
 import { normalizePositiveCursor } from './sessionStateFence';
 import { clearPromptImages, restorePromptImages } from './remotePromptImages';
@@ -57,7 +57,8 @@ const MAX_PRELOAD_ENTRIES = 16;
 const MAX_PRELOAD_BYTES = 12 * 1024 * 1024;
 const MAX_PRELOAD_CONCURRENCY = 2;
 const INTENT_PRELOAD_FRESH_MS = 15_000;
-const sessionEventCache = new Map<string, CachedRemoteSessionEntry & { estBytes?: number }>();
+type WeightedSession = CachedRemoteSessionEntry & { estBytes: number; commandBytes: number };
+const sessionEventCache = new Map<string, WeightedSession>();
 let totalCacheBytes = 0;
 let cacheEpoch = 0;
 let activeCacheKey: string | null = null;
@@ -164,15 +165,17 @@ export function setCachedRemoteSessionEvents(
     hubSessionId,
     reuseRetries ? prev?.retries : undefined,
   );
-  const estBytes = prev?.events === events ? (prev.estBytes ?? estimateEventsBytes(events))
-    : incremental && prev?.estBytes !== undefined ? prev.estBytes + estimateEventsBytes(events, prev.events.length)
-      : estimateEventsBytes(events);
+  const eventBytes = prev && (prev.events === events || incremental)
+    ? prev.estBytes - prev.commandBytes + estimateEventsBytes(events, prev.events.length)
+    : estimateEventsBytes(events);
+  const commandBytes = prev?.commands === nextCommands ? prev.commandBytes : estimateCommandBytes(nextCommands);
+  const estBytes = eventBytes + commandBytes;
   const preservedPrepared = prev && prev.events === events && prev.commands === nextCommands ? prev.prepared : undefined;
   const bindingSnapshot = options && 'bindingSnapshot' in options
     ? options.bindingSnapshot
     : (options?.preserveHttpCursor ? prev?.bindingSnapshot : undefined);
   const nextDirect = options?.direct ?? (events.length > 0 && events[0]!.cursor > 0 ? false : prev?.direct);
-  if (prev) totalCacheBytes = Math.max(0, totalCacheBytes - (prev.estBytes ?? 0));
+  if (prev) totalCacheBytes -= prev.estBytes;
   sessionEventCache.delete(key);
   sessionEventCache.set(key, {
     direct: nextDirect,
@@ -188,11 +191,11 @@ export function setCachedRemoteSessionEvents(
     preloadedFor: options?.preserveHttpCursor ? prev?.preloadedFor : undefined,
     bindingSnapshot,
     prepared: preservedPrepared,
-    estBytes,
+    estBytes, commandBytes,
   });
   totalCacheBytes += estBytes;
   while (sessionEventCache.size > 1 && (sessionEventCache.size > MAX_PRELOAD_ENTRIES || totalCacheBytes > MAX_PRELOAD_BYTES)) {
-    let victim: [string, CachedRemoteSessionEntry & { estBytes?: number }] | undefined;
+    let victim: [string, WeightedSession] | undefined;
     for (const entry of sessionEventCache.entries()) {
       if (entry[0] !== activeCacheKey) {
         victim = entry;
@@ -201,7 +204,7 @@ export function setCachedRemoteSessionEvents(
     }
     if (!victim) break;
     sessionEventCache.delete(victim[0]);
-    totalCacheBytes = Math.max(0, totalCacheBytes - (victim[1].estBytes ?? 0));
+    totalCacheBytes -= victim[1].estBytes;
   }
   if (promptTitle !== prevPromptTitle) bumpPromptTitleVersion();
 }
@@ -330,7 +333,7 @@ export function migrateCachedRemoteSessionEvents(
   }
   if (target) {
     sessionEventCache.delete(targetKey);
-    totalCacheBytes = Math.max(0, totalCacheBytes - (target.estBytes ?? 0));
+    totalCacheBytes -= target.estBytes;
   }
   const migratedEvents = source.events.map(ev => rewriteMigratedEvent(ev, fromHubSessionId, toHubSessionId));
   const migratedCommands = source.commands.map(cmd => rewriteMigratedCommand(cmd, fromHubSessionId, toHubSessionId));
