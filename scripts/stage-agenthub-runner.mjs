@@ -2,7 +2,7 @@
 // Build the embedded workstation from the same reviewed source tree as Remote Core.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifySources } from './sync-agenthub.mjs';
@@ -31,6 +31,21 @@ execFileSync('cargo', [
 });
 
 const binary = join(target, 'release', 'agenthub-runner' + extension);
+if (process.platform === 'win32') {
+  const sdk = process.env.WindowsSdkDir || join(process.env['ProgramFiles(x86)'], 'Windows Kits', '10');
+  const bin = join(sdk, 'bin');
+  const arch = process.arch === 'ia32' ? 'x86' : process.arch;
+  const tool = readdirSync(bin)
+    .filter(version => /^\d+(\.\d+){3}$/.test(version))
+    .sort((left, right) => right.localeCompare(left, 'en', { numeric: true }))
+    .map(version => join(bin, version, arch, 'mt.exe'))
+    .find(existsSync);
+  if (!tool) throw new Error(`Windows SDK manifest tool not found in ${bin}`);
+  execFileSync(tool, [
+    '-nologo', '-manifest', join(source, 'crates/runner/resources/app.manifest'),
+    join(desktop, 'runner-heap.manifest'), `-outputresource:${binary};#1`,
+  ], { windowsHide: true, stdio: 'inherit' });
+}
 const sha256 = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const digest = sha256(binary);
 for (const directory of ['src-tauri/resources/runner', 'target/release/runner']) {

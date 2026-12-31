@@ -241,7 +241,7 @@ describe('Workspace memory', () => {
       }]);
       await store.flush();
 
-      const hotSessions = (store as unknown as { hotSessions: Map<string, unknown> }).hotSessions;
+      const hotSessions = store['history'].sessions;
       expect(hotSessions.has('other-hot')).toBe(true);
       expect(hotSessions.has('hist-0')).toBe(true);
 
