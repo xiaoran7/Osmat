@@ -10,7 +10,7 @@ import {
   type InduceSkillFromTraceParams, type RawTraceEvent,
 } from '@osmat/mobile-bridge';
 import {
-  classifyModel, getDefaultModelCatalog, getDefaultPluginManifests,
+  classifyModel, createDovetPluginManifest, getDefaultModelCatalog, getDefaultPluginManifests,
   getUnconnectedAgentHubFleet, parseAndPruneDiyJsonc, simulateMagpieRoute,
 } from '@osmat/plugins';
 import {
@@ -449,10 +449,13 @@ export function createOsmatServer(options: OsmatServerOptions = {}): OsmatServer
         const arm = store.getMobileArmState();
         const effectiveEnabledPlugins = diyProfile.enabledPlugins.filter((id) => id !== 'magpie' && id !== 'magpie-gateway');
         if (magpieLifecycle.isEnabled()) effectiveEnabledPlugins.push('magpie');
+        const dovet = dovetPluginStore.getPublicConfig();
         sendJson(res, 200, {
           ok: true,
           models: getDefaultModelCatalog(diyProfile.tierOverrides),
-          plugins: getDefaultPluginManifests(effectiveEnabledPlugins),
+          plugins: getDefaultPluginManifests(effectiveEnabledPlugins).map((plugin) =>
+            plugin.id === 'dovet' ? createDovetPluginManifest(dovet.enabled, dovet.effectiveServerUrl) : plugin,
+          ),
           magpieLifecycle: magpieLifecycle.getStatus(),
           mobileCapabilities: getDefaultMobileCapabilities(arm.shizukuArmed, arm.termuxPaired),
           fleet: getUnconnectedAgentHubFleet(),

@@ -127,6 +127,7 @@
 - 修复 Codex 接管与释放控制权在 HTTP 202 排队轮询期间忽略绑定漂移与指令丢失的问题：`controlCommand` 每次轮询校验 `detail.data.binding` 的 `host_generation`、`hub_session_id` 及空绑定状态并在漂移或解绑时立即以未知结果退出（不重复提交指令），同时对连续 3 次未找到对应 `client_cmd_id` 的排队指令快速终止，避免前端最长卡死 90 秒。
 - 修复 ACP 服务端（`OsmatAcpServer.handlePromptRequest`）与插件桥接脚本（`buildOsmatAcpBridgeScript`）遗漏透传执行策略与协作字段的问题：ACP 服务端复用 `parseRequestedPermissionPolicy` 解析 `params.permissionPolicy`（显式传入非法值时以 JSON-RPC `-32602` 快速失败）、透传 `permissionPolicy` 与非空 `prep.coordinationContext` 并尊重 `params.tieredTools !== false`；插件桥接脚本在 `POST /v1/runs/stream` 中按需转发 `slotId`、`permissionPolicy`、`harnessMode`、`maxTurns` 与 `tieredTools`，同时保留缺省调用兼容性与 fail-closed 审批围栏。
 - 修复 Dovet Web 端在实时流重连与远端删除频道/撤回消息后的状态漂移：断线重连收到 `connected(ws)` 时静默回补频道列表、`osmat` 与当前活跃房间（跳过首次挂载连接）；远端 `channelRemoved` 移除当前房间时同步清零 `osmat` 未读并静默刷新；输入框 Dovet 选择器与工作台弹窗（撤回确认、图片灯箱、删除频道确认）在目标消失、切房或 `serviceRevision` 变化时自动对账回退或关闭。
+- Hub 能力清单中的 Dovet 状态和服务地址现在按插件生效配置返回，避免与设置页显示不一致。
 - 统一 Antigravity Swarm 服务端与面板成员状态分类（`RUNNING`/`ACTIVE` 为执行中、`WAITING`/`IDLE`/`READY` 为待命中并计入 `activeCount`，`KILLED`/`ENDED` 为已结束，其余为已停止），为当前成员补充 `aria-current="true"`，补齐面板内嵌焦点环、粗指针 44px 触控热区、非活跃状态点对比度及刷新/切换失败的行内重试提示。
 - 修复侧聊滚动跟随与阅读位丢失问题：抽离 `useSidechatScrollStage` 复用对话视口滚动原语，上翻、展开折叠项或在纵向溢出代码块内滚动时暂停自动跟随并保留阅读位置，待回答与新回复到达、右栏切标签或关开抽屉不再强制拉底；在 `.sidechat-log-wrap` 内接入共享 `JumpToLatest` 按钮（保留胶囊尺寸与 `scrollbar-gutter: stable`），支持 `prefers-reduced-motion` 与滚轮/点按打断，点击后无滚动偏移地将键盘焦点交回侧聊输入框，清空侧聊或切主会话时自动重置。
 - 浏览器无法读取推送属主或确认当前订阅端点时，Service Worker 不再显示消息正文。缺少实时订阅时不删除已有属主记录，避免轮换中的旧推送影响后续核验。
