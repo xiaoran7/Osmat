@@ -22,8 +22,8 @@ import { MESSAGES } from '../src/i18n/messages';
 
 const ensureCoreLocaleMessagesMock = vi.fn<(...args: [string]) => Promise<void>>();
 
-vi.mock('../src/i18n/messages', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../src/i18n/messages')>();
+vi.mock('../src/i18n/messageCatalogStore', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/i18n/messageCatalogStore')>();
   return {
     ...actual,
     ensureCoreLocaleMessages: (...args: [string]) => ensureCoreLocaleMessagesMock(...args),

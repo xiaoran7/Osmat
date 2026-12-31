@@ -5,6 +5,9 @@
 ## [Unreleased]
 
 - 修复生命周期钩子管理页（`HooksHubTab`）切换事件清空自定义草稿、变更提示硬编码中文以及加载失败/非本机服务态与空列表混淆的问题：切换事件仅在文件名和脚本仍为原事件默认值（或脚本为空）时才替换模板；新增 `toastHookCreated` / `toastHookDeleted` / `toastHookTrusted` / `toastHookUntrusted` 中英文提示词条；`refreshHooks` 返回结构化 `{ ok, error }` 并在面板按作用域区分非服务提示、带重试按钮的 `InlineErrorBanner` 与空列表态。
+- Gateway 冷启动优先请求账号，确认租户后才预取工作站。当前语言文案和工作台代码并行加载，就绪后直接替换连接骨架屏，加载失败可重试。
+- Windows 开窗不再预渲染未使用的设置页和次级面板，改按操作加载；使用系统字体，入场动画结束后不再保留变换。独立模式读取记忆和技能时无需载入整个 Agent 运行时。
+- 查看 Runner 授权目录的 Git 差异不再触发历史会话扫描和模型发现。Hub 按账号、工作站和代际合并并发的状态与会话读取，实时接管仍独立拉取最新快照。合并候选时复用同一次读取内的工作区映射，只在路径变化或合并重复项时复制记录。
 - Windows 工作台最小化时隐藏 WebView2 渲染面并请求低内存模式，还原时恢复显示和正常内存目标。关窗到托盘仍销毁 WebView2，内置 Hub 和 Runner 保持在线。仅桌面托管的 Hub 启用 V8 省内存参数，嵌入式 Runner 在 Windows 构建时合入分段堆清单。桌面自检新增关窗后宿主私有内存 `postReleaseTrayPrivateMb`。
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。

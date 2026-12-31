@@ -17,6 +17,7 @@ import type {
   LocalRunnerLightSnapshot,
   LocalRunnerLiveSnapshot,
   LocalRunnerSessionSnapshot,
+  LocalSessionResponses,
 } from './local-runner-snapshot-helpers.js';
 
 export interface LocalRunnerStatusCacheState {
@@ -36,6 +37,7 @@ export class LocalRunnerAccountEpoch {
   public inFlightLiveSnap: InFlightSnapshotEntry<LocalRunnerLiveSnapshot> | null = null;
   public cachedSessionSnap: CachedSnapshotEntry<LocalRunnerSessionSnapshot> | null = null;
   public inFlightSessionSnap: InFlightSnapshotEntry<LocalRunnerSessionSnapshot> | null = null;
+  public sessionRead: { identity: LocalRunnerIdentity; generation: number; promise: Promise<LocalSessionResponses> } | null = null;
   public cachedLightSnap: CachedSnapshotEntry<LocalRunnerLightSnapshot> | null = null;
   public inFlightLightSnap: InFlightSnapshotEntry<LocalRunnerLightSnapshot> | null = null;
   public lastKnownCursor: { identity: LocalRunnerIdentity; cursor: number } | null = null;
@@ -86,6 +88,7 @@ export class LocalRunnerAccountEpoch {
     this.catalogLabels = null;
     this.cachedSessionSnap = null;
     this.inFlightSessionSnap = null;
+    this.sessionRead = null;
     this.cachedLiveSnap = null;
     this.inFlightLiveSnap = null;
   }
