@@ -73,7 +73,7 @@ export function resolveSubagentReport(
 ): string {
   if (result.pausedForApproval) return lastReply;
   const last = result.entries.findLast((entry) => entry.kind === 'assistant');
-  if (lastReply && !last?.toolCalls?.length) return lastReply;
+  if (last?.content?.trim() && !last.toolCalls?.length) return last.content;
   const missing = describeMissingReport(result.entries, result.turnsExecuted);
-  return lastReply ? `${missing}\nLast progress update: ${lastReply}` : missing;
+  return lastReply.trim() ? `${missing}\nLast progress update: ${lastReply}` : missing;
 }

@@ -391,6 +391,7 @@
 - 补充 Android 回环监听重绑后的 SSE 回放回归测试（#1121）：过期游标返回 410 `replay_gap`，有效边界游标可按序读到重绑前后的事件。未改变运行时行为。
 - 修复 `@osmat/harness` Shell 守卫对 `sed` 粘连/组合短参数与脚本写文件的漏判：抽离纯同构模块 `packages/harness/src/collab-shell-sed.ts`（`inspectSedMutation`），按左到右解析 `-i` 备份后缀（保持 `-i.bak`/`-ie`/`-i ''` 语义）、`-e`/`-f` 粘连与组合短参（如 `-es/a/b/`、`-nes/a/b/`、`-fscript.sed`、`-nfscript.sed`）及 `--expression`/`--file`，扫描静态内联脚本中的 `w`/`W`/`s///w` 写文件命令（跳过正则、`s///` 替换体、`y///` 转换及 `/dev/null`）并对 `-f`/`--file`、动态脚本和空写入目标执行 fail-closed 拦截，同步补充回归与目标提取单测。
 - 修复声明式插件设置表单（`DeclarativePluginSettingsForm`）在已保存必填凭据后编辑其他配置项被误拦的问题：为 `validateDeclarativePluginSettings`、`DeclarativePluginSettingsFormProps` 与 `HostPluginSettingsSlot` 新增可选 `savedSecrets` 支持，留空或纯空白凭据输入不再覆盖已存凭据，并在保存成功、失败、清除可选凭据与切换 `pluginId` 时正确同步或重置本地已存凭据状态。
+- 子代理最后一轮只有思考、未提交正文时，委派报告标明未完成，先前随工具调用发出的文字仅作为进度保留（#1644）。
 - 修复 `MagpiePluginStore.updateConfig` 在未显式确认端点时（如修改 `enabledMcpServers`、停用插件或经生命周期停用）静默重绑 `boundOrigin` 并清空已存凭据的问题：切主模型来源后保留原 `boundOrigin`、`credentialOrigin` 与已存凭据，切回原来源可直接恢复；在未重绑状态下直接写入凭据字段将快速失败返回 `409 MAGPIE_ORIGIN_CHANGED`，显式保存端点确认仍正常重绑并清理旧凭据。
 - 修复 `edit_file` 在多处精确匹配互相重叠时误改第一处的问题（#1629）。未指定 `replaceAll: true` 时拒绝有歧义的编辑，多段编辑也不会部分写入。
 - 加固多模型并行对比生命周期与网关切换隔离：用 `AbortController` 集合追踪全部活跃对比流并暴露 `resetCompareRun` 接入网关切换重置，切换网关时立即中止在途请求与 SSE 流、清空活跃对比态与所选模型并按 `runEpochRef` 围栏跳过跨租户会话刷新和草稿清理；拦截活跃对比期间的新建或跨分组重试，同组单卡重试支持独立流生命周期与全组中止，实时卡片重试按钮要求具备 `compareGroupId`，并将 `/v1/runs/compare` 请求的 `agentId` 对齐 `targetSession?.agentId || selectedAgentId || 'osmat'`。

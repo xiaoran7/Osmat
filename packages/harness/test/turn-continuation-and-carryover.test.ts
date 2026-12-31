@@ -126,6 +126,23 @@ describe('delegated report', () => {
     const finished = await run([{ text: 'final' }], { subagentDepth: 1 }).result;
     expect(resolveSubagentReport(finished, 'final')).toBe('final');
   });
+  it('marks the report incomplete when a delegated tool call is followed by a thinking-only turn', async () => {
+    const { result } = run([
+      { toolCalls: [call('review', 'delegate_subagent', { role: 'Reviewer', task: 'Read the logs' })] },
+      { text: 'Reading logs', toolCalls: [call('read', 'read_file', { path: 'app.log' })] },
+      { text: '', thinking: 'Working', stopReason: 'length' },
+      { text: 'Done' },
+    ]);
+    const receipt = (await result).entries.find((entry) => entry.kind === 'tool_result' && entry.toolCallId === 'review');
+    const { report } = JSON.parse(receipt!.content!);
+    expect(report).toMatch(/^INCOMPLETE:/);
+    expect(report).toContain('Tool calls: read_file');
+    expect(report).toContain('Last progress update: Reading logs');
+  });
+  it('preserves the last reply while waiting for approval', () => {
+    const pausedForApproval = { toolCallId: 'a', code: 'approval', reason: 'Confirm' };
+    expect(resolveSubagentReport({ entries: [], turnsExecuted: 1, pausedForApproval }, 'Waiting')).toBe('Waiting');
+  });
   it('describes a missing report', () => {
     const base = { parentId: null, timestamp: '', harnessMode: 'pi-sovereign' as const, kind: 'tool_call' as const, toolName: 'read_file' };
     expect(describeMissingReport([{ ...base, id: '1' }, { ...base, id: '2' }], 4)).toContain('read_file x2');
