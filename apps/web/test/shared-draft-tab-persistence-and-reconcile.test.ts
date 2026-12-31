@@ -18,6 +18,7 @@ import {
   resetDraftEndpointCapabilities,
 } from '../src/state/useSharedDraft';
 import { remoteQueuePath } from '../src/state/useRemotePromptQueue';
+import { readSessionDraft, writeSessionDraft } from '../src/utils/experienceContinuity';
 
 function createMemoryStorage(initial = new Map<string, string>()) {
   const map = initial;
@@ -140,6 +141,38 @@ describe('getOrCreateDraftTabId persistence and fallback', () => {
 });
 
 describe('Same-tab remount, reload, and fallback recovery', () => {
+  it('restores the server draft instead of publishing a clear when local text was evicted', async () => {
+    vi.useFakeTimers();
+    installBrowserEnv();
+    const path = '/sessions/pc/evicted/queue';
+    const storageKey = buildDraftStorageKey(path);
+    const server = createDraftServer({ revision: 5, text: 'saved' });
+    let text = 'saved';
+    const mount = () => createSharedDraftSync({
+      path, storageKey, endpoint: 'https://gw.example.org',
+      getText: () => text, setText: next => { text = next; },
+      onConflict: () => {}, onStatus: () => {}, requestFn: server.requestFn,
+    });
+    const first = mount();
+    first.start();
+    await vi.advanceTimersByTimeAsync(0);
+    text = 'pending';
+    first.notifyLocalChange(false);
+    writeSessionDraft('ah:example', text);
+    first.stop();
+    for (let i = 0; i < 36; i++) writeSessionDraft('local:' + i, 'note');
+    text = readSessionDraft('ah:example');
+    expect(text).toBe('');
+    expect(readDraftSyncState(storageKey)?.dirty).toBe(true);
+    const second = mount();
+    second.start();
+    await vi.advanceTimersByTimeAsync(0);
+    second.stop();
+    expect(server.saves).toEqual([]);
+    expect(text).toBe('saved');
+    expect(readDraftSyncState(storageKey)).toEqual({ revision: 5, dirty: false });
+  });
+
   it('reclaims dirty ownership and pushes unsynced edit on same-tab session-switch remount within 650ms (N=20)', async () => {
     let lostEdits = 0;
     let crossScopeLeakage = 0;

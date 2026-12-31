@@ -235,8 +235,10 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
 
   const isOtherTabDirty = (entry: Sync | null): boolean =>
     Boolean(entry?.dirty && entry.ownerTabId && entry.ownerTabId !== tabId);
-  const canOwnDirty = (entry: Sync | null): boolean =>
-    localDirty || Boolean(entry?.dirty && (!entry.ownerTabId || entry.ownerTabId === tabId));
+  // Draft text can be evicted before its sync metadata. Only replay the edit that was recorded.
+  const syncForText = (entry: Sync | null, text: string): Sync | null =>
+    !localDirty && entry?.dirty && !isOtherTabDirty(entry) && entry.textHash && entry.textHash !== hashDraftText(text)
+      ? null : entry;
 
   const refreshFromStorage = (): Sync | null => {
     sync = readDraftSyncState(storageKey);
@@ -373,10 +375,10 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
     const editGen = getDraftEditGeneration(storageKey);
     const startedLocalEditGen = localEditGen;
     const resetGen = capabilityResetGen;
-    const currentSync = refreshFromStorage();
+    const currentSync = syncForText(refreshFromStorage(), initial);
     let deferPull = false;
     try {
-      if (canOwnDirty(currentSync)) {
+      if (localDirty || (currentSync?.dirty && !isOtherTabDirty(currentSync))) {
         const pushRevision = localDirty
           ? (currentSync?.dirty && currentSync.ownerTabId === tabId
             ? Math.max(baseRevision ?? 0, currentSync.revision)
@@ -417,7 +419,7 @@ export function createSharedDraftSync(opts: SharedDraftSyncEngineOptions) {
         }
         return;
       }
-      const latestSync = refreshFromStorage();
+      const latestSync = syncForText(refreshFromStorage(), initial);
       const otherTabDirty = !localDirty && isOtherTabDirty(latestSync);
       if (otherTabDirty && initial !== remote.text) {
         if (remote.revision === latestSync!.revision) {
