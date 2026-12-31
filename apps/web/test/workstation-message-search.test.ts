@@ -229,6 +229,8 @@ describe('workstation message search failure classification', () => {
   it.each([
     { label: 'HTTP 401', status: 401, headers: undefined },
     { label: 'HTTP 403', status: 403, headers: undefined },
+    { label: 'HTTP 408', status: 408, headers: undefined },
+    { label: 'HTTP 499', status: 499, headers: undefined },
     { label: 'HTTP 429 with Retry-After', status: 429, headers: { 'Retry-After': '10' } },
     { label: 'HTTP 429 headerless', status: 429, headers: undefined },
     { label: 'HTTP 502', status: 502, headers: undefined },
@@ -252,6 +254,37 @@ describe('workstation message search failure classification', () => {
     expect(result).toEqual({ checked: 0, hits: [] });
     expect(requestedHubs.every(id => id === first.hubSessionId)).toBe(true);
     expect(requestedHubs).not.toContain(second.hubSessionId);
+  });
+
+  it.each([401, 429, 503])('keeps the target for retry when the required local snapshot returns HTTP %i', async status => {
+    const session = makeSession('hub-snapshot', 'native-snapshot');
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input), 'https://osmat.test');
+      if (url.pathname.endsWith(`/${session.hubSessionId}`)) return Response.json(makeDetailResponse(session));
+      if (url.searchParams.has('osmat_snapshot')) return Response.json({ error: 'unavailable' }, { status });
+      return Response.json({ local_direct: true, snapshot_required: true, events: [] });
+    }));
+    const result = await searchWorkstationBatch(makeHub([session]), [session], 'needle', new AbortController().signal);
+    expect(result).toEqual({ checked: 0, hits: [] });
+  });
+
+  it('stops immediately on a rate-limited local preview instead of issuing a fallback request', async () => {
+    const session = makeSession('hub-local', 'native-local');
+    const hub = makeHub([session], { runners: [{ ...runner, localDirect: true }] });
+    const fetcher = vi.fn(async () => Response.json({ error: 'rate_limited' }, { status: 429 }));
+    vi.stubGlobal('fetch', fetcher);
+    expect(await searchWorkstationBatch(hub, [session], 'needle', new AbortController().signal))
+      .toEqual({ checked: 0, hits: [] });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not count an HTML gateway error page as a successful search', async () => {
+    const session = makeSession('hub-html', 'native-html');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>unavailable</html>', {
+      headers: { 'content-type': 'text/html' },
+    })));
+    const result = await searchWorkstationBatch(makeHub([session]), [session], 'needle', new AbortController().signal);
+    expect(result).toEqual({ checked: 0, hits: [] });
   });
 
   it.each([

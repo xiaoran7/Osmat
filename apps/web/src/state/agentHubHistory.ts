@@ -300,14 +300,24 @@ export async function readRemoteHistory(
   const hasHistory = hasLoadedHistory(cached?.events ?? []);
   const skipLocalBounce = gateway && cached && !cached.direct && hasHistory && Date.now() - cached.fetchedAt < 15_000;
   const knownCommands = cached?.commands;
+  let guardedFailure = false;
   const readLocalSnapshot = async (detail: RemoteSessionDetail | null) => {
     const page = await fetchRemoteEventsPage(runnerId, hubSessionId, 0, undefined, signal, {
       provider: detail?.provider || session?.agent,
       providerSessionId: detail?.binding?.provider_session_id || session?.providerSessionId,
       snapshotOnly: true,
     }, false, backgroundPreload).catch(() => null);
-    const snapshot = page?.data?.local_direct && page.data.events?.[0];
-    if (signal.aborted || !snapshot || !hasLoadedHistory([snapshot])) return null;
+    if (signal.aborted) return null;
+    if (applyRemoteReadGuard(page, guardCallbacks)) {
+      guardedFailure = true;
+      return null;
+    }
+    if (!page?.data) {
+      rateLimitOpts?.onReadFailure?.(page?.status ?? 0);
+      return null;
+    }
+    const snapshot = page.data.local_direct && page.data.events?.[0];
+    if (!snapshot || !hasLoadedHistory([snapshot])) return null;
     return {
       detail, events: [{ ...snapshot, cursor: 0 }], truncatedReset: false, direct: true, reconcile: gateway,
       commands: knownCommands ?? detail?.commands ?? [], cursorMeta: { cursor: 0, lastPolledGlobalCursor: -1 },
@@ -315,10 +325,9 @@ export async function readRemoteHistory(
   };
   if (local && session?.providerSessionId && !skipLocalBounce && (localOnly || preferLocal || !hasHistory)) {
     const preview = await readLocalSnapshot(null);
-    if (preview || signal.aborted) return preview;
+    if (preview || guardedFailure || signal.aborted) return preview;
   }
   if (localOnly) return null;
-  let guardedFailure = false;
   const readDetail = async () => {
     const response = await fetchRemoteSessionDetail(runnerId, hubSessionId, signal, gateway, backgroundPreload).catch(() => null);
     if (signal.aborted) return null;
