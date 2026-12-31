@@ -179,3 +179,23 @@ export interface SessionTreeEntry {
   /** Optional time-to-first-token in milliseconds persisted on assistant entries. */
   ttftMs?: number;
 }
+
+export function estimateSessionEntryBytes(entry: SessionTreeEntry): number {
+  let chars = (entry.content?.length ?? 0) + (entry.thinking?.length ?? 0)
+    + (entry.thinkingSignature?.length ?? 0) + (entry.redactedThinking?.length ?? 0)
+    + (entry.diffStat?.patch?.length ?? 0) + (entry.contextEdit?.foldedSummary?.length ?? 0);
+  if (Array.isArray(entry.images)) for (const image of entry.images) chars += image?.dataBase64?.length ?? 0;
+  if (Array.isArray(entry.documents)) for (const doc of entry.documents) {
+    chars += (doc?.dataBase64?.length ?? 0) + (doc?.extractedText?.length ?? 0);
+  }
+  if (Array.isArray(entry.toolCalls)) for (const call of entry.toolCalls) chars += call?.inputJson?.length ?? 0;
+  if (entry.toolInput && typeof entry.toolInput === 'object') {
+    for (const value of Object.values(entry.toolInput)) if (typeof value === 'string') chars += value.length;
+  }
+  if (Array.isArray(entry.thinkingBlocks)) for (const block of entry.thinkingBlocks) {
+    chars += block?.type === 'redacted_thinking'
+      ? (block.data?.length ?? 0)
+      : (block?.thinking?.length ?? 0) + (block?.signature?.length ?? 0) + (block?.thoughtSignature?.length ?? 0);
+  }
+  return 256 + chars * 2;
+}

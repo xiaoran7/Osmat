@@ -462,6 +462,18 @@ describe('useSidebarWindowing ref measurement recomputation', () => {
         {} as ResizeObserver,
       );
       expect(scrollEl.scrollTop).toBe(318);
+      rowObserver.cb([
+        { target: elRow2, contentRect: { height: 64 } },
+        { target: elRow4, contentRect: { height: 144 } },
+      ] as unknown as ResizeObserverEntry[], {} as ResizeObserver);
+      expect(scrollEl.scrollTop).toBe(218);
+      stubs.flushRaf();
+      renderHook();
+      rowObserver.cb([
+        { target: elRow4, contentRect: { height: 44 } },
+        { target: elRow2, contentRect: { height: 44 } },
+      ] as unknown as ResizeObserverEntry[], {} as ResizeObserver);
+      expect(scrollEl.scrollTop).toBe(198);
     } finally {
       stubs.restore();
     }

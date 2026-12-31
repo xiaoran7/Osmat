@@ -486,8 +486,8 @@ export async function readSessionDirect(params: {
     }
   }
 
-  const hasSessionReceipts = receiptBuffer.listForSession(runnerId, cleanHub).length > 0;
-  if (!binding && frames.length === 0 && !receiptMatch && !hasSessionReceipts && snapRes.ok && !hasMore) {
+  if (!binding && frames.length === 0 && !receiptMatch && snapRes.ok && !hasMore &&
+      receiptBuffer.listForSession(runnerId, cleanHub).length === 0) {
     return {
       handled: true,
       status: 404,
