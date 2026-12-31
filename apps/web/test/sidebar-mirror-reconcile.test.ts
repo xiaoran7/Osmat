@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import type { PersistentChatSession } from '@osmat/protocol';
 import type { RemoteRunnerInfo, RemoteSessionInfo, RemoteSubagentInfo } from '../src/lib/agenthubRemoteClient';
 import { buildAgentHubSidebarModel } from '../src/lib/agenthubSessionTree';
-import { combineConversations, conversationSelectionKey } from '../src/lib/conversationList';
+import { combineConversations, conversationSelectionKey, filterConversations } from '../src/lib/conversationList';
 import {
   buildSidebarRowRenderContext,
   reconcileConversations,
@@ -337,6 +337,139 @@ describe('sidebar mirror reconciliation', () => {
     expect(detachedRow2).not.toBe(attachedRow1);
     if (detachedRow2.kind === 'local') {
       expect(detachedRow2.mirror).toBeUndefined();
+    }
+  });
+
+  it('invalidates cached local mirror and remote rows when subagent changes only model, depth, or executionState, while reusing unchanged clones', () => {
+    const remoteRunner = makeLocalRunner('runner-remote', {
+      deviceName: 'Remote Workstation',
+      localDirect: false,
+    });
+    const makeRemoteSession = (sub: RemoteSubagentInfo): RemoteSessionInfo => ({
+      runnerId: remoteRunner.id,
+      hubSessionId: 'hub-remote-1',
+      providerSessionId: 'prov-remote-1',
+      title: 'Remote Session',
+      agent: 'claude',
+      workspacePath: '/repo',
+      executionState: 'idle',
+      controlConnected: false,
+      hostGeneration: 'gen-1',
+      online: true,
+      lastActivityAtMs: Date.parse('2026-04-01T10:00:00.000Z'),
+      subagents: [sub],
+    });
+    const buildRemoteList = (sub: RemoteSubagentInfo) => {
+      const model = buildAgentHubSidebarModel({
+        runners: [remoteRunner],
+        sessions: [makeRemoteSession(sub)],
+        pendingCountForSession: () => 0,
+        selectedRunnerId: 'all',
+        selectedAgentId: 'all',
+        searchQuery: '',
+        isEn: true,
+      });
+      return combineConversations([], model.items, undefined, undefined, undefined, true);
+    };
+    const buildLocalList = (sub: RemoteSubagentInfo) =>
+      buildMirroredList({
+        nativeSession: makeNativeSession(),
+        localRunner: makeLocalRunner(),
+        remoteSessions: [makeMirrorRemoteSession({ subagents: [sub] })],
+      });
+
+    const cases = [
+      {
+        label: 'local mirror',
+        build: buildLocalList,
+        getChildItems: (row: ReturnType<typeof buildLocalList>[number]) =>
+          row.kind === 'local' ? row.mirror?.childItems : row.childItems,
+      },
+      {
+        label: 'remote',
+        build: buildRemoteList,
+        getChildItems: (row: ReturnType<typeof buildRemoteList>[number]) =>
+          row.kind === 'local' ? row.mirror?.childItems : row.childItems,
+      },
+    ];
+
+    for (const { build, getChildItems } of cases) {
+      const baseSub: RemoteSubagentInfo = {
+        id: 'sub-meta',
+        hubSessionId: 'hub-sub-meta',
+        providerSessionId: 'prov-sub-meta',
+        title: 'Analysis worker',
+        kind: 'subagent',
+        executionState: 'idle',
+        depth: 1,
+        pendingCount: 0,
+      };
+
+      const step0 = reconcileConversations(new Map(), build({ ...baseSub }));
+      expect(step0.items).toHaveLength(1);
+      const row0 = step0.items[0]!;
+      expect(filterConversations(step0.items, 'all', 'all', 'claude-opus-4-1', true).items).toHaveLength(0);
+      expect(getChildItems(row0)?.[0]?.depth).toBe(1);
+
+      // 1. model hydrates: undefined -> "claude-opus-4-1"
+      const stepModelHydrated = reconcileConversations(
+        step0.byKey,
+        build({ ...baseSub, model: 'claude-opus-4-1' }),
+      );
+      expect(stepModelHydrated.reusedCount).toBe(0);
+      const rowModelHydrated = stepModelHydrated.items[0]!;
+      expect(rowModelHydrated).not.toBe(row0);
+      expect(getChildItems(rowModelHydrated)?.[0]?.model).toBe('claude-opus-4-1');
+      expect(
+        filterConversations(stepModelHydrated.items, 'all', 'all', 'claude-opus-4-1', true).items,
+      ).toHaveLength(1);
+
+      // 2. model clears: "claude-opus-4-1" -> undefined
+      const stepModelCleared = reconcileConversations(
+        stepModelHydrated.byKey,
+        build({ ...baseSub, model: undefined }),
+      );
+      expect(stepModelCleared.reusedCount).toBe(0);
+      const rowModelCleared = stepModelCleared.items[0]!;
+      expect(rowModelCleared).not.toBe(rowModelHydrated);
+      expect(getChildItems(rowModelCleared)?.[0]?.model).toBeUndefined();
+      expect(
+        filterConversations(stepModelCleared.items, 'all', 'all', 'claude-opus-4-1', true).items,
+      ).toHaveLength(0);
+
+      // 3. depth updates: 1 -> 2
+      const stepDepthUpdated = reconcileConversations(
+        stepModelCleared.byKey,
+        build({ ...baseSub, depth: 2 }),
+      );
+      expect(stepDepthUpdated.reusedCount).toBe(0);
+      const rowDepthUpdated = stepDepthUpdated.items[0]!;
+      expect(rowDepthUpdated).not.toBe(rowModelCleared);
+      expect(getChildItems(rowDepthUpdated)?.[0]?.depth).toBe(2);
+
+      // 4. executionState updates with identical derived idle status: "idle" -> "completed"
+      const stepStateUpdated = reconcileConversations(
+        stepDepthUpdated.byKey,
+        build({ ...baseSub, depth: 2, executionState: 'completed' }),
+      );
+      expect(stepStateUpdated.reusedCount).toBe(0);
+      const rowStateUpdated = stepStateUpdated.items[0]!;
+      expect(rowStateUpdated).not.toBe(rowDepthUpdated);
+      expect(getChildItems(rowStateUpdated)?.[0]?.status.dotClass).toBe('idle');
+      expect(getChildItems(rowStateUpdated)?.[0]?.executionState).toBe('completed');
+
+      // 5. Counterexample: fresh polling snapshot cloning subagent objects with unchanged compared fields reuses exact prev ref
+      const stepUnchanged = reconcileConversations(
+        stepStateUpdated.byKey,
+        build({
+          ...baseSub,
+          depth: 2,
+          executionState: 'completed',
+          lastActivityAtMs: Date.parse('2026-04-01T09:59:00.000Z'),
+        }),
+      );
+      expect(stepUnchanged.reusedCount).toBe(1);
+      expect(stepUnchanged.items[0]).toBe(rowStateUpdated);
     }
   });
 });

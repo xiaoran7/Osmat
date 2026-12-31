@@ -53,6 +53,9 @@ function areSubItemsEqual(
       left.rawId !== right.rawId ||
       left.title !== right.title ||
       left.kindLabel !== right.kindLabel ||
+      left.model !== right.model ||
+      left.depth !== right.depth ||
+      left.executionState !== right.executionState ||
       left.canOpen !== right.canOpen ||
       left.pendingCount !== right.pendingCount ||
       !isStatusEqual(left.status, right.status)
