@@ -20,6 +20,7 @@
 - 主线已共用字节环形缓冲，保留主线实现并补齐分块和多字节裁切的回归用例。
 
 - Magpie 路由测试直接返回带请求编号的 JSON，保留响应编号一致性检查并移除手写的重复响应头。
+- 导航轨迹授权、脱敏与坐标边界回归从媒体面板测试中独立出来，保留 4% 双向边界及越界一像素断言。
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。
 - 修复 `AgentHubMainStage` 中 `AgentHubSwarmPanel` 与审批卡片（`.ah-interventions`）位于滚动容器外部导致流式输出时无法暂停自动跟随、展开协同面板引起阅读锚点下移，以及双面板同开时移动端时间线被压扁的问题：`useOsmatChatViewportStage` 新增可选外部容器监听（绑定 `.ah-stage-root`，仅响应 `.ah-swarm-panel` / `.ah-interventions` 内披露点击与纵向内层滚动，忽略输入栏与控制条控件），扩展 `DETAIL_SCROLL_SELECTOR` 覆盖 `.ah-swarm-body` / `.approval-details` / `.ah-output-pre` / `.ah-code-pre`，在 `host` 顶部发生纵向位移时按可见锚点边界补偿 `scrollTop`，并通过 CSS `:has(...)` 在双面板同时展开时互斥限高并保留 `.ah-stage-scroll` 最小可读高度（单面板高度与 `overscroll-behavior: contain` 保持不变）。
@@ -379,6 +380,7 @@
 - 修复 `symbol_search` 漏掉同一文件中第 251 个及后续声明的问题，`code_outline` 仍最多展示 250 项。两者均能按函数名识别 `State.activeTopics()` 和 `JsonElement?.asJsonObjectOrNull()` 这类 Kotlin 扩展函数（#1640、#1643）。
 - 远端一次打开共用 30 秒时限，Android 普通历史请求不再额外重试，可按请求编号断开。设置、搜索和远控覆盖聊天时不再仅因选中会话抑制回复和审批通知。
 - 全局搜索支持按需分批查询工作站历史。只读已绑定会话，每批最多五条，关键词留在客户端，不更改会话读取游标。
+- 导入和回放手机导航技能时，修正浮点误差导致同样偏移 4% 却只有一个方向能通过的问题。
 - Android 已解锁且已授权 Shizuku 的设备可从主屏导航点击回执生成临时技能。回放逐步确认，遇到错屏、控件漂移或无有效回执即停止。
 - 远程会话导出保留引用段落省略引用标记的续行代码，空行、标题、列表和分隔线仍会结束代码匹配。
 - Hub 导入手机轨迹时会逐项校验事件。遇到不支持的动作或格式错误的字段，整批返回 400 `invalid_trace`，不会把无效事件保存为点击技能。

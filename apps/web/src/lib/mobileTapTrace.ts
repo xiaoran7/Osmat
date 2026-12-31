@@ -109,13 +109,16 @@ export function importNavigationSkill(text: string, surface: TapSurface): Naviga
   return resolveReplayTap(skill, 0, surface) ? skill : null;
 }
 
+// Normalized coordinates can differ by a rounding error at the inclusive 4% boundary.
+const MAX_ANCHOR_OFFSET = 0.04 + Number.EPSILON;
+
 export function resolveReplayTap(skill: NavigationSkill, index: number, surface: TapSurface | null) {
   const anchor = skill.anchors[index];
   if (!surface || skill.targetPackage !== surface.packageName || skill.landscape !== (surface.width > surface.height) ||
       !anchor || !navigation.has(anchor.label)) return null;
   const matches = surface.nodes.filter(node => node.label === anchor.label);
   const node = matches[0];
-  if (!node || matches.length !== 1 || Math.abs(node.x / surface.width - anchor.xNorm) > 0.04 ||
-      Math.abs(node.y / surface.height - anchor.yNorm) > 0.04) return null;
+  if (!node || matches.length !== 1 || Math.abs(node.x / surface.width - anchor.xNorm) > MAX_ANCHOR_OFFSET ||
+      Math.abs(node.y / surface.height - anchor.yNorm) > MAX_ANCHOR_OFFSET) return null;
   return node;
 }
