@@ -280,7 +280,7 @@ export function startMessageTranslation(
           });
           notifyMessageChange(messageId);
         } else if (eventType === 'done') {
-          finished = true;
+          finished = payload.stopReason !== 'length';
         } else if (eventType === 'error') {
           streamError = typeof payload.message === 'string' && payload.message.trim()
             ? payload.message.trim()

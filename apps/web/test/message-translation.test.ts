@@ -219,11 +219,12 @@ describe('messageTranslationStore', () => {
     });
   });
 
-  it('marks premature EOF without done event as retryable incomplete_stream and does not reuse it as done cache', async () => {
+  it.each(['eof', 'length'])('keeps partial translations retryable after %s instead of caching success', async ending => {
     const fetchMock = vi.fn<typeof fetch>()
       .mockResolvedValueOnce(
         makeSseResponse([
           'event: text_delta\ndata: {"type":"text_delta","delta":"hello"}\n\n',
+          ...(ending === 'length' ? ['event: done\ndata: {"type":"done","stopReason":"length"}\n\n'] : []),
         ]),
       )
       .mockResolvedValueOnce(
