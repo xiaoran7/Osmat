@@ -139,11 +139,10 @@ export async function handleWorkspaceRoute(
     }
     let resolvedRoot: string | null = resolved.status === 'ok' ? resolved.path : null;
     if (!resolvedRoot && rawWs?.trim() && ctx.localRunnerDirect) {
-      const liveSnap = await ctx.localRunnerDirect.fetchLiveSnapshot().catch(() => null);
-      const absReq = resolve(rawWs.trim());
-      const requested = await safeRealpathAsync(absReq);
-      if (liveSnap && requested && !workspaceBrowser.isProtectedPath(requested)) {
-        for (const ws of Object.values(liveSnap.workspaceLabels)) {
+      const requested = await safeRealpathAsync(resolve(rawWs.trim()));
+      if (requested && !workspaceBrowser.isProtectedPath(requested)) {
+        const snapshot = await ctx.localRunnerDirect.fetchLocalSessionSnapshot().catch(() => null);
+        for (const ws of Object.values(snapshot?.workspaceLabels ?? {})) {
           const cleanWs = ws.trim();
           if (!cleanWs || isRemoteWorkspaceId(cleanWs)) continue;
           const root = await safeRealpathAsync(cleanWs);
