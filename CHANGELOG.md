@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复精简 `/sessions` 快照（`hasFullDiscovery: false`）经 `/hello` 权威清空已解决审批与提问后，旧游标 SSE 干预帧仍绕过游标门控并复活待办的问题：在 `hydrateRunnersHello` 对账干预时同步单调推进该 Runner 的 `authoritativeCursorsRef`（`hostGeneration` 变更时清理旧游标，`/hello` 过期、冷启动或非全量响应时不抬高门槛），并补充聚焦回归单测。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。

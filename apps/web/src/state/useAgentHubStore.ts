@@ -264,7 +264,7 @@ export function useAgentHubStore(params: {
   const hydrateRunnerHello = useCallback((runnerIds: readonly string[], force = false, localOnly = false) => {
     hydrateRunnersHello(runnerIds, force, localOnly, {
       helloEpochRef, helloTrackerRef, timersRef, runnersRef, sessionsRef,
-      globalCursorRef, fromCacheRef,
+      globalCursorRef, authoritativeCursorsRef, fromCacheRef,
       shouldSkipRemote: () => authGuardRef.current.isPaused() || rateLimitRef.current.isCoolingDown(endpointKey),
       onAuthError: pauseAuth,
       onRateLimited: recordRateLimit,
