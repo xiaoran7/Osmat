@@ -630,6 +630,34 @@ export function isStaleIntervention(
   );
 }
 
+export type ApprovalDispatchBlockReason = 'stale' | 'cannot_approve' | 'cannot_decline';
+export type QuestionDispatchBlockReason = 'stale';
+
+export function getApprovalDispatchBlockReason(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  approval: Pick<RemotePendingApproval, 'hubSessionId' | 'turnId' | 'hostGeneration' | 'canApprove' | 'canDecline'>,
+  approved: boolean,
+): ApprovalDispatchBlockReason | null {
+  if (approved && approval.canApprove === false) return 'cannot_approve';
+  if (!approved && approval.canDecline === false) return 'cannot_decline';
+  const liveSession = sessions.find(
+    item => item.runnerId === runnerId && item.hubSessionId === approval.hubSessionId,
+  );
+  return isStaleIntervention(liveSession, approval.turnId, approval.hostGeneration) ? 'stale' : null;
+}
+
+export function getQuestionDispatchBlockReason(
+  sessions: readonly RemoteSessionInfo[],
+  runnerId: string,
+  question: Pick<RemotePendingQuestion, 'hubSessionId' | 'turnId' | 'hostGeneration'>,
+): QuestionDispatchBlockReason | null {
+  const liveSession = sessions.find(
+    item => item.runnerId === runnerId && item.hubSessionId === question.hubSessionId,
+  );
+  return isStaleIntervention(liveSession, question.turnId, question.hostGeneration) ? 'stale' : null;
+}
+
 export function mergeGlobalPendingApprovals(
   globalApprovals: Record<string, GlobalRemoteApproval>,
   activeTarget: { runnerId: string; hubSessionId: string } | null,
