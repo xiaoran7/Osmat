@@ -75,6 +75,33 @@ afterEach(() => {
 });
 
 describe('Remote session cache eviction pinning', () => {
+  it('accounts for command-only attachment changes without double-counting them on live appends', () => {
+    const active = { runnerId: RUNNER_ID, hubSessionId: 'active' };
+    const background = { runnerId: RUNNER_ID, hubSessionId: 'other' };
+    const prompt = { text: 'photo', attachments: [{ name: 'pic', media_type: 'image/png', data: 'x'.repeat(3_500_000) }] };
+    const events = [makeHeavyEvent('active', 1, 100)];
+    setActiveRemoteCacheKey(remoteSessionCacheKey(RUNNER_ID, 'active'));
+    setCachedRemoteSessionEvents(RUNNER_ID, 'active', events, 1);
+    setCachedRemoteSessionEvents(RUNNER_ID, 'other', [], 0, {
+      commands: [{ receipt: null, command: {
+        client_cmd_id: 'open', hub_session_id: 'other', host_generation: null,
+        command: { action: 'connect', mode: 'create', workspace_path: '/work', initial_prompt: prompt },
+      } }],
+    });
+    expect(peekRemoteSession(background)).toBeDefined();
+    setCachedRemoteSessionEvents(RUNNER_ID, 'active', events, 1, {
+      commands: [{ receipt: null, command: {
+        client_cmd_id: 'send', hub_session_id: 'active', host_generation: null,
+        command: { action: 'send_prompt', ...prompt },
+      } }],
+    });
+    expect(peekRemoteSession(background)).toBeUndefined();
+    setCachedRemoteSessionEvents(RUNNER_ID, 'other', [makeHeavyEvent('other', 1, 2_000_000)], 1);
+    setCachedRemoteSessionEvents(RUNNER_ID, 'active', [...events, makeHeavyEvent('active', 2, 50)], 2, { preserveHttpCursor: true });
+    expect(peekRemoteSession(active)?.commands).toHaveLength(1);
+    expect(peekRemoteSession(background)).toBeDefined();
+  });
+
   it('preserves the pinned active session when background preloads exceed 12 MiB and evicts background entries instead', () => {
     const activeTarget = { runnerId: RUNNER_ID, hubSessionId: 'hub-active' };
     const bg1 = { runnerId: RUNNER_ID, hubSessionId: 'hub-bg-1' };
