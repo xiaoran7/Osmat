@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复本地直连 Codex 会话在收到 `409 session_not_bound` 后因 `osmat_local=live` 快照携带 `gateway_pending: true` 而无法自动接管恢复的问题：`readIdleCodex` 在 `localDirect` 为真且 `runner.hasFullDiscovery` 为真时允许 `snapshot.gateway.state === 'pending'` 进入未绑定候选恢复，对网关不可用、部分发现、活跃桌面占用、同线程兄弟绑定与云端 `gateway_pending` 仍保持 fail-closed，并补充行为回归单元测试。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。

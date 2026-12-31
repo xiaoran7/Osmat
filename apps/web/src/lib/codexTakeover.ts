@@ -225,7 +225,8 @@ export async function readIdleCodex(target: RemoteSessionInfo, signal: AbortSign
   if (!runner || runner.hostGeneration !== target.hostGeneration) throw Error('无法确认当前会话，已停止接管');
   const enriched = enrichTakeoverSessions(matches, runner);
   let active = enriched.find(item => item.hubSessionId === target.hubSessionId);
-  if (unbound && !matches.length && !snapshot.gateway && !snapshot.sessions.some(item =>
+  const allowUnboundSnapshot = !snapshot.gateway || (localDirect && snapshot.gateway.state === 'pending');
+  if (unbound && !matches.length && allowUnboundSnapshot && runner.hasFullDiscovery && !snapshot.sessions.some(item =>
       item.runnerId === target.runnerId && item.hubSessionId === target.hubSessionId)) {
     const candidate = runner.candidates.find(item => item.providerSessionId.toLowerCase() === target.providerSessionId?.toLowerCase());
     if (candidate?.resumable && candidate.workspacePath && !candidate.parentProviderSessionId) {
