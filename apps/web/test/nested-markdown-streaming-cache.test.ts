@@ -81,7 +81,8 @@ vi.mock('../src/components/MarkdownExtras', async (importOriginal) => {
 });
 
 import { MarkdownBlockItem, RemoteLinkContext } from '../src/components/MarkdownCodeAndBlocks';
-import { splitMarkdownBlocks } from '../src/components/MarkdownExtras';
+import { buildListTree, splitMarkdownBlocks } from '../src/components/MarkdownExtras';
+import { parseMarkdownAlert, visitMarkdownHighlightSegments } from '../src/components/markdownInlineParser';
 import { MarkdownView } from '../src/components/MarkdownView';
 import { NestedMarkdownBody, type NestedMarkdownBlockProps } from '../src/components/NestedMarkdownBody';
 import { EMPTY_STREAMING_CACHE } from '../src/components/markdownStreamingCache';
@@ -140,14 +141,9 @@ function extractDetailsBody(rawBlock: string): string {
   return summaryHit ? summaryHit[2]!.trim() : innerRaw;
 }
 
-function extractQuoteInner(rawBlock: string): { isAlert: boolean; body: string } {
+function extractQuoteInner(rawBlock: string): string {
   const stripped = rawBlock.split('\n').map((l) => l.trimStart().replace(/^>\s?/, ''));
-  const alertHit = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(stripped[0] ?? '');
-  if (alertHit) {
-    const rest = [alertHit[2], ...stripped.slice(1)].filter((s) => s !== undefined && s !== '').join('\n');
-    return { isAlert: true, body: rest };
-  }
-  return { isAlert: false, body: stripped.join('\n').trim() };
+  return parseMarkdownAlert(stripped)?.body ?? stripped.join('\n').trim();
 }
 
 function buildLongInnerMarkdown(targetBytes: number): string {
@@ -172,6 +168,118 @@ afterEach(() => {
 });
 
 describe('NestedMarkdownBody streaming cache & parity', () => {
+  const alertWithCode = ['> [!NOTE]', '> ```txt', '> alpha', '>', '> beta', '> ```'].join('\n');
+
+  it.each(['', '> [!TIP]\n'])('uses the current marker width for loose list continuations, prefix=%s', (prefix) => {
+    const render = (source: string) => {
+      const content = prefix + source.split('\n').map(line => prefix ? `> ${line}` : line).join('\n');
+      return renderToStaticMarkup(createElement(MarkdownView, { content }));
+    };
+    expect(render('10) Alpha\n\n   - Beta')).toContain('<ul class="md-list">');
+    expect(render('10) Alpha\n\n    - Beta')).toContain('<ul class="md-list md-list-nested">');
+    expect(render('100. Alpha\n\n  Beta')).toMatch(/<p class="md-paragraph">\s*Beta<\/p>/);
+    expect(render('100. Alpha\n\n     Beta')).not.toContain('<p class="md-paragraph">');
+    expect(render('9. A\n\n10. B\n\n   - C')).not.toContain('md-list-nested');
+  });
+
+  it.each([false, true])('counts tab stops from the quote prefix without altering code (streaming=%s)', (isStreaming) => {
+    const render = (body: string) => {
+      const content = '> [!NOTE]\n' + body.split('\n').map(line => `> ${line}`).join('\n');
+      return renderToStaticMarkup(createElement(MarkdownView, { content, isStreaming }));
+    };
+    expect(render('100. Alpha\n\n\t\t- Beta')).toContain('md-list-nested');
+    expect(render('1. Alpha\n\n\t- Beta')).not.toContain('md-list-nested');
+    expect(render('```invalid`info\n\n1. Alpha\n\n\t- Beta')).not.toContain('md-list-nested');
+    expect(render('10000. Alpha\n\n\t\t- Beta')).not.toContain('md-list-nested');
+    expect(render('1.\tAlpha\n\n     - Beta')).not.toContain('md-list-nested');
+    expect(render('1.\tAlpha\n\n      - Beta')).toContain('md-list-nested');
+    expect(render('~~~txt\n\t- Beta\tcode\n~~~')).toContain('<code>\t- Beta\tcode</code>');
+    expect(render('~~~txt\n~~~\u00a0\n\t- Beta\n~~~')).toContain('<code>~~~\u00a0\n\t- Beta</code>');
+  });
+
+  it.each([false, true])('keeps the original tab columns through nested quotes (streaming=%s)', (isStreaming) => {
+    const render = (lines: string[]) =>
+      renderToStaticMarkup(createElement(MarkdownView, { content: lines.join('\n'), isStreaming }));
+    const rows = ['>> [!NOTE]', '>> - Alpha', '>>'];
+    expect(render([...rows, '>>\t- Beta'])).toBe(render([...rows, '>>  - Beta']));
+    expect(render([...rows, '>>\t- Beta'])).not.toContain('md-list-nested');
+    expect(render([...rows, '>>\t - Beta'])).toContain('md-list-nested');
+    expect(render(['>> [!TIP]', '>> ~~~txt', '>> \t- Beta\tcode', '>> ~~~'])).toContain('<code>\t- Beta\tcode</code>');
+  });
+
+  it('uses the same tab stops in list splitting and nesting', () => {
+    const rows = ['  1.\tAlpha', '', '      - Beta'];
+    expect(splitMarkdownBlocks(rows.join('\n'))).toHaveLength(2);
+    expect(buildListTree(rows)).toHaveLength(2);
+    expect(buildListTree(['10. Alpha', '', '\t- Beta'])[0]?.children[0]?.text).toBe('Beta');
+    expect(buildListTree(['1. Alpha', '', ' \t- Beta'])[0]?.children[0]?.indent).toBe(4);
+  });
+
+  it('dedents to the nearest list item whose content indentation is met after a blank', () => {
+    const rows = ['1. A', '   10) B', ''];
+    expect(buildListTree([...rows, '     - C'])[0]?.children.map(item => item.text)).toEqual(['B', 'C']);
+    expect(buildListTree([...rows, '       - C'])[0]?.children[0]?.children[0]?.text).toBe('C');
+  });
+
+  it.each(['', '> [!NOTE]\n'])('keeps loose ordered siblings together as indentation changes, prefix=%s', (prefix) => {
+    const render = (rows: string[]) => {
+      const content = prefix + rows.map(line => prefix ? `> ${line}` : line).join('\n');
+      return renderToStaticMarkup(createElement(MarkdownView, { content }));
+    };
+    for (const marker of ['1.', '1)', '10.', '100)']) {
+      for (let first = 0; first <= 3; first++) {
+        for (let next = 0; next <= 3; next++) {
+          const rows = [`${' '.repeat(first)}${marker} A`, '', `${' '.repeat(next)}${marker} B`];
+          const html = render(rows);
+          const nested = next >= first + marker.length + 1;
+          expect(html.match(/<ol\b/g), rows.join('\n')).toHaveLength(nested ? 2 : 1);
+          expect(html.includes('md-list-nested')).toBe(nested);
+        }
+      }
+    }
+    expect(render(['1. A', '', '  1. B', '', '   1. C'])).not.toContain('md-list-nested');
+    expect(render(['1. A', '', '  1. B', '', '   outside'])).toContain('md-paragraph');
+  });
+
+  it.each(['', '> [!TIP]\n'])('starts new sibling lists when markers change, prefix=%s', (prefix) => {
+    const rows = ['1. Alpha', '', '7) Beta', '   - First', '', '   + Second', '8) Gamma', '', '* Last', '', '- Done'];
+    const content = prefix + rows.map(line => prefix ? `> ${line}` : line).join('\n');
+    const html = renderToStaticMarkup(createElement(MarkdownView, { content }));
+    expect(html.match(/<ol\b/g)).toHaveLength(2);
+    expect(html).toContain('<ol class="md-list" start="7">');
+    expect(html.match(/<ul class="md-list md-list-nested">/g)).toHaveLength(2);
+    expect(html.match(/<ul class="md-list">/g)).toHaveLength(2);
+  });
+
+  it.each([false, true])('keeps loose and nested lists together across callout blank lines (streaming=%s)', (isStreaming) => {
+    const content = '> [!NOTE]\n> 1. Alpha\n>\n> 1. Beta\n>\n>    - Nested\n>\n> After';
+    const html = renderToStaticMarkup(createElement(MarkdownView, { content, isStreaming }));
+    expect(html.match(/<ol\b/g)).toHaveLength(1);
+    expect(html).toContain('md-list-nested');
+    expect(html).toContain('<p class="md-paragraph">After</p>');
+    const segments: string[] = [];
+    visitMarkdownHighlightSegments(content, (text) => segments.push(text));
+    expect(segments).toEqual(['Alpha', 'Beta', 'Nested', 'After']);
+  });
+
+  it.each([false, true])('preserves empty code lines inside a callout (streaming=%s)', (isStreaming) => {
+    const html = renderToStaticMarkup(createElement(MarkdownView, { content: alertWithCode, isStreaming }));
+    expect(html).toContain('<code>alpha\n\nbeta</code>');
+  });
+
+  it('indexes the original code inside a callout for in-chat search', () => {
+    const segments: string[] = [];
+    visitMarkdownHighlightSegments(alertWithCode, (text) => segments.push(text));
+    expect(segments).toEqual(['alpha\n\nbeta']);
+  });
+
+  it('keeps a paragraph break after text on the callout marker line', () => {
+    const content = '> [!TIP] First paragraph\n>\n> Second paragraph';
+    const html = renderToStaticMarkup(createElement(MarkdownView, { content }));
+    expect(html).toContain('<p class="md-paragraph">First paragraph</p>');
+    expect(html).toContain('<p class="md-paragraph">Second paragraph</p>');
+  });
+
   it('matches splitMarkdownBlocks incrementally for <details>, GFM callouts, and blockquotes', () => {
     const inner = [
       'First paragraph with **bold**.',
@@ -203,14 +311,14 @@ describe('NestedMarkdownBody streaming cache & parity', () => {
         doc: alertDoc,
         keyBase: 'k-ab-',
         wrapperClassName: 'md-alert-body',
-        extract: (s: string) => extractQuoteInner(s).body,
+        extract: extractQuoteInner,
       },
       {
         name: 'blockquote',
         doc: quoteDoc,
         keyBase: 'k-qb-',
         wrapperClassName: undefined,
-        extract: (s: string) => extractQuoteInner(s).body,
+        extract: extractQuoteInner,
       },
     ];
 

@@ -99,8 +99,9 @@ describe('Markdown nested lists & zero-indexed ordered starts', () => {
     const tabTree = buildListTree(tabbed.split('\n'));
     expect(tabTree).toHaveLength(1);
     expect(tabTree[0]!.children.map((n) => n.text)).toEqual(['Tab child 1', 'Tab child 2']);
-    expect(tabTree[0]!.children[0]!.indent).toBe(2);
-    expect(tabTree[0]!.children[0]!.children[0]!.indent).toBe(4);
+    expect(tabTree[0]!.children[0]!.indent).toBe(4);
+    expect(tabTree[0]!.children[0]!.children[0]!.indent).toBe(8);
+    expect(buildListTree(['- Root', '  \t- Tab child 1', '    \t- Tab grandchild', '    - Tab child 2'])).toEqual(tabTree);
     expect(tabTree[0]!.children[0]!.children[0]!.text).toBe('Tab grandchild');
 
     const leadingIndented = [

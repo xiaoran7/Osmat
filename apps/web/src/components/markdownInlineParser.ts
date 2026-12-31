@@ -7,8 +7,10 @@
  */
 import {
   buildListTree,
+  expandMarkdownIndent,
   isGfmTableHeader,
   isValidFenceInfoString,
+  openingMarkdownFence,
   splitMarkdownBlocks,
   splitTableCells,
   type NestedListItemNode,
@@ -381,6 +383,30 @@ export function parseFencedCodeBlock(
   return { lang, code: body, isValidClosingFence };
 }
 
+export function stripMarkdownQuote(lines: readonly string[]): string[] {
+  let fence: string | null = null;
+  return lines.map(line => {
+    const body = line.trimStart().replace(/^>[ \t]?/, '');
+    const trimmed = body.replace(/^(?:[ \t]*>)*[ \t]*/, '');
+    if (fence) {
+      if (closesMarkdownFence(trimmed, fence)) fence = null;
+      return body;
+    }
+    fence = openingMarkdownFence(trimmed);
+    if (fence || !line.includes('\t')) return body;
+    return line.replace(/^(?:[ \t]*>)+[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?/, expandMarkdownIndent)
+      .trimStart().replace(/^> ?/, '');
+  });
+}
+
+export function parseMarkdownAlert(stripped: readonly string[]) {
+  const marker = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(stripped[0] ?? '');
+  if (!marker) return null;
+  const lines = stripped.slice(1);
+  if (marker[2]) lines.unshift(marker[2]);
+  return { kind: marker[1]!.toUpperCase(), body: lines.join('\n') };
+}
+
 function visitListNodes(nodes: readonly NestedListItemNode[], onSegment: (segment: string) => void): void {
   for (const item of nodes) {
     visitInlineHighlightSegments(item.text, onSegment);
@@ -452,10 +478,10 @@ function visitMarkdownBlockHighlightSegments(
   }
 
   if (lines.every((l) => l.trimStart().startsWith('>') || !l.trim())) {
-    const stripped = lines.map((l) => l.trimStart().replace(/^>\s?/, ''));
-    const alertHit = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(stripped[0] ?? '');
-    if (alertHit) {
-      const rest = [alertHit[2], ...stripped.slice(1)].filter((s) => s !== undefined && s !== '').join('\n');
+    const stripped = stripMarkdownQuote(lines);
+    const alert = parseMarkdownAlert(stripped);
+    if (alert) {
+      const rest = alert.body;
       if (rest && nestDepth < 2) {
         for (const innerBlock of splitMarkdownBlocks(rest)) {
           visitMarkdownBlockHighlightSegments(innerBlock, onSegment, nestDepth + 1);

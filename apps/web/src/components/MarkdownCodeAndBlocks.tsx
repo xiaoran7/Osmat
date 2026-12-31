@@ -36,7 +36,9 @@ import {
 } from './MarkdownMath';
 import {
   parseFencedCodeBlock,
+  parseMarkdownAlert,
   scanInlineMarkdown,
+  stripMarkdownQuote,
 } from './markdownInlineParser';
 
 export { copyTextUniversal, highlightFind };
@@ -591,12 +593,11 @@ export const MarkdownBlockItem = memo(function MarkdownBlockItem({
   }
 
   if (lines.every((l) => l.trimStart().startsWith('>') || !l.trim())) {
-    const stripped = lines.map((l) => l.trimStart().replace(/^>\s?/, ''));
-    const alertHit = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$/i.exec(stripped[0] ?? '');
-    if (alertHit) {
-      const key = alertHit[1]!.toUpperCase();
-      const meta = ALERT_META[key] ?? ALERT_META.NOTE!;
-      const rest = [alertHit[2], ...stripped.slice(1)].filter((s) => s !== undefined && s !== '').join('\n');
+    const stripped = stripMarkdownQuote(lines);
+    const alert = parseMarkdownAlert(stripped);
+    if (alert) {
+      const meta = ALERT_META[alert.kind] ?? ALERT_META.NOTE!;
+      const rest = alert.body;
       return (
         <aside className={`md-alert md-alert-${meta.tone}`} role="note">
           <div className="md-alert-title">{locale === 'en' ? meta.en : meta.zh}</div>

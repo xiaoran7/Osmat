@@ -25,6 +25,18 @@ const BLOCK_DETAILS_OPEN_RE = /^<details(?:\s[^>]*)?>(?:\s*<summary(?:\s[^>]*)?>
 const BLOCK_DETAILS_INLINE_CLOSE_RE = /<\/details>$/i;
 const BLOCK_DETAILS_CLOSE_RE = /^<\/details>\s*$/i;
 
+export function expandMarkdownIndent(prefix: string): string {
+  if (!prefix.includes('\t')) return prefix;
+  let expanded = '';
+  for (const char of prefix) expanded += char === '\t' ? ' '.repeat(4 - expanded.length % 4) : char;
+  return expanded;
+}
+
+export function openingMarkdownFence(line: string): string | null {
+  const marker = /^(?:`{3,}|~{3,})/.exec(line)?.[0];
+  return marker && isValidFenceInfoString(marker[0]!, line.slice(marker.length)) ? marker : null;
+}
+
 export function normalizeMarkdownLineEndings(raw: string): string {
   return raw.indexOf('\r') === -1 ? raw : raw.replace(/\r\n?/g, '\n');
 }
@@ -158,6 +170,8 @@ export function splitMarkdownBlocksWithSettleOffset(
   const blocks: string[] = [];
   let buf: string[] = [];
   let bufKind: 'none' | 'para' | 'list' | 'quote' | 'table' = 'none';
+  let listIndent = 0;
+  let listContentIndent = 0;
   let fenceMarker: string | null = null;
   let inMathBlock = false;
   let inHtmlComment = false;
@@ -190,11 +204,7 @@ export function splitMarkdownBlocksWithSettleOffset(
     const nextCursor = cursor + line.length + (hasNewline ? 1 : 0);
     const trimmed = line.trimStart();
     const lineTrimmed = line.trim();
-    const fenceHit = /^(`{3,}|~{3,})/.exec(trimmed);
-    const fenceOpenHit =
-      fenceHit && isValidFenceInfoString(fenceHit[1]![0]!, trimmed.slice(fenceHit[1]!.length))
-        ? fenceHit
-        : null;
+    const openingFence = openingMarkdownFence(trimmed);
 
     if (fenceMarker) {
       buf.push(line);
@@ -213,8 +223,8 @@ export function splitMarkdownBlocksWithSettleOffset(
         if (closesMarkdownFence(line, detailsFenceMarker)) detailsFenceMarker = null;
       } else if (detailsInHtmlComment) {
         detailsInHtmlComment = advanceHtmlCommentState(lineTrimmed, true);
-      } else if (fenceOpenHit) {
-        detailsFenceMarker = fenceOpenHit[1]!;
+      } else if (openingFence) {
+        detailsFenceMarker = openingFence;
       } else if (BLOCK_DETAILS_OPEN_RE.test(lineTrimmed)) {
         if (!BLOCK_DETAILS_INLINE_CLOSE_RE.test(lineTrimmed)) {
           detailsDepth += 1;
@@ -256,10 +266,10 @@ export function splitMarkdownBlocksWithSettleOffset(
       continue;
     }
 
-    if (fenceOpenHit) {
+    if (openingFence) {
       flush();
       if (hasNewline && blocks.length > settledCount) markSettled(cursor);
-      fenceMarker = fenceOpenHit[1]!;
+      fenceMarker = openingFence;
       buf.push(line);
       cursor = nextCursor;
       continue;
@@ -320,8 +330,12 @@ export function splitMarkdownBlocksWithSettleOffset(
     }
 
     if (!lineTrimmed) {
-      flush();
-      if (hasNewline) markSettled(nextCursor);
+      if (bufKind === 'list') {
+        buf.push(line);
+      } else {
+        flush();
+        if (hasNewline) markSettled(nextCursor);
+      }
       cursor = nextCursor;
       continue;
     }
@@ -352,7 +366,12 @@ export function splitMarkdownBlocksWithSettleOffset(
     }
 
     const isQuote = trimmed.startsWith('>');
-    const isList = BLOCK_LIST_START_RE.test(trimmed);
+    const marker = BLOCK_LIST_START_RE.exec(trimmed)?.[0];
+    const isList = Boolean(marker);
+    const prefix = line.slice(0, line.length - trimmed.length);
+    const indent = expandMarkdownIndent(prefix).length;
+    const afterListBlank = bufKind === 'list' && !buf.at(-1)?.trim();
+    const looseSibling = afterListBlank && isList && indent <= 3 && indent < listContentIndent;
     const isIndented = line.startsWith('  ') || line.startsWith('\t');
     const nextLine = lines[i + 1];
     const startsTable = nextLine !== undefined && isGfmTableHeader(line, nextLine);
@@ -361,6 +380,8 @@ export function splitMarkdownBlocksWithSettleOffset(
       flush();
     } else if (bufKind === 'quote' && !isQuote) {
       flush();
+    } else if (afterListBlank) {
+      if (indent < listContentIndent && !looseSibling) flush();
     } else if (bufKind === 'list' && !isList && !isIndented && (isQuote || startsTable)) {
       flush();
     } else if (bufKind === 'para' && (isQuote || isList || startsTable)) {
@@ -374,6 +395,10 @@ export function splitMarkdownBlocksWithSettleOffset(
       else bufKind = 'para';
     }
 
+    if (bufKind === 'list' && marker && (!buf.length || indent <= listIndent || looseSibling)) {
+      listIndent = indent;
+      listContentIndent = expandMarkdownIndent(prefix + marker).length;
+    }
     buf.push(line);
     cursor = nextCursor;
   }
@@ -494,6 +519,7 @@ export function parseColumnAlign(cell: string): 'left' | 'center' | 'right' {
 
 export interface NestedListItemNode {
   indent: number;
+  marker: string;
   ordered: boolean;
   startNum: number;
   checked: boolean | null;
@@ -507,41 +533,43 @@ export interface ListGroupNode {
   items: NestedListItemNode[];
 }
 
-const LIST_ITEM_RE = /^(\s*)(?:([-*+])|(\d+)[.)])\s+(?:\[([ xX])\]\s+)?(.*)$/;
+const LIST_ITEM_RE = /^(\s*)([-*+]|(\d+)[.)])(\s+)(?:\[([ xX])\]\s+)?(.*)$/;
 
 export function buildListTree(lines: string[]): NestedListItemNode[] {
-  const flat: NestedListItemNode[] = [];
-  for (const raw of lines) {
-    const m = LIST_ITEM_RE.exec(raw);
-    if (m) {
-      const parsedStart = m[3] ? Number.parseInt(m[3], 10) : Number.NaN;
-      flat.push({
-        indent: (m[1] ?? '').replace(/\t/g, '  ').length,
-        ordered: Boolean(m[3]),
-        startNum: Number.isFinite(parsedStart) ? Math.max(0, parsedStart) : 1,
-        checked: m[4] !== undefined ? m[4].toLowerCase() === 'x' : null,
-        text: m[5] ?? '',
-        children: [],
-      });
-    } else if (flat.length > 0 && raw.trim()) {
-      flat[flat.length - 1]!.text += `\n${raw.trim()}`;
-    }
-  }
-
   const roots: NestedListItemNode[] = [];
-  const stack: NestedListItemNode[] = [];
-
-  for (const node of flat) {
-    while (stack.length > 0 && node.indent <= stack[stack.length - 1]!.indent) {
-      stack.pop();
+  const stack: Array<{ item: NestedListItemNode; contentIndent: number }> = [];
+  let afterBlank = false;
+  for (const raw of lines) {
+    if (!raw.trim()) {
+      afterBlank = true;
+      continue;
     }
-    const parent = stack[stack.length - 1];
-    if (parent && node.indent > parent.indent) {
-      parent.children.push(node);
-    } else {
-      roots.push(node);
+    const match = LIST_ITEM_RE.exec(raw);
+    const prefix = match?.[1] ?? raw.slice(0, raw.length - raw.trimStart().length);
+    const indent = expandMarkdownIndent(prefix).length;
+    if (afterBlank) {
+      while (stack.length && indent < stack.at(-1)!.contentIndent) stack.pop();
+      afterBlank = false;
     }
-    stack.push(node);
+    if (!match) {
+      const current = stack.at(-1)?.item;
+      if (current) current.text += `\n${raw.trim()}`;
+      continue;
+    }
+    while (stack.length && indent <= stack.at(-1)!.item.indent) stack.pop();
+    const [, , marker, digits, gap, checked, text] = match;
+    const parsedStart = Number.parseInt(digits ?? '', 10);
+    const item: NestedListItemNode = {
+      indent,
+      marker: marker!.slice(-1),
+      ordered: Boolean(digits),
+      startNum: Number.isFinite(parsedStart) ? parsedStart : 1,
+      checked: checked === undefined ? null : checked.toLowerCase() === 'x',
+      text: text ?? '',
+      children: [],
+    };
+    (stack.at(-1)?.item.children ?? roots).push(item);
+    stack.push({ item, contentIndent: expandMarkdownIndent(prefix + marker! + gap!).length });
   }
   return roots;
 }
@@ -550,7 +578,7 @@ function groupSiblingListItems(nodes: NestedListItemNode[]): ListGroupNode[] {
   const groups: ListGroupNode[] = [];
   for (const node of nodes) {
     const prev = groups[groups.length - 1];
-    if (prev && prev.ordered === node.ordered) {
+    if (prev && prev.items[0]!.marker === node.marker) {
       prev.items.push(node);
     } else {
       groups.push({ ordered: node.ordered, startNum: node.startNum, items: [node] });

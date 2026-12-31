@@ -16,6 +16,8 @@
 - Windows 开窗不再预渲染未使用的设置页和次级面板，改按操作加载；使用系统字体，入场动画结束后不再保留变换。独立模式读取记忆和技能时无需载入整个 Agent 运行时。
 - 查看 Runner 授权目录的 Git 差异不再触发历史会话扫描和模型发现。Hub 按账号、工作站和代际合并并发的状态与会话读取，实时接管仍独立拉取最新快照。合并候选时复用同一次读取内的工作区映射，只在路径变化或合并重复项时复制记录。
 - Windows 工作台最小化时隐藏 WebView2 渲染面并请求低内存模式，还原时恢复显示和正常内存目标。关窗到托盘仍销毁 WebView2，内置 Hub 和 Runner 保持在线。仅桌面托管的 Hub 启用 V8 省内存参数，嵌入式 Runner 在 Windows 构建时合入分段堆清单。桌面自检新增关窗后宿主私有内存 `postReleaseTrayPrivateMb`。
+- 复用主线围栏校验，保留闭合原行判断；非法围栏不会影响后续引用列表的制表位，代码内容保持原样。
+
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。
 - 修复 `AgentHubMainStage` 中 `AgentHubSwarmPanel` 与审批卡片（`.ah-interventions`）位于滚动容器外部导致流式输出时无法暂停自动跟随、展开协同面板引起阅读锚点下移，以及双面板同开时移动端时间线被压扁的问题：`useOsmatChatViewportStage` 新增可选外部容器监听（绑定 `.ah-stage-root`，仅响应 `.ah-swarm-panel` / `.ah-interventions` 内披露点击与纵向内层滚动，忽略输入栏与控制条控件），扩展 `DETAIL_SCROLL_SELECTOR` 覆盖 `.ah-swarm-body` / `.approval-details` / `.ah-output-pre` / `.ah-code-pre`，在 `host` 顶部发生纵向位移时按可见锚点边界补偿 `scrollTop`，并通过 CSS `:has(...)` 在双面板同时展开时互斥限高并保留 `.ah-stage-scroll` 最小可读高度（单面板高度与 `overscroll-behavior: contain` 保持不变）。
@@ -406,6 +408,7 @@
 - Magpie 卸载、重装或切换连接后，旧的设置保存与生命周期刷新回执不再重新启用已失效的配置。保留未提供生命周期接口的宿主读取配置的能力。
 - 切换插件后立即解锁新表单，旧保存请求返回时不覆盖新草稿、不清空新提交状态或弹出旧提示。窄屏换行仅作用于密钥行。
 - 将设置页插件子视图回退判定、用量摘要与搜索关键词聚合抽离至纯函数模块 `apps/web/src/plugins/settingsPluginNavigation.ts`，移除 `SettingsPluginsPanel` 对 `magpie-telemetry` 的硬编码与 `OsmatSettingsPage` / `pluginAvailability.ts` 的 Magpie 专属摘要和关键词分支：任意宿主注册插件在停用、卸载或注销时均自动退出过期子视图并清理浮层返回监听，且按 `HostPluginEntry.keywords` 与注册槽位自动参与设置搜索与用量摘要。
+- 修复 Markdown 提示框丢失空行的问题（#1632）。代码块显示、复制和会话内查找保留空行。普通列表和提示框内的同级项即使缩进不同也可跨空行延续编号，切换分隔符或项目符号时另起列表。按当前项的缩进、标记宽度和间距区分子项与独立段落。结构性制表符按原始行的四列制表位展开，计入全部嵌套引用标记，不改写围栏代码中的制表符。
 - 修复声明式插件设置表单（`DeclarativePluginSettingsForm`）在父组件重渲染传入新引用时误清空未保存草稿、显隐切换、清除状态与校验错误的问题，基于 `pluginId`、字段定义和初始值计算确定性基线键并引入 `isDirty` 守卫（切插件强制重置、保存失败保留草稿重试）；同时为 `.settings-field-row-head` 与 `.declarative-secret-row > input` 补齐无 `!important` 的窄屏换行样式，避免 `390x844` 下密钥行按钮挤压溢出。
 - 切换主模型来源后，Magpie 看板、模型列表和 MCP 不再向未确认的新来源发请求。通用模型探测仍可用，切回绑定源或重新确认插件设置即可恢复。
 - Web 端新增 Magpie 生命周期客户端（`magpieLifecycleClient.ts`）与设置卡片（`MagpiePluginLifecycleCard.tsx`）：支持在 `Settings -> Plugins` 中直接查看未安装状态、全新安装、检测并一键迁移旧版 `magpie-plugin.json`，以及带行内确认和键盘 `Escape` 焦点回退的卸载流程；未安装时跳过 `/v1/plugins/magpie/config` 拉取并隐藏用量、顶栏与控制台入口，卸载时清理遥测、探针状态、持久化激活提示并自动退出 Magpie 视图。
