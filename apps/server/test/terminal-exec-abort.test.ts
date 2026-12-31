@@ -74,6 +74,25 @@ describe('@osmat/server POST /v1/terminal/exec abort propagation', () => {
     return dir;
   }
 
+  it('does not restore a previous workspace when an in-flight shell finishes after its CWD is cleared', async () => {
+    const root = await realpath(await makeDir('osmat-cwd-switch-'));
+    const child = join(root, 'child');
+    await mkdir(child);
+    const sessionCwds = new Map<string, string>();
+    const command = process.platform === 'win32' ? '(Get-Location).Path' : 'pwd';
+    const request = { sessionId: 'one', engine: 'host-shell', command } as const;
+    const running = executeInteractiveTerminal(request, {
+      workspace: new NodeWorkspaceOperations(child), sessionCwds,
+    });
+    sessionCwds.delete('one');
+    expect((await running).cwd).toBe(child);
+    const next = await executeInteractiveTerminal(request, {
+      workspace: new NodeWorkspaceOperations(root), sessionCwds,
+    });
+    expect(next.cwd).toBe(root);
+    expect(next.stdout).toBe(root);
+  });
+
   it('completes normal POST /v1/terminal/exec without premature abort after body consumption', async () => {
     const dataDir = await makeDir('osmat-term-ok-data-');
     const workspaceDir = await makeDir('osmat-term-工作区 ok-');

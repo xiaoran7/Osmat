@@ -250,6 +250,10 @@ export async function executeInteractiveTerminal(
     timedOut: false,
   });
 
+  // A workspace change clears this slot, including while the first command is still pending.
+  const priorCwd = ctx.sessionCwds.get(sessionKey) ?? ctx.workspace.rootDir;
+  if (engine === 'host-shell' || engine === 'builtin-shell') ctx.sessionCwds.set(sessionKey, priorCwd);
+
   const usesGuardedHostRunner =
     engine !== 'shizuku-shell' && engine !== 'termux' && typeof ctx.workspace.runGuardedShell === 'function';
   if (ctx.shellError && (!usesGuardedHostRunner || ctx.shellError !== ctx.workspace.shellError)) {
@@ -399,7 +403,7 @@ export async function executeInteractiveTerminal(
             nextCwd = clampCwdToWorkspace(ctx.workspace.rootDir, reportedPwd);
           }
         }
-        ctx.sessionCwds.set(sessionKey, nextCwd);
+        if (ctx.sessionCwds.get(sessionKey) === priorCwd) ctx.sessionCwds.set(sessionKey, nextCwd);
 
         const cleanStderr = [stderrRing.toUtf8().replace(/\r\n/g, '\n').trimEnd(), extraStderr ?? ''].filter(Boolean).join('\n');
         resolveExec({
