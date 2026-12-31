@@ -599,7 +599,7 @@ pub(crate) fn ensure_local_hub_online_for_watchdog() -> LocalHubBootStatus {
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
         let mut cmd = Command::new(&node_bin);
-        cmd.arg("--optimize-for-size");
+        cmd.args(["--max-semi-space-size=2", "--heap-growing-percent=10"]);
         if use_env_proxy {
             cmd.arg("--use-env-proxy");
         }

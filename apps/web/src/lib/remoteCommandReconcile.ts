@@ -93,7 +93,7 @@ export function buildOptimisticSendPromptEntry(params: {
 
 export type ExtractedRemoteCommandReceipt = Omit<NonNullable<RemoteCommandRecord['receipt']>, 'result'> & {
   client_cmd_id?: string;
-  hub_session_id?: string;
+  hub_session_id?: string | null;
   result?: NonNullable<NonNullable<RemoteCommandRecord['receipt']>['result']> & {
     response_sent?: boolean;
     [key: string]: unknown;
