@@ -174,10 +174,27 @@ function makeErrTurn(model: ModelDescriptor, errorMessage: string): WireStreamTu
 }
 
 describe('@osmat/harness — OMO DAG model propagation and escalation guards', () => {
+  it('uses the worker model effort range when Wave 1 changes models', async () => {
+    const prompt = 'Refactor multi-module architecture and delegate specialist checks';
+    const worker: ModelDescriptor = { ...FAST_MODEL, reasoning: true, supportedEfforts: ['low'] };
+    const efforts: string[] = [];
+    await runAdaptiveAgentLoop({
+      prompt, sessionId: 'wave1-effort', model: FRONTIER_MODEL, availableModels: [FRONTIER_MODEL, worker],
+      decision: routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), DIY, 'omo-dag'),
+      diy: DIY, workspace: createMemWorkspace(),
+      streamTurn: async req => {
+        if (req.model.id === worker.id) efforts.push(req.effort);
+        return makeOkTurn(req.model, 'Done');
+      },
+    });
+    expect(efforts).toEqual(['low', 'low']);
+  });
+
   it('propagates escalated activeModel to both single sequential and concurrent readonly delegate_subagent calls', async () => {
     const prompt = 'Refactor multi-module architecture and delegate specialist checks';
     const decision = routeTaskAndModel(WORKHORSE_MODEL, analyzeTaskPrompt(prompt, 'desktop'), DIY, 'omo-dag');
     const delegatedModelsByRole = new Map<string, string>();
+    const delegatedEfforts: string[] = [];
     const mainTurnModels: string[] = [];
     let mainTurn = 0;
 
@@ -201,6 +218,7 @@ describe('@osmat/harness — OMO DAG model propagation and escalation guards', (
           const roleMatch = sys.match(/delegated child specialist \(([^,]+),/);
           if (roleMatch?.[1]) {
             delegatedModelsByRole.set(roleMatch[1], req.model.id);
+            delegatedEfforts.push(req.effort);
           }
           return makeOkTurn(req.model, 'Subagent report complete.');
         }
@@ -233,6 +251,7 @@ describe('@osmat/harness — OMO DAG model propagation and escalation guards', (
     expect(delegatedModelsByRole.get('SingleAuditor')).toBe(FRONTIER_MODEL.id);
     expect(delegatedModelsByRole.get('BatchAuditorA')).toBe(FRONTIER_MODEL.id);
     expect(delegatedModelsByRole.get('BatchAuditorB')).toBe(FRONTIER_MODEL.id);
+    expect(delegatedEfforts).toEqual(['high', 'high', 'high']);
   });
 
   it('preserves user-selected frontier options.model and syncs dag-deep-low.assignedModel when all Wave 1 workers fail', async () => {

@@ -138,7 +138,11 @@ export async function runIsolatedDelegatedSubagent(
     : undefined;
 
   const effectiveModel = modelOverride ?? parentOptions.model;
-  const childDecision = reconcileDecisionForModel(parentOptions.decision, effectiveModel, parentOptions.diy);
+  const decision = reconcileDecisionForModel(parentOptions.decision, effectiveModel, parentOptions.diy);
+  const childDecision = effectiveModel.id === parentOptions.model.id ? decision : {
+    ...decision,
+    recommendedEffort: resolveEscalatedEffort(effectiveModel, decision.recommendedEffort, decision.resolvedMode),
+  };
 
   let subRes: LiveAgentLoopResult;
   try {
@@ -584,7 +588,7 @@ export function applyWave2ModelTransition(params: {
 
   return {
     activeModel: nextModel,
-    activeDecision,
+    activeDecision: { ...activeDecision, recommendedEffort: activeEffort },
     activeEffort,
     allowImages,
     resolvedModel: nextModel.id,
