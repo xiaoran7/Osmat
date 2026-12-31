@@ -406,8 +406,8 @@ describe('LocalOsmatRunnerDirectClient full live catalog reconciliation on drift
       initialStatus,
       parsed: initialParsed,
       getVerifiedStatus: async () => refreshedStatus,
-      fetchCatalog: async (port) => {
-        expect(port).toBe(41002);
+      fetchCatalog: async (status) => {
+        expect(status.port).toBe(41002);
         return {
           statusRes: { ok: true, json: { result: { host_generation: 'gen-3', workspaces: ['/workspace/project-c'] } } },
           snapRes: {
