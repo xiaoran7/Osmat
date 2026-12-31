@@ -138,7 +138,8 @@ export function parseSlashCommandMarkdown(raw: string): ParsedSlashCommandMarkdo
 export function serializeSlashCommandMarkdown(input: { description?: string; body: string }): string {
   const cleanBody = input.body.replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
   const cleanDesc = (input.description ?? '').replace(/\r\n|\r|\n/g, ' ').replace(/\s+/g, ' ').trim();
-  if (!cleanDesc) {
+  // A leading divider in a template would otherwise be parsed as the file's frontmatter.
+  if (!cleanDesc && !cleanBody.startsWith('---\n')) {
     return `${cleanBody}\n`;
   }
   const escapedDesc = cleanDesc.replace(/\\/g, '\\\\').replace(/"/g, '\\"');

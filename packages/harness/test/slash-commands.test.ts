@@ -73,6 +73,14 @@ describe('isomorphic Markdown slash commands (packages/harness)', () => {
     });
   });
 
+  it('keeps leading Markdown dividers in a template with no description', () => {
+    for (const body of ['---\nSummarize $ARGUMENTS\n---', '---\nSummarize $ARGUMENTS\n---\nRetain details']) {
+      const markdown = serializeSlashCommandMarkdown({ body: body.replaceAll('\n', '\r\n') });
+      expect(parseSlashCommandMarkdown(markdown)?.body).toBe(body);
+    }
+    expect(serializeSlashCommandMarkdown({ body: 'Plain' })).toBe('Plain\n');
+  });
+
   it('expands $ARGUMENTS literally (safe against regex $&/$$) or appends trailing text when absent', () => {
     expect(expandSlashCommandTemplate('Summarize $ARGUMENTS carefully.', '  focus on auth  ')).toBe(
       'Summarize focus on auth carefully.',
