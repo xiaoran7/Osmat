@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Remote v3 队列头部失败重试在 `queue.remove` 异步窗口内状态切换为不可直发时仍回退 `queue.enqueue` 导致 `[A, B]` 颠倒为 `[B, A]` 的 FIFO 竞态问题：为 `evaluateQueuedRetryGuard` 新增可选 `hasRemainingQueuedItems` 与 `blockedByFifo` 返回字段，并在 `AgentHubComposerDock` 中实时追踪剩余队列条目与 FIFO 提示文案；`remove` 完成后若仍有其他排队项且无法直发，阻止队尾重入队并将原头部文本与附件恢复至当前会话草稿，同时保留单条目回退重入队及 `/goal`、插话直发行为，补充行为回归测试。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。
