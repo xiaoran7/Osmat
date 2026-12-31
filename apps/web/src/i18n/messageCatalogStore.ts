@@ -17,6 +17,7 @@ export const zhCatalog: Record<string, unknown> = testPreload ? { ...testPreload
 export const enCatalog: Record<string, unknown> = testPreload ? { ...testPreload.en } : {};
 
 export const loadedCoreLocales = new Set<OsmatLocale>(testPreload ? ['zh', 'en'] : []);
+const inFlightCoreLoads = new Map<OsmatLocale, Promise<void>>();
 const registeredSlices = new Set<string>();
 const catalogListeners = new Set<() => void>();
 let catalogVersion = 0;
@@ -37,6 +38,22 @@ export function subscribeCatalog(listener: () => void): () => void {
 
 export function getCatalogVersion(): number {
   return catalogVersion;
+}
+
+export function ensureCoreLocaleMessages(locale: OsmatLocale): Promise<void> {
+  if (loadedCoreLocales.has(locale)) return Promise.resolve();
+  const existing = inFlightCoreLoads.get(locale);
+  if (existing) return existing;
+  const load = (
+    locale === 'en'
+      ? import('./coreMessagesEn').then(({ CORE_MESSAGES_EN }) => Object.assign(enCatalog, CORE_MESSAGES_EN))
+      : import('./coreMessagesZh').then(({ CORE_MESSAGES_ZH }) => Object.assign(zhCatalog, CORE_MESSAGES_ZH))
+  ).then(() => {
+    loadedCoreLocales.add(locale);
+    emitCatalogChange();
+  }).finally(() => inFlightCoreLoads.delete(locale));
+  inFlightCoreLoads.set(locale, load);
+  return load;
 }
 
 export function registerMessageCatalogSlice(

@@ -115,7 +115,7 @@ export function resetStandaloneMemoryStore(): void {
 }
 
 export async function getStandaloneMemoryStore(seed?: { memoryRaw?: string; userRaw?: string }): Promise<DeclarativeMemoryStore> {
-  const { DeclarativeMemoryStore: StoreCtor } = await loadHarness();
+  const { DeclarativeMemoryStore: StoreCtor } = await import('@osmat/harness/memory-and-skills');
   if (seed) { localMemoryStore = new StoreCtor(seed); return localMemoryStore; }
   if (!localMemoryStore) localMemoryStore = new StoreCtor(readLocalJson(LS_PRODUCT_KEYS.memory, {}));
   return localMemoryStore;
@@ -148,7 +148,7 @@ export async function mutateStandaloneMemory(
 
 export async function getStandaloneSkillsRegistry(): Promise<SkillsRegistry> {
   if (!localSkillsRegistry) {
-    const { SkillsRegistry: RegistryCtor, getBuiltinSkills } = await loadHarness();
+    const { SkillsRegistry: RegistryCtor, getBuiltinSkills } = await import('@osmat/harness/memory-and-skills');
     const saved = readLocalJson<SkillDocument[] | null>(LS_PRODUCT_KEYS.skills, null);
     const byId = new Map(getBuiltinSkills().map((b) => [b.id, b]));
     if (Array.isArray(saved)) {
