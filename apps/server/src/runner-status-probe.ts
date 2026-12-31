@@ -309,6 +309,9 @@ export function resolveAutoBindPreflightFailure(status: DesktopRunnerStatus): Ru
     }
     return buildHostSupervisedNotRunningResult(status);
   }
+  if (status.supervisedBy === 'osmat-server' && status.hostNotRunning && !status.managedByOsmat) {
+    return buildExternalRunnerProtectedResult(status);
+  }
   return null;
 }
 
@@ -495,6 +498,21 @@ export async function waitForStartingRunner(options: {
       onLastError(conflict.message ?? null);
       return conflict;
     }
+    if (next.hostNotRunning) {
+      const status = await refreshStatus();
+      if (isCancelled()) return onCancelled();
+      if (!status.managedByOsmat) {
+        return buildExternalRunnerProtectedResult(status);
+      }
+      const errMsg = status.lastError || HOST_NOT_RUNNING_ERROR;
+      if (onTimeout) {
+        await onTimeout();
+        if (isCancelled()) return onCancelled();
+      }
+      const finalStatus = onTimeout ? await refreshStatus() : status;
+      onLastError(errMsg);
+      return buildRunnerStartFailedResult(finalStatus, errMsg);
+    }
     return null;
   };
 
@@ -530,7 +548,7 @@ export async function waitForHostSupervisedRunner(
 ): Promise<DesktopRunnerStatus> {
   let current = initialStatus;
   const deadline = Date.now() + Math.max(0, waitMs);
-  while (!current.running && !current.portOccupiedByOther && Date.now() < deadline) {
+  while (!current.running && !current.portOccupiedByOther && !current.hostNotRunning && Date.now() < deadline) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     await new Promise((resolve) => setTimeout(resolve, Math.min(pollIntervalMs, remaining)));

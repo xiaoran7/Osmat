@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复外部或桌面托管 `osmat-runner` 进入 `host_not_running` 时等待卡顿与浪费一次性绑定码的问题：在 `waitForStartingRunner` 检测到 `hostNotRunning` 后立即按受管/外部区分快速失败（外部实例返回 `409 EXTERNAL_RUNNER_PROTECTED` 且保留 `lastError`、不终止外部进程；受管实例触发清理并保留 `lastError || HOST_NOT_RUNNING_ERROR` 返回 `502`）；`waitForHostSupervisedRunner` 轮询条件新增 `!current.hostNotRunning` 即刻退出；`resolveAutoBindPreflightFailure` 在 `osmat-server` 模式下对外部 `host_not_running` 实例前置返回 `409 EXTERNAL_RUNNER_PROTECTED`，避免无效调用 `createDeviceBindingCode(300)`。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
