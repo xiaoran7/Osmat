@@ -126,11 +126,12 @@ pub(crate) fn remote_ready_payload_with_plugins<T: NativeTransport>(
         "provider": "codex_app_server",
         "host_generation": durable.host.generation(),
         "device_name": device_name.resolve(),
+        "runner_version": env!("CARGO_PKG_VERSION"),
         "workspaces": workspaces,
         "workspace_labels": workspace_labels,
         "sessions": sessions,
-        "models": models.cloned(),
-        "discovery": discovery.cloned(),
+        "models": models,
+        "discovery": discovery,
         "plugins": plugins_json,
         "available_agents": available_agents,
         "pending_approvals": durable.host.pending_approvals(),
@@ -147,82 +148,48 @@ pub(crate) fn remote_ready_payload_with_plugins<T: NativeTransport>(
 /// background IDE sessions do not enqueue 680 KB `ready` snapshots every 5 s.
 pub(crate) fn structural_discovery_fingerprint(discovery: Option<&Value>) -> Option<[u8; 32]> {
     let val = discovery?;
-    let raw_list = val
+    let entries = val
         .get("candidates")
         .or_else(|| val.get("sessions"))
-        .and_then(Value::as_array);
-    let mut normalized: Vec<Value> = raw_list
-        .map(|arr| {
-            arr.iter()
-                .map(|entry| {
-                    let subagent_keys: Vec<Value> = entry
-                        .get("subagents")
-                        .and_then(Value::as_array)
-                        .map(|subs| {
-                            let mut items: Vec<(String, String, String)> = subs
-                                .iter()
-                                .filter_map(|s| {
-                                    let id = s.get("id").and_then(Value::as_str)?.trim().to_owned();
-                                    let kind = s
-                                        .get("kind")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .trim()
-                                        .to_owned();
-                                    let state = s
-                                        .get("execution_state")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .trim()
-                                        .to_owned();
-                                    Some((id, kind, state))
-                                })
-                                .collect();
-                            items.sort();
-                            items
-                                .into_iter()
-                                .map(|(id, kind, state)| {
-                                    json!({ "id": id, "kind": kind, "execution_state": state })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    json!({
-                        "provider_session_id": entry
-                            .get("provider_session_id")
-                            .or_else(|| entry.get("session_id"))
-                            .or_else(|| entry.get("id")),
-                        "provider": entry.get("provider"),
-                        "workspace_path": entry.get("workspace_path").or_else(|| entry.get("cwd")),
-                        "title": entry.get("title").or_else(|| entry.get("name")),
-                        "model": entry.get("model"),
-                        "resumable": entry.get("resumable"),
-                        "execution_state": entry
-                            .get("execution_state")
-                            .or_else(|| entry.pointer("/status/type"))
-                            .or_else(|| entry.get("status")),
-                        "subagents": subagent_keys,
-                    })
-                })
-                .collect()
-        })
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
         .unwrap_or_default();
-
-    normalized.sort_by(|a, b| {
-        let ka = a
-            .get("provider_session_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let kb = b
-            .get("provider_session_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        ka.cmp(kb)
-    });
-
-    Some(crate::collectors::json_sha256(&json!({
-        "candidates": normalized,
-    })))
+    let mut normalized: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            let mut subagents: Vec<_> = entry["subagents"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|sub| {
+                    Some((
+                        sub["id"].as_str()?.trim(),
+                        sub["kind"].as_str().unwrap_or_default().trim(),
+                        sub["execution_state"].as_str().unwrap_or_default().trim(),
+                    ))
+                })
+                .collect();
+            subagents.sort_unstable();
+            (
+                entry
+                    .get("provider_session_id")
+                    .or_else(|| entry.get("session_id"))
+                    .unwrap_or(&entry["id"]),
+                &entry["provider"],
+                entry.get("workspace_path").unwrap_or(&entry["cwd"]),
+                entry.get("title").unwrap_or(&entry["name"]),
+                &entry["model"],
+                &entry["resumable"],
+                entry
+                    .get("execution_state")
+                    .or_else(|| entry.pointer("/status/type"))
+                    .unwrap_or(&entry["status"]),
+                subagents,
+            )
+        })
+        .collect();
+    normalized.sort_by_key(|entry| entry.0.as_str().unwrap_or_default());
+    Some(crate::collectors::json_sha256(&normalized))
 }
 
 const CODEC_RAW: u8 = 0;
@@ -325,6 +292,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn discovery_fingerprint_canonicalizes_aliases_and_subagent_order() {
+        let first = json!({"candidates": [
+            {"provider_session_id":"b", "workspace_path":"ws", "title":"title", "execution_state":"idle"},
+            {"provider_session_id":"a", "subagents":[{"id":"x","kind":"agent"},{"id":"y"}]}
+        ]});
+        let mut alternate = json!({"sessions": [
+            {"id":"a", "subagents":[{"id":" y "},{"id":"x","kind":"agent"}]},
+            {"session_id":"b", "cwd":"ws", "name":"title", "status":{"type":"idle"}}
+        ]});
+        let fingerprint = structural_discovery_fingerprint(Some(&first));
+        assert_eq!(
+            fingerprint,
+            structural_discovery_fingerprint(Some(&alternate))
+        );
+        alternate["sessions"][0]["subagents"][1]["execution_state"] = json!("running");
+        assert_ne!(
+            fingerprint,
+            structural_discovery_fingerprint(Some(&alternate))
+        );
+    }
+
+    #[test]
     fn volatile_token_and_timestamp_bumps_do_not_change_structural_fingerprint() {
         let a = json!({
             "candidates": [
@@ -415,5 +404,43 @@ mod tests {
             Instant::now(),
         );
         assert!(!same.publish);
+    }
+
+    #[test]
+    fn remote_ready_payload_with_plugins_includes_runner_version() {
+        #[derive(Default)]
+        struct NoopTransport;
+        impl NativeTransport for NoopTransport {
+            fn request(
+                &mut self,
+                _method: &str,
+                _params: Value,
+            ) -> Result<Value, crate::remote_host::NativeError> {
+                Ok(json!({}))
+            }
+            fn respond(
+                &mut self,
+                _id: Value,
+                _result: Value,
+            ) -> Result<(), crate::remote_host::NativeError> {
+                Ok(())
+            }
+            fn drain(&mut self) -> Result<Vec<Value>, crate::remote_host::NativeError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = NativeSessionHost::new(NoopTransport, vec![dir.path().into()]).unwrap();
+        let journal = RemoteJournal::open(dir.path().join("remote.db")).unwrap();
+        let durable = DurableHost::new(host, journal).unwrap();
+        let device_name =
+            crate::device_name::DeviceNameSource::new(Some("TestMachine".to_owned()), None);
+        let payload =
+            remote_ready_payload_with_plugins(&durable, None, None, None, &device_name, &[]);
+        assert_eq!(
+            payload.get("runner_version").and_then(Value::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
     }
 }

@@ -646,6 +646,7 @@ export function buildAgentHubSidebarModel(params: {
 
   for (const runner of runners) {
     if (effectiveRunnerId !== 'all' && runner.id !== effectiveRunnerId) continue;
+    const workspaces = new Map<string, Pick<AgentHubSidebarItem, 'workspacePath' | 'workspaceKey' | 'workspaceLeaf'>>();
     for (const cand of runner.candidates ?? []) {
       const candIsLive = isAnyLiveExecutionState(cand.executionState) || Boolean(cand.desktopActive);
       if (cand.archived === true && !candIsLive) continue;
@@ -659,20 +660,26 @@ export function buildAgentHubSidebarModel(params: {
       // Never hide live/running desktop sessions (they often report `resumable: false` and open via preview)
       if (!canOpen && !candIsLive) continue;
       boundProviderKeys.add(providerKey);
-      const wsLeaf = workspaceLeafLabel(cand.workspacePath, runner.workspaceLabels);
-      const fallback = `${wsLeaf} · ${cand.providerSessionId.slice(-6)}`;
+      let workspace = workspaces.get(cand.workspacePath);
+      if (!workspace) {
+        const path = runner.workspaceLabels?.[cand.workspacePath] || cand.workspacePath;
+        workspace = {
+          workspacePath: normalizeWorkspaceDisplayPath(path) || cand.workspacePath,
+          workspaceKey: canonicalWorkspaceKey(path) || undefined,
+          workspaceLeaf: workspaceLeafLabel(cand.workspacePath, runner.workspaceLabels),
+        };
+        workspaces.set(cand.workspacePath, workspace);
+      }
+      const fallback = `${workspace.workspaceLeaf} · ${cand.providerSessionId.slice(-6)}`;
       const normalizedAgent = normalizeAgentProviderId(cand.provider);
-      const desktopRunning = Boolean(cand.desktopActive || isAnyLiveExecutionState(cand.executionState));
       const status = deriveAgentHubSessionStatus({
         executionState: cand.executionState,
         controlConnected: false,
-        desktopActive: desktopRunning,
+        desktopActive: candIsLive,
         online: runner.online,
         pendingCount: 0,
         isEn,
       });
-      const rawWorkspacePath = (runner.workspaceLabels?.[cand.workspacePath] || cand.workspacePath) ?? '';
-      const displayPath = normalizeWorkspaceDisplayPath(rawWorkspacePath);
       combined.push({
         key: `cand:${runner.id}:${cand.providerSessionId}`,
         kind: 'candidate',
@@ -684,15 +691,13 @@ export function buildAgentHubSidebarModel(params: {
         title: sanitizeSessionTitle(firstPromptTitle(cand.title), fallback),
         agent: cand.provider,
         normalizedAgent,
-        workspacePath: displayPath || cand.workspacePath,
-        workspaceKey: canonicalWorkspaceKey(rawWorkspacePath) || undefined,
-        workspaceLeaf: wsLeaf,
+        ...workspace,
         model: cand.model,
         totalTokens: cand.totalTokens,
         lastActivityAtMs: cand.lastActivityAtMs,
         executionState: cand.executionState && cand.executionState !== 'unknown' ? cand.executionState : 'idle',
         controlConnected: false,
-        desktopActive: desktopRunning,
+        desktopActive: candIsLive,
         canOpen,
         pendingCount: 0,
         status,

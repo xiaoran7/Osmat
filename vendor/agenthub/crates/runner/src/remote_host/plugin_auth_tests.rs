@@ -804,3 +804,242 @@ fn validate_workspace_cwd_enforces_per_plugin_allowlist_and_global_denylist() {
         .expect_err("global denylist still applies when allowlist is empty");
     assert_eq!(unscoped_forb.code, "workspace_path_forbidden");
 }
+
+#[test]
+fn sweep_revokes_excluded_and_untracked_workspace_sessions_but_keeps_in_scope_alive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let allowed_root = tmp.path().join("allowed");
+    let allowed_sub = allowed_root.join("project");
+    let excluded_dir = tmp.path().join("excluded");
+    fs::create_dir_all(&allowed_sub).unwrap();
+    fs::create_dir_all(&excluded_dir).unwrap();
+
+    let (srv_ok, _log_ok) = spawn_synthetic_acp_server(tmp.path(), false);
+    let (srv_out, _log_out) = spawn_synthetic_acp_server(tmp.path(), false);
+    let (srv_missing, _log_missing) = spawn_synthetic_acp_server(tmp.path(), false);
+
+    let mut transport = MultiProviderTransport::new(None);
+    transport
+        .acp_servers
+        .insert("ws_in_scope".to_string(), srv_ok);
+    transport
+        .acp_session_plugins
+        .insert("ws_in_scope".to_string(), "ws_plugin".to_string());
+    transport
+        .acp_cached_cwds
+        .insert("ws_in_scope".to_string(), allowed_sub.clone());
+    transport
+        .acp_active_turns
+        .insert("ws_in_scope".to_string(), "turn_ok".to_string());
+    transport
+        .acp_pending_requests
+        .insert("req_ok".to_string(), "ws_in_scope".to_string());
+
+    transport
+        .acp_servers
+        .insert("ws_excluded".to_string(), srv_out);
+    transport
+        .acp_session_plugins
+        .insert("ws_excluded".to_string(), "ws_plugin".to_string());
+    transport
+        .acp_cached_cwds
+        .insert("ws_excluded".to_string(), excluded_dir);
+    transport
+        .acp_active_turns
+        .insert("ws_excluded".to_string(), "turn_out".to_string());
+    transport
+        .acp_pending_requests
+        .insert("req_out".to_string(), "ws_excluded".to_string());
+
+    transport
+        .acp_servers
+        .insert("ws_missing_cwd".to_string(), srv_missing);
+    transport
+        .acp_session_plugins
+        .insert("ws_missing_cwd".to_string(), "ws_plugin".to_string());
+    transport
+        .acp_active_turns
+        .insert("ws_missing_cwd".to_string(), "turn_missing".to_string());
+    transport
+        .acp_pending_requests
+        .insert("req_missing".to_string(), "ws_missing_cwd".to_string());
+
+    let mut rec = synthetic_record("ws_plugin", PluginCapabilities::default());
+    rec.allowed_workspaces = vec![
+        dunce::canonicalize(&allowed_root)
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+    ];
+    let policy = SyntheticPolicy::new(vec![rec]);
+
+    let mut events = Vec::new();
+    let swept = transport.sweep_revoked_plugin_sessions_with_policy(&policy, &mut events);
+    assert_eq!(swept, 2);
+
+    // In-scope session must stay alive.
+    assert!(transport.acp_servers.contains_key("ws_in_scope"));
+    assert!(transport.acp_session_plugins.contains_key("ws_in_scope"));
+    assert!(transport.acp_active_turns.contains_key("ws_in_scope"));
+    assert!(transport.acp_pending_requests.contains_key("req_ok"));
+
+    // Excluded and missing-cwd sessions must be reaped.
+    for sid in ["ws_excluded", "ws_missing_cwd"] {
+        assert!(!transport.acp_servers.contains_key(sid), "sid={sid}");
+        assert!(
+            !transport.acp_session_plugins.contains_key(sid),
+            "sid={sid}"
+        );
+        assert!(!transport.acp_active_turns.contains_key(sid), "sid={sid}");
+        assert!(events.iter().any(|e| {
+            e["method"] == "error"
+                && e["params"]["threadId"] == sid
+                && e["params"]["error"]["message"] == plugin_auth::PLUGIN_WORKSPACE_REVOKED_MESSAGE
+        }));
+        assert!(events.iter().any(|e| {
+            e["method"] == "turn/completed"
+                && e["params"]["threadId"] == sid
+                && e["params"]["turn"]["status"] == "failed"
+                && e["params"]["turn"]["error"] == plugin_auth::PLUGIN_WORKSPACE_REVOKED_MESSAGE
+        }));
+    }
+    assert!(!transport.acp_pending_requests.contains_key("req_out"));
+    assert!(!transport.acp_pending_requests.contains_key("req_missing"));
+    assert!(
+        events
+            .iter()
+            .all(|e| e["params"]["threadId"] != "ws_in_scope")
+    );
+}
+
+#[test]
+fn acp_respond_rejects_excluded_or_missing_workspace_with_plugin_workspace_forbidden() {
+    let tmp = tempfile::tempdir().unwrap();
+    let allowed_root = tmp.path().join("allowed");
+    let allowed_sub = allowed_root.join("project");
+    let excluded_dir = tmp.path().join("excluded");
+    fs::create_dir_all(&allowed_sub).unwrap();
+    fs::create_dir_all(&excluded_dir).unwrap();
+
+    let mut rec = synthetic_record(
+        "ws_app",
+        PluginCapabilities {
+            approvals: true,
+            ..Default::default()
+        },
+    );
+    rec.allowed_workspaces = vec![
+        dunce::canonicalize(&allowed_root)
+            .unwrap()
+            .to_string_lossy()
+            .to_string(),
+    ];
+    let policy = SyntheticPolicy::new(vec![rec]);
+    let mut transport = MultiProviderTransport::new(None);
+
+    // 1. Excluded workspace fails closed with plugin_workspace_forbidden and writes nothing.
+    let excluded_sub = tmp.path().join("srv_excluded");
+    fs::create_dir_all(&excluded_sub).unwrap();
+    let (srv_out, log_out) = spawn_synthetic_acp_server(&excluded_sub, false);
+    transport
+        .acp_servers
+        .insert("ws_app_out".to_string(), srv_out);
+    transport
+        .acp_session_plugins
+        .insert("ws_app_out".to_string(), "ws_app".to_string());
+    transport
+        .acp_cached_cwds
+        .insert("ws_app_out".to_string(), excluded_dir);
+    transport
+        .acp_active_turns
+        .insert("ws_app_out".to_string(), "turn_out".to_string());
+    transport
+        .acp_pending_requests
+        .insert("perm_out".to_string(), "ws_app_out".to_string());
+
+    let err_out = transport
+        .handle_acp_respond_with_policy(
+            json!("acp_req_perm_out"),
+            "perm_out".to_string(),
+            json!({ "decision": "accept" }),
+            &policy,
+        )
+        .expect_err("approval in excluded workspace must fail closed");
+    assert_eq!(err_out.code, "plugin_workspace_forbidden");
+    assert!(!transport.acp_servers.contains_key("ws_app_out"));
+    assert!(!transport.acp_session_plugins.contains_key("ws_app_out"));
+    assert!(!transport.acp_pending_requests.contains_key("perm_out"));
+    assert!(
+        !log_out.exists(),
+        "subprocess must never receive excluded-workspace approval"
+    );
+    assert!(transport.acp_buffered_events.iter().any(|e| {
+        e["method"] == "error"
+            && e["params"]["threadId"] == "ws_app_out"
+            && e["params"]["error"]["message"] == plugin_auth::PLUGIN_WORKSPACE_REVOKED_MESSAGE
+    }));
+
+    // 2. Missing cached cwd under non-empty allowlist also fails closed.
+    let missing_sub = tmp.path().join("srv_missing");
+    fs::create_dir_all(&missing_sub).unwrap();
+    let (srv_missing, log_missing) = spawn_synthetic_acp_server(&missing_sub, false);
+    transport
+        .acp_servers
+        .insert("ws_app_missing".to_string(), srv_missing);
+    transport
+        .acp_session_plugins
+        .insert("ws_app_missing".to_string(), "ws_app".to_string());
+    transport
+        .acp_pending_requests
+        .insert("perm_missing".to_string(), "ws_app_missing".to_string());
+
+    let err_missing = transport
+        .handle_acp_respond_with_policy(
+            json!("acp_req_perm_missing"),
+            "perm_missing".to_string(),
+            json!({ "decision": "accept" }),
+            &policy,
+        )
+        .expect_err("approval with missing cached cwd under allowlist must fail closed");
+    assert_eq!(err_missing.code, "plugin_workspace_forbidden");
+    assert!(!transport.acp_servers.contains_key("ws_app_missing"));
+    assert!(!transport.acp_pending_requests.contains_key("perm_missing"));
+    assert!(
+        !log_missing.exists(),
+        "subprocess must never receive approval when cwd is missing under allowlist"
+    );
+
+    // 3. In-scope workspace still forwards approval response cleanly.
+    let ok_sub = tmp.path().join("srv_ok");
+    fs::create_dir_all(&ok_sub).unwrap();
+    let (srv_ok, log_ok) = spawn_synthetic_acp_server(&ok_sub, true);
+    transport
+        .acp_servers
+        .insert("ws_app_ok".to_string(), srv_ok);
+    transport
+        .acp_session_plugins
+        .insert("ws_app_ok".to_string(), "ws_app".to_string());
+    transport
+        .acp_cached_cwds
+        .insert("ws_app_ok".to_string(), allowed_sub);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut forwarded = Vec::new();
+    while Instant::now() < deadline && forwarded.len() < 2 {
+        transport.drain_acp_servers_with_policy(&policy, &mut forwarded);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(transport.acp_pending_requests.contains_key("perm_cmd_1"));
+
+    transport
+        .handle_acp_respond_with_policy(
+            json!("acp_req_perm_cmd_1"),
+            "perm_cmd_1".to_string(),
+            json!({ "decision": "accept" }),
+            &policy,
+        )
+        .expect("in-scope approval must succeed");
+    let received = wait_for_log_lines(&log_ok, 1);
+    assert_eq!(received[0]["id"], "perm_cmd_1");
+    assert_eq!(received[0]["result"]["outcome"]["optionId"], "allow_once");
+}
