@@ -196,6 +196,27 @@ describe('ScheduleService', () => {
     service.dispose();
   });
 
+  it.each(['session', 'workspace'])('can pause a recurring task after its %s disappears', async (missing) => {
+    let available = true;
+    const { clock, open, finishers } = harness({ sessionExists: () => available, resolveWorkspace: (path) => available ? path : null });
+    const service = open();
+    const binding = missing === 'session' ? { target: 'session', sessionId: 'chat' } : { workspacePath: '/ok' };
+    const task = service.create({ prompt: 'x', kind: 'every', schedule: '1h', ...binding });
+    service.runNow(task.id);
+    finishers[0]!({ ok: true });
+    await settle();
+    available = false;
+    expect(() => service.update(task.id, { enabled: false, name: 'edit' })).toThrow(/目标会话|工作区/);
+    expect(service.update(task.id, { enabled: false })).toMatchObject({ ...binding, enabled: false, nextRunAt: null });
+    service.dispose();
+    clock.now += 3_600_000;
+    const restarted = open();
+    restarted.start();
+    expect(restarted.history(task.id)).toMatchObject([{ status: 'ok', trigger: 'manual' }]);
+    expect(() => restarted.update(task.id, { enabled: true })).toThrow(/目标会话|工作区/);
+    restarted.dispose();
+  });
+
   it('sets an unreadable file aside instead of blocking startup', async () => {
     await writeFile(join(dir, 'schedules.json'), '{broken');
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -250,6 +271,25 @@ describe('ScheduleService', () => {
     const updated = await call({ ...foreign, action: 'update', id: bound.id, name: 'n' });
     expect(updated).toMatchObject({ name: 'n', sessionId: 'chat' });
     expect(updated.workspacePath).toBeUndefined();
+    service.dispose();
+  });
+
+  it('rebinds the workspace and model only when the agent changes the target', async () => {
+    const service = harness({ sessionExists: () => true, resolveWorkspace: (path) => path }).open();
+    const { id } = service.create({ prompt: 'x', kind: 'every', schedule: '1h', workspacePath: '/a', modelId: 'mA' });
+    const tool = buildScheduleToolsRuntime(service, 'chat-b', { workspacePath: '/b', modelId: 'mB' })!;
+    const update = async (target?: string) => {
+      const reply = await tool.execute({ name: 'schedule_manage', input: { action: 'update', id, ...(target ? { target } : { name: 'edit' }) } });
+      expect(reply?.ok).toBe(true);
+      return service.list()[0];
+    };
+    expect(await update('isolated')).toMatchObject({ workspacePath: '/a', modelId: 'mA' });
+    expect.soft(await update('session')).toMatchObject({ sessionId: 'chat-b', workspacePath: undefined, modelId: undefined });
+    expect.soft(await update('isolated')).toMatchObject({ sessionId: undefined, workspacePath: '/b', modelId: 'mB' });
+    const custom = { workspacePath: '/custom', modelId: 'custom' };
+    expect(service.update(id, { target: 'session', sessionId: 'chat-a', ...custom })).toMatchObject(custom);
+    expect(await update()).toMatchObject({ sessionId: 'chat-a', ...custom });
+    expect(await update('session')).toMatchObject({ sessionId: 'chat-b', workspacePath: undefined, modelId: undefined });
     service.dispose();
   });
 

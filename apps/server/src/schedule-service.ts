@@ -77,7 +77,11 @@ export class ScheduleService {
 
   update(id: string, input: Record<string, unknown>): ScheduledTask {
     const task = this.require(id);
-    const updated = { ...this.validate(task, input), updatedAt: new Date(this.now()).toISOString() };
+    // Pausing alone must still work if the target session or workspace is gone.
+    const updated = input.enabled === false && Object.keys(input).length === 1
+      ? { ...task, enabled: false, nextRunAt: null }
+      : this.validate(task, input);
+    updated.updatedAt = new Date(this.now()).toISOString();
     this.commit(this.tasks.map((item) => item === task ? updated : item));
     return { ...updated };
   }

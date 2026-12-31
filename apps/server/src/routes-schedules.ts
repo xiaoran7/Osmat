@@ -97,10 +97,17 @@ export function buildScheduleToolsRuntime(
           throw new ScheduleError('定时任务运行期间不能新建或修改定时任务。');
         }
         if (action === 'create') fields.target ??= defaults.target;
-        const scoped = fields.target === 'session' ? { ...fields, sessionId } : fields;
+        if (typeof fields.target === 'string') fields.target = fields.target.trim();
+        if (fields.target === 'session') fields.sessionId = sessionId;
+        const current = action === 'update' && fields.target ? service.list().find((task) => task.id === id) : undefined;
+        if (action === 'create' || (current && (current.target !== fields.target || current.sessionId !== fields.sessionId))) {
+          // An empty override clears the old binding so a session run follows its conversation.
+          fields.workspacePath = fields.target === 'session' ? '' : defaults.workspacePath ?? '';
+          fields.modelId = fields.target === 'session' ? '' : defaults.modelId ?? '';
+        }
         const result = action === 'list' ? { tasks: service.list() }
-          : action === 'create' ? { task: service.create({ ...(fields.target === 'session' ? {} : { workspacePath: defaults.workspacePath, modelId: defaults.modelId }), ...scoped }) }
-            : action === 'update' ? { task: service.update(id, scoped) }
+          : action === 'create' ? { task: service.create(fields) }
+            : action === 'update' ? { task: service.update(id, fields) }
               : action === 'delete' ? (service.remove(id), { deleted: id })
                 : action === 'run' ? { run: service.runNow(id) }
                   : action === 'history' ? { runs: service.history(id) }
