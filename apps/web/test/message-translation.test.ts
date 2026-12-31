@@ -4,6 +4,7 @@
  * Author: Tanner
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { clearPlatformTenantCaches } from '../src/lib/platformCacheReset';
 import {
   closeMessageTranslation,
   getMessageTranslationSnapshot,
@@ -36,6 +37,24 @@ afterEach(() => {
 });
 
 describe('messageTranslationStore', () => {
+  it('clears translated text and aborts pending requests on platform sign-out', async () => {
+    const response = () => makeSseResponse([
+      'event: text_delta\ndata: {"delta":"old result"}\n\n',
+      'event: done\ndata: {"type":"done"}\n\n',
+    ]);
+    const delayed = Promise.withResolvers<Response>();
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(response()).mockReturnValueOnce(delayed.promise);
+    await startMessageTranslation('shared', 'same text', 'en', { fetchImpl });
+    expect(getMessageTranslationSnapshot('shared')?.text).toBe('old result');
+    const pending = startMessageTranslation('pending', 'another text', 'en', { fetchImpl });
+    clearPlatformTenantCaches();
+    delayed.resolve(response());
+    await pending;
+    expect(fetchImpl.mock.calls[1]?.[1]?.signal?.aborted).toBe(true);
+    expect(getMessageTranslationSnapshot('shared')).toBeNull();
+    expect(getMessageTranslationSnapshot('pending')).toBeNull();
+  });
+
   it('replaces same-id translations on source changes and ignores late deltas after retry', async () => {
     const response = (delta: string) => makeSseResponse([
       `event: text_delta\ndata: ${JSON.stringify({ type: 'text_delta', delta })}\n\n`,
