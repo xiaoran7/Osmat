@@ -23,6 +23,16 @@ import java.time.Instant
 class MagpiePayloadNormalizerParityTest {
 
     @Test
+    fun matchesOnlyExplicitMcpJsonIdsWhenExpected() {
+        val error = """{"jsonrpc":"2.0","id":0,"error":{"code":-32000}}"""
+        assertNull(MagpiePayloadNormalizer.parseMcpRpcEnvelope(Json, error, expectedId = "req"))
+        assertEquals(Json.parseToJsonElement(error), MagpiePayloadNormalizer.parseMcpRpcEnvelope(Json, error))
+        for (reply in listOf("""{"result":{}}""", """{"id":null,"result":{}}""")) {
+            assertEquals(Json.parseToJsonElement(reply), MagpiePayloadNormalizer.parseMcpRpcEnvelope(Json, reply, expectedId = "req"))
+        }
+    }
+
+    @Test
     fun stripsLeadingUtf8BomForJsonAndSse_readsCamelCaseCostUsd_andMirrorsCacheAndWindowBoundaries() {
         val json = Json { ignoreUnknownKeys = true }
 

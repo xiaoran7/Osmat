@@ -126,6 +126,27 @@ describe('@osmat/plugins MagpieCloudClient secret redaction & abort resilience',
     });
   });
 
+  it.each([
+    { id: 'other-request', result: { tools: [{ name: 'other' }] } },
+    { id: 0, error: { code: -32000, message: 'other request failed' } },
+  ])('rejects MCP JSON replies with a mismatched ID ($id)', async (reply) => {
+    const client = new MagpieCloudClient({
+      baseUrl: 'https://magpie.example.com:3425',
+      fetchImpl: async () => Response.json({ jsonrpc: '2.0', ...reply }),
+    });
+    const invalid = { status: 502, errorCode: 'MAGPIE_INVALID_RESPONSE' };
+    await expect(client.listMcpTools('docs')).rejects.toMatchObject(invalid);
+    await expect(client.callMcpTool('docs', 'search', {})).rejects.toMatchObject(invalid);
+  });
+
+  it.each([null, undefined])('accepts MCP JSON replies with ID %s', async (id) => {
+    const client = new MagpieCloudClient({
+      baseUrl: 'https://magpie.example.com:3425',
+      fetchImpl: async () => Response.json({ jsonrpc: '2.0', id, result: { tools: [{ name: 'search' }] } }),
+    });
+    await expect(client.listMcpTools('docs')).resolves.toMatchObject({ ok: true, tools: [{ name: 'search' }] });
+  });
+
   it('redacts secrets in listMcpTools, callMcpTool (JSON-RPC error & isError content), and fetchDashboardSnapshot error summary', async () => {
     const leaked = `upstream refused ${API_KEY} / ${CF_SECRET} / Bearer ${EXTRA_BEARER} / ${CRED_URL}`;
 
@@ -135,11 +156,11 @@ describe('@osmat/plugins MagpieCloudClient secret redaction & abort resilience',
       cfClientId: 'cf-client-id',
       cfClientSecret: CF_SECRET,
       maxRetries: 0,
-      fetchImpl: (async () =>
+      fetchImpl: (async (_input, init) =>
         new Response(
           JSON.stringify({
             jsonrpc: '2.0',
-            id: '1',
+            id: JSON.parse(String(init?.body)).id,
             error: { code: -32001, message: leaked },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -165,11 +186,11 @@ describe('@osmat/plugins MagpieCloudClient secret redaction & abort resilience',
       cfClientId: 'cf-client-id',
       cfClientSecret: CF_SECRET,
       maxRetries: 0,
-      fetchImpl: (async () =>
+      fetchImpl: (async (_input, init) =>
         new Response(
           JSON.stringify({
             jsonrpc: '2.0',
-            id: '2',
+            id: JSON.parse(String(init?.body)).id,
             result: {
               isError: true,
               content: [{ type: 'text', text: leaked }],

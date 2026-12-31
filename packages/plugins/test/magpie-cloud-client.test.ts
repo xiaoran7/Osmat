@@ -351,11 +351,11 @@ describe('@osmat/plugins MagpieCloudClient (cloud-only read-only :3425)', () => 
     try {
       const defaultMcpClient = new MagpieCloudClient({
         baseUrl: 'http://127.0.0.1:3425',
-        fetchImpl: (async () =>
-          new Response(JSON.stringify({ jsonrpc: '2.0', id: '1', result: { content: [{ type: 'text', text: 'ok' }] } }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-          })) as typeof fetch,
+        fetchImpl: async (_input, init) => Response.json({
+          jsonrpc: '2.0',
+          id: JSON.parse(String(init?.body)).id,
+          result: { content: [{ type: 'text', text: 'ok' }] },
+        }),
       });
       await defaultMcpClient.callMcpTool('demo', 'ok_tool', {});
       expect(timeoutSpy).toHaveBeenCalledWith(15_000);

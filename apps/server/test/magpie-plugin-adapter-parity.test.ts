@@ -167,8 +167,9 @@ export function runMagpiePluginAdapterParitySuite(
           return new Response(JSON.stringify({ data: [{ id: 'openai/gpt-5.4' }] }), { status: 200 });
         }
         if (urlStr.includes('/mcp/web-search')) {
+          const { id } = JSON.parse(String(init?.body));
           return new Response(
-            JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'migrated-mcp-ok' }] } }),
+            JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'migrated-mcp-ok' }] } }),
             { status: 200 },
           );
         }
@@ -383,8 +384,9 @@ export function runMagpiePluginAdapterParitySuite(
           return new Response(JSON.stringify({ service: 'magpie', version: '0.2.2' }), { status: 200 });
         }
         if (urlStr.includes('/mcp/reinstalled-srv')) {
+          const { id } = JSON.parse(String(init?.body));
           return new Response(
-            JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'reinstalled-ok' }] } }),
+            JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'reinstalled-ok' }] } }),
             { status: 200 },
           );
         }

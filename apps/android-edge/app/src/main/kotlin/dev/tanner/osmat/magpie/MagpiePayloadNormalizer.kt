@@ -458,7 +458,12 @@ internal object MagpiePayloadNormalizer {
     fun parseMcpRpcEnvelope(json: Json, raw: String, expectedId: String? = null): JsonObject? {
         val cleaned = stripLeadingBom(raw)
         val trimmed = cleaned.trim()
-        if (trimmed.startsWith("{")) return json.parseObjectOrNull(trimmed)
+        if (trimmed.startsWith("{")) {
+            val frame = json.parseObjectOrNull(trimmed) ?: return null
+            val id = frame["id"]
+            if (expectedId != null && id != null && id !is JsonNull && id.strOrNull() != expectedId) return null
+            return frame
+        }
         if ("data:" !in cleaned) return null
 
         val candidates = ArrayList<JsonObject>()

@@ -144,12 +144,13 @@ describe('@osmat/server Magpie runtime guards, MCP raw redaction, and live confi
     const leaked = `upstream denied Bearer ${EXTRA_BEARER} key=${API_KEY} cf=${CF_SECRET} url=${CRED_URL}`;
     let mode: 'rpc-error' | 'is-error' = 'rpc-error';
 
-    const stubFetch: typeof fetch = (async () => {
+    const stubFetch: typeof fetch = (async (_input, init) => {
+      const { id } = JSON.parse(String(init?.body));
       if (mode === 'rpc-error') {
         return new Response(
           JSON.stringify({
             jsonrpc: '2.0',
-            id: '1',
+            id,
             error: {
               code: -32001,
               message: leaked,
@@ -162,7 +163,7 @@ describe('@osmat/server Magpie runtime guards, MCP raw redaction, and live confi
       return new Response(
         JSON.stringify({
           jsonrpc: '2.0',
-          id: '2',
+          id,
           result: {
             isError: true,
             content: [{ type: 'text', text: leaked }],
@@ -250,7 +251,7 @@ describe('@osmat/server Magpie runtime guards, MCP raw redaction, and live confi
       return new Response(
         JSON.stringify({
           jsonrpc: '2.0',
-          id: '1',
+          id: JSON.parse(String(init?.body)).id,
           result: { content: [{ type: 'text', text: 'ok-result' }] },
         }),
         { status: 200, headers: JSON_HEADERS },

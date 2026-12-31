@@ -314,7 +314,12 @@ export function parseMcpRpcResponse(
   res: { json: unknown | null; text: string },
   expectedId: string,
 ): Record<string, unknown> {
-  if (res.json !== null) return asObj(res.json);
+  if (res.json !== null) {
+    const frame = asObj(res.json);
+    const id = typeof frame.id === 'number' ? String(frame.id) : frame.id;
+    if (expectedId != null && id != null && id !== expectedId) return {};
+    return frame;
+  }
   if (!res.text.includes('data:')) return {};
 
   const candidates: Array<Record<string, unknown>> = [];

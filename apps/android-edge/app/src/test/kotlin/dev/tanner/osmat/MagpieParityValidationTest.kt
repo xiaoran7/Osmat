@@ -42,7 +42,14 @@ class MagpieParityValidationTest {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         try {
             server.createContext("/v1/magpie/mcp/bad-rpc") { ex ->
-                val b = """{"jsonrpc":"2.0","id":"1"}""".toByteArray(StandardCharsets.UTF_8)
+                val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                val id = Json.parseToJsonElement(reqBody).jsonObject.getValue("id")
+                val b = """{"jsonrpc":"2.0","id":$id}""".toByteArray(StandardCharsets.UTF_8)
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
+            }
+            server.createContext("/v1/magpie/mcp/wrong-id") { ex ->
+                val b = """{"jsonrpc":"2.0","id":"other","result":{"tools":[]}}""".toByteArray(StandardCharsets.UTF_8)
                 ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
             }
@@ -60,7 +67,7 @@ class MagpieParityValidationTest {
             val base = "http://127.0.0.1:${server.address.port}"
             val store = SecureConfigStore(SecureConfigStore.generateJvmTestKey())
             store.saveGatewayConfig(apiBaseUrl = base, apiKey = "mp-test")
-            store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, enabledMcpServers = listOf("html-srv", "bad-rpc"))
+            store.saveMagpiePluginConfig(enabled = true, reusePrimaryEndpoint = true, enabledMcpServers = listOf("html-srv", "bad-rpc", "wrong-id"))
             val client = MagpieCloudGatewayClient(store)
 
             for (res in listOf(
@@ -70,6 +77,8 @@ class MagpieParityValidationTest {
                 client.callMcpTool("html-srv", "search"),
                 client.listMcpTools("bad-rpc"),
                 client.callMcpTool("bad-rpc", "search"),
+                client.listMcpTools("wrong-id"),
+                client.callMcpTool("wrong-id", "search"),
                 client.proxyJson("GET", "/v1/magpie/bad-json"),
             )) {
                 assertFalse(res.ok)
@@ -194,8 +203,10 @@ class MagpieParityValidationTest {
                     path == "/api/hello" -> """{"service":"magpie","version":"primary"}"""
                     path == "/v1/magpie/mcp" -> """{"servers":["web search","code-tools"]}"""
                     path == "/v1/magpie/mcp/code-tools" -> {
-                        lastMcpBody.set(ex.requestBody.bufferedReader(StandardCharsets.UTF_8).use { it.readText() })
-                        """{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"MCP_OK"}]}}"""
+                        val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                        lastMcpBody.set(reqBody)
+                        val id = Json.parseToJsonElement(reqBody).jsonObject.getValue("id")
+                        """{"jsonrpc":"2.0","id":$id,"result":{"content":[{"type":"text","text":"MCP_OK"}]}}"""
                     }
                     else -> """{"ok":true}"""
                 }

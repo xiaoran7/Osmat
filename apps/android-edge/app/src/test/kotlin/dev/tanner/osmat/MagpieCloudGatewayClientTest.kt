@@ -316,10 +316,11 @@ class MagpieCloudGatewayClientTest {
                     path == "/api/hello" -> """{"service":"magpie","version":"0.1.5568"}"""
                     path == "/v1/magpie/mcp/web-search" -> {
                         val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                        val id = Json.parseToJsonElement(reqBody).jsonObject.getValue("id")
                         if ("tools/list" in reqBody) {
-                            """{"jsonrpc":"2.0","id":"1","result":{"tools":[{"name":"search"}]}}"""
+                            """{"jsonrpc":"2.0","id":$id,"result":{"tools":[{"name":"search"}]}}"""
                         } else {
-                            """{"jsonrpc":"2.0","id":"1","result":{"content":[{"type":"text","text":"ALLOWED_OK"}]}}"""
+                            """{"jsonrpc":"2.0","id":$id,"result":{"content":[{"type":"text","text":"ALLOWED_OK"}]}}"""
                         }
                     }
                     else -> """{"ok":true,"data":[]}"""
@@ -488,7 +489,9 @@ class MagpieCloudGatewayClientTest {
                 ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
             }
             server.createContext("/v1/magpie/mcp/err-tool") { ex ->
-                val b = """{"jsonrpc":"2.0","id":"1","result":{"isError":true,"content":[{"type":"text","text":"MCP_TOOL_BOOM"}]}}"""
+                val reqBody = ex.requestBody.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                val id = Json.parseToJsonElement(reqBody).jsonObject.getValue("id")
+                val b = """{"jsonrpc":"2.0","id":$id,"result":{"isError":true,"content":[{"type":"text","text":"MCP_TOOL_BOOM"}]}}"""
                     .toByteArray(StandardCharsets.UTF_8)
                 ex.sendResponseHeaders(200, b.size.toLong()); ex.responseBody.use { it.write(b) }
             }
