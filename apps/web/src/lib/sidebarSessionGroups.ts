@@ -116,7 +116,7 @@ export function buildGroupedSidebarEntries(
   } = params;
 
   const pinned = params.pinned;
-  const hasGroups = groups.length > 0 && !showArchived && items.length > 0;
+  const hasGroups = groups.length > 0 && !showArchived;
   if (!hasGroups) {
     const leading = pinned?.size ? items.filter(item => pinned.has(item)) : [];
     const remaining = pinned?.size ? items.filter(item => !pinned.has(item)) : items;
