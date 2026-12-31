@@ -76,7 +76,8 @@ export interface ResyncSessionSnapshotOnReplayGapParams {
   signal: AbortSignal;
   setSessions: Dispatch<SetStateAction<PersistentChatSession[]>>;
   pausePendingDelta: () => void;
-  resyncFromSnapshot: (canonical: PersistentChatSession) => void;
+  resyncFromSnapshot: (canonical: PersistentChatSession, failed: boolean) => void;
+  finishedCheck?: SnapshotRunCompletionContext;
   approvalSnapshotRef?: MutableRefObject<ApprovalSnapshotFence>;
   upsertApproval?: (approval: PendingRuntimeApproval) => void;
   clearRunApproval?: (runIds: string[], sessionId?: string) => void;
@@ -236,7 +237,9 @@ export async function resyncSessionSnapshotOnReplayGap(
   if (!canonical || canonical.entries.length === 0) {
     throw new Error('Replay-gap snapshot resync failed: canonical session snapshot unavailable');
   }
-  resyncFromSnapshot(canonical);
+  const failed = params.finishedCheck !== undefined &&
+    inspectCanonicalSnapshotRunCompletion(canonical, params.finishedCheck).status === 'error';
+  resyncFromSnapshot(canonical, failed);
   if (connectionMode === 'android-standalone') syncAndroidSessionOverlay(canonical);
   setSessions((prev) => sortSessionsList(
     prev.some((s) => s.sessionId === sessionId)

@@ -294,8 +294,9 @@ export function createRunStreamEventProcessor(
     setStreamingDeltaSnapshot(buildDeltaSnapshot());
   };
 
-  const resyncFromSnapshot = (canonical: PersistentChatSession) => {
+  const resyncFromSnapshot = (canonical: PersistentChatSession, failed = false) => {
     if (ctx.myEpoch !== runEpochRef.current || deletedSessionIdsRef.current.has(ctx.sid)) return;
+    sawRunError ||= failed;
     pausePendingDelta();
     accText = '';
     accThinking = '';

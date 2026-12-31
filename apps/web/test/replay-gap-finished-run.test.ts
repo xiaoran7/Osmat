@@ -225,14 +225,14 @@ describe('HTTP 410 replay_gap finished run handling', () => {
     }
   });
 
-  it('completes streamProductRun and reconciles cleanly without error toast on finished replay_gap', async () => {
+  it.each([false, true])('reconciles a finished replay gap without an interruption toast (isError=%s)', async (isError) => {
     setActiveConnectionInfo({
       mode: 'server-hub',
       hubOrigin: 'http://127.0.0.1:4390',
       label: 'test-hub',
     });
     const initialUser = makeEntry('u1', null, 'user', 'hello');
-    const canonicalAssistant = makeEntry('a1', 'u1', 'assistant', 'final canonical answer');
+    const canonicalAssistant = { ...makeEntry('a1', 'u1', 'assistant', 'final canonical answer'), isError };
     let sessions = [makeSession([initialUser])];
     const sessionsRef = { current: sessions };
     const setSessions = vi.fn(
@@ -377,6 +377,7 @@ describe('HTTP 410 replay_gap finished run handling', () => {
             setSessions,
             pausePendingDelta: processor.pausePendingDelta,
             resyncFromSnapshot: processor.resyncFromSnapshot,
+            finishedCheck: info.finished ? { preRunEntryIds: new Set<string>(), userEntry: initialUser } : undefined,
             upsertApproval: vi.fn(),
             clearRunApproval: vi.fn(),
           });
@@ -420,7 +421,8 @@ describe('HTTP 410 replay_gap finished run handling', () => {
     });
 
     expect(reconciled.keepActiveState).toBe(false);
-    expect(lastOutcome).toBe('completed');
+    expect(lastOutcome).toBe(isError ? 'error' : 'completed');
+    expect(reconciled.sawRunError).toBe(isError);
     expect(pushToast).not.toHaveBeenCalled();
     expect(sessions[0]?.entries.map((e) => e.content)).toEqual(['hello', 'final canonical answer']);
   });

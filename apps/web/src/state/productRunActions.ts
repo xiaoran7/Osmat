@@ -410,6 +410,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
             sessionId: sid, runIds: [processor.getState().effectiveRunId, runId],
             myEpoch, runEpochRef, deletedSessionIdsRef, signal: abortCtrl.signal, setSessions,
             pausePendingDelta: processor.pausePendingDelta, resyncFromSnapshot: processor.resyncFromSnapshot,
+            finishedCheck: info.finished ? { preRunEntryIds, preRunActiveLeafId, userEntry, adoptedUserEntryId: processor.getState().adoptedUserEntryId } : undefined,
             approvalSnapshotRef, upsertApproval, clearRunApproval,
           });
           if (info.finished && myEpoch === runEpochRef.current && !abortCtrl.signal.aborted) sawTerminal = true;
@@ -588,10 +589,11 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
         sessionId: cleanId,
         modelId: curSession?.modelId || selectedModelId,
         signal: abortCtrl.signal,
-        onReplayGap: () => resyncSessionSnapshotOnReplayGap({
+        onReplayGap: info => resyncSessionSnapshotOnReplayGap({
           connectionMode, baseUrl: base, sessionId: cleanId, runIds: [live.runId], captureRunPage,
           myEpoch, runEpochRef, deletedSessionIdsRef, signal: abortCtrl.signal, setSessions,
           pausePendingDelta: processor.pausePendingDelta, resyncFromSnapshot: processor.resyncFromSnapshot,
+          finishedCheck: info.finished ? { preRunEntryIds: preReattachEntryIds, preRunActiveLeafId: preReattachActiveLeafId, adoptedUserEntryId: processor.getState().adoptedUserEntryId } : undefined,
           approvalSnapshotRef, upsertApproval, clearRunApproval,
         }),
         onEvent: (ev) => {

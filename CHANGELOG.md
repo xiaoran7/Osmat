@@ -153,6 +153,7 @@
 - 优化远端会话缓存字节统计：追加时核对整个旧前缀的事件引用，只估算新增内容，不重读旧消息体。即使首尾不变，中间事件替换、截断或快照压缩也会重新估算，保证 12 MiB 淘汰预算按实际内容计算。
 - 同步 Windows Gate-4 安全策略清单并加固未知进程身份 fail-closed 拦截：在 `@osmat/protocol` 新增 `Gate4_UnverifiedProcessIdentity` 阶段标识，将 `packages/mobile-bridge/src/windows-guard.ts` 与 Rust `win-driver`（`safety_gate_policy.rs`）统一至同一 24 项凭据库/安全界面黑名单（补齐 `lsass.exe` 与 11 项 Rust 独有条目）和 5 项 SelfSet 二进制清单（补齐 `osmat.exe`、`osmat-runner.exe`、`agenthub-runner.exe`），移除 `/v1/desktop/evaluate` 对空 `targetExe` 的 `chrome.exe` 默认回退，并新增 TS/Rust 策略一致性 Vitest 门禁与路由回归测试。
 - 修复远端增量折叠在收到 `host_lost` 事件时未重算回合失败态导致残留 `retrying: true` 的问题，并共享 `toCoreCandidate` 保留发现会话的 `provider`、`model` 与 `totalTokens`（同时纳入 `resolveIncrementalContextUsage` 缓存键），确保增量与回退路径的上下文用量与 `@xiaoran7/agenthub-remote-core` 一致。
+- 断线补读已结束的运行时，发送和重新接入都会按快照识别失败回复，避免误标成成功并继续发送队列。
 - 修复远端回执不明的引导消息（steer）在原回合结束后升级为新回合重试并获 200 受理时，本地控制态未同步导致立即点 "停止" 被拦的问题：在 `onResentAccepted` 与 `applyTurnStartFallback` 透传生效后的 `acquiredControl` 并在异常回滚分支保持 `acquireControl` / `expectedTurnId` 一致。
 - 修复 `fetchProductJson` 在缺失 `AbortSignal.any` 的旧版 Android WebView 中带取消信号请求直接失败的问题：将超时与调用方 `AbortSignal` 联动逻辑抽离至 `apps/web/src/lib/abortSignal.ts`（`createLinkedTimeoutAbort`），支持预取消信号透传与请求结束后定时器和监听器清理，并补充 Vitest 回归测试。
 - 修复 `@osmat/harness` 在模型输出触发 `stopReason === 'length'` 截断工具拦截（`truncated-tool-reject`）时漏发实时 `tool_start`/`tool_end` 事件的问题：将截断拦截逻辑抽离为同构辅助函数 `rejectTruncatedToolCalls` 并前置 `emitToolStart`，确保单工具与多工具截断回合均按调用顺序向 `/v1/runs/stream` SSE 与 ACP 客户端发送配对的阻塞态工具事件并保持历史节点 ID 对齐。
