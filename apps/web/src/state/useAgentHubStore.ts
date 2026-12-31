@@ -366,9 +366,14 @@ export function useAgentHubStore(params: {
       }
       const forceHello = opts?.forceHello === true;
       const needHelloIds = selectRunnersNeedingHello(nextRunners, helloTrackerRef.current, now, forceHello, pending);
-      if (needHelloIds.length > 0) {
-        void hydrateRunnerHello(needHelloIds, forceHello, pending || offline);
-      }
+      timersRef.current.cancel('local-preview-hello');
+      if (!needHelloIds.length) return;
+      if (pending) {
+        const epoch = helloEpochRef.current;
+        timersRef.current.schedule('local-preview-hello', () => {
+          if (epoch === helloEpochRef.current) hydrateRunnerHello(needHelloIds, forceHello, true);
+        }, 100);
+      } else hydrateRunnerHello(needHelloIds, forceHello, offline);
     }, () => setLoading(false), platformTenantScopeRef.current, opts?.forceLocalRefresh === true);
   }, [endpointKey, hydrateRunnerHello, pauseAuth, resetConnection, writeCache]);
 

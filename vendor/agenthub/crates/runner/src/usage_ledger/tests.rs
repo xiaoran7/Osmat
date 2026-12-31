@@ -1696,18 +1696,8 @@ fn digest_agg_session_latest_t_and_truncation_preserve_semantics() {
         FastMap, FxBuildHasher, SESSION_ROW_LIMIT, SessionAgg, finalize_session_rows,
     };
 
-    // Default latest_t is 0 (digest.rs) vs i64::MIN in new_cold (cold_rollup_digest.rs)
     let neg_rec = record(-1_000, "claude_code", "claude-opus-4-6", 100, 50);
-    let mut default_agg = SessionAgg {
-        id: "s-neg",
-        first: neg_rec.t,
-        ..SessionAgg::default()
-    };
-    default_agg.observe(&neg_rec, false);
-    assert_eq!(default_agg.latest_t, 0);
-    assert!(default_agg.model.is_empty());
-
-    let mut cold_agg = SessionAgg::new_cold("s-neg", neg_rec.t);
+    let mut cold_agg = SessionAgg::new("s-neg", neg_rec.t);
     cold_agg.observe(&neg_rec, false);
     assert_eq!(cold_agg.latest_t, -1_000);
     assert_eq!(cold_agg.model, "claude-opus-4-6");
@@ -1729,11 +1719,7 @@ fn digest_agg_session_latest_t_and_truncation_preserve_semantics() {
     for r in &recs {
         sessions
             .entry(r.session.as_ref())
-            .or_insert_with(|| SessionAgg {
-                id: r.session.as_ref(),
-                first: r.t,
-                ..SessionAgg::default()
-            })
+            .or_insert_with(|| SessionAgg::new(r.session.as_ref(), r.t))
             .observe(r, false);
     }
     let rows = finalize_session_rows(sessions);
@@ -1744,6 +1730,86 @@ fn digest_agg_session_latest_t_and_truncation_preserve_semantics() {
             "expected newest-first then id-asc ordering"
         );
     }
+}
+
+#[test]
+fn hot_only_digest_preserves_totals_recent_limit_and_precomputed_heat() {
+    let now = chrono::Local::now().timestamp_millis();
+    let hour = 3_600_000i64;
+    let day = 86_400_000i64;
+
+    let mut failed_recovered = record(now - 2 * hour, "claude_code", "claude-opus-4-6", 0, 0);
+    failed_recovered.session = intern("sess-hot-1");
+    failed_recovered.error = Some(intern("rate_limit"));
+    failed_recovered.recovered = true;
+
+    let mut retried_ok = record(
+        now - 2 * hour + 30_000,
+        "claude_code",
+        "claude-opus-4-6",
+        1200,
+        400,
+    );
+    retried_ok.session = intern("sess-hot-1");
+    retried_ok.retried = true;
+    retried_ok.cost = 0.034;
+
+    let mut unrecovered_err = record(now - 3 * day, "codex", "gpt-5", 0, 0);
+    unrecovered_err.session = intern("sess-hot-2");
+    unrecovered_err.error = Some(intern("timeout"));
+
+    let mut older_ok = record(now - 15 * day, "codex", "gpt-5", 800, 200);
+    older_ok.session = intern("sess-hot-2");
+    older_ok.cost = 0.012;
+
+    let mut pre_epoch = record(-5_000, "claude_code", "claude-sonnet-4-6", 300, 100);
+    pre_epoch.session = intern("sess-pre-epoch");
+    pre_epoch.cost = 0.005;
+
+    let records = vec![
+        retried_ok,
+        failed_recovered,
+        unrecovered_err,
+        older_ok,
+        pre_epoch,
+    ];
+
+    let week = digest(&records, Period::Days(7), 2);
+    assert_eq!(week.calls, 3);
+    assert_eq!(week.tokens, 1600);
+    assert_eq!(week.retried, 1);
+    assert_eq!(week.recovered, 1);
+    assert_eq!(week.errors, 1);
+    assert_eq!(week.sessions, 2);
+    assert_eq!(week.recent.len(), 2);
+    assert_eq!(week.recent[0].t, records[0].t);
+    assert_eq!(week.recent[1].t, records[1].t);
+
+    let all_digest = digest(&records, Period::All, 0);
+    assert_eq!(all_digest.calls, 5);
+    assert_eq!(all_digest.tokens, 3000);
+    assert!(all_digest.recent.is_empty());
+    let pre_row = all_digest
+        .session_rows
+        .iter()
+        .find(|row| row.id == "sess-pre-epoch")
+        .expect("pre-epoch session row present");
+    assert_eq!(pre_row.model, "claude-sonnet-4-6");
+    assert_eq!(pre_row.context, 300);
+    assert_eq!((pre_row.first, pre_row.last), (-5_000, -5_000));
+
+    // Precomputed heatmap is passed through unchanged without recomputation.
+    let sentinel = vec![DayPoint {
+        date: "2026-01-01".to_string(),
+        calls: 42,
+        tokens: 999,
+        cost: 1.23,
+        errors: 1,
+    }];
+    let with_precomputed = digest::digest_with_heat(&records, Period::Today, 3, Some(sentinel));
+    assert_eq!(with_precomputed.heat.len(), 1);
+    assert_eq!(with_precomputed.heat[0].date, "2026-01-01");
+    assert_eq!(with_precomputed.heat[0].calls, 42);
 }
 
 mod cold_gateway;

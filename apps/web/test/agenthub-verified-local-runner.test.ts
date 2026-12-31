@@ -200,6 +200,7 @@ import { CdsSelect, type CdsSelectOption } from '../src/components/CdsSelect';
 import { SidebarAgentHubPanel } from '../src/components/SidebarAgentHubPanel';
 import { SidebarSessionRow } from '../src/components/SidebarSessionRow';
 import { conversationSelectionKey, type Conversation } from '../src/lib/conversationList';
+import { fetchRemoteRunnerHello } from '../src/lib/agenthubRemoteClient';
 import { useAgentHubStore } from '../src/state/useAgentHubStore';
 import { useSidebarStoreSlice } from '../src/state/sidebarStoreSlice';
 
@@ -335,7 +336,31 @@ describe('useAgentHubStore verifiedLocalRunnerId producer & sidebar integration'
   afterEach(() => {
     reactHarness.reset();
     snapshotQueue.handler = null;
+    vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it.each([false, true])('coalesces a fast local preview but hydrates it when the gateway stalls: slow=%s', async (slow) => {
+    vi.useFakeTimers();
+    setupBrowserGlobals('http://127.0.0.1:3430/');
+    vi.mocked(fetchRemoteRunnerHello).mockClear();
+    const runner = makeRunner({ id: 'local-1', localDirect: true, hasFullDiscovery: false });
+    const snapshot = { configured: true, cursor: 1, runners: [runner], sessions: [] };
+    const gateway = Promise.withResolvers<RemoteSessionsSnapshot>();
+    snapshotQueue.handler = async localOnly => localOnly ? { ...snapshot, gateway: { state: 'pending' } } : gateway.promise;
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      native: { sessions: [], selectSession: vi.fn() },
+      agentHubBaseUrl: 'http://127.0.0.1:3430', onToast: vi.fn(),
+    }));
+    await flushMicrotasks();
+    expect(mounted.get().runners[0]?.id).toBe(runner.id);
+    if (slow) await vi.advanceTimersByTimeAsync(200);
+    expect(fetchRemoteRunnerHello).toHaveBeenCalledTimes(slow ? 1 : 0);
+    if (slow) expect(fetchRemoteRunnerHello).toHaveBeenCalledWith(runner.id, expect.anything(), true);
+    gateway.resolve(snapshot);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(fetchRemoteRunnerHello).toHaveBeenCalledTimes(slow ? 2 : 1);
+    expect(fetchRemoteRunnerHello).toHaveBeenLastCalledWith(runner.id, expect.anything(), false);
   });
 
   it('produces verifiedLocalRunnerId on complete local snapshot, merges sidebar native+mirrored sessions, and invalidates on scope switch', async () => {

@@ -67,6 +67,23 @@ impl PluginManager {
             }
         }
 
+        let mut live_meta: HashMap<String, runtime::PluginMetadataSnapshot> = if probe_live {
+            let live_targets: Vec<InstalledPluginRecord> = state
+                .installed
+                .values()
+                .filter(|rec| rec.enabled && is_valid_plugin_category(&rec.manifest.category))
+                .cloned()
+                .collect();
+            let snapshots = query_plugins_metadata_batch(&live_targets);
+            live_targets
+                .into_iter()
+                .zip(snapshots)
+                .map(|(rec, snap)| (rec.id, snap))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
         for (id, rec) in state.installed {
             if !is_valid_plugin_category(&rec.manifest.category) {
                 by_id.remove(&id);
@@ -74,7 +91,7 @@ impl PluginManager {
             }
             let meta = if rec.enabled {
                 if probe_live {
-                    Some(query_plugin_metadata(&rec))
+                    live_meta.remove(&id)
                 } else {
                     cached_plugin_metadata(&rec)
                 }
