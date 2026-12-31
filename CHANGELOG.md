@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `POST /v1/runs/stream` 将未包装的 `baseWorkspace` 传给 `createServerHostToolHandlers` 导致协作模式下 `termux_exec`（`builtin-shell`）绕过 `ArbiterWorkspaceOps.runGuardedShell` 路径锁、锁内预检与变更台账记录的问题，改为传入 `guardedWorkspace` 并移除未使用的 `effectiveWorkspace` 变量，补充 `scoped_shared` 回归测试。
 - Windows 工作台最小化时隐藏 WebView2 渲染面并请求低内存模式，还原时恢复显示和正常内存目标。关窗到托盘仍销毁 WebView2，内置 Hub 和 Runner 保持在线。仅桌面托管的 Hub 启用 V8 省内存参数，嵌入式 Runner 在 Windows 构建时合入分段堆清单。桌面自检新增关窗后宿主私有内存 `postReleaseTrayPrivateMb`。
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。
