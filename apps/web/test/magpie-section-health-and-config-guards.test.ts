@@ -359,6 +359,7 @@ describe('Magpie section health and empty-config guards', () => {
     const quotaOnly = getMagpieSectionAvailabilities({
       config: makeConfig(),
       dashboard: makeDashboard({
+        probedAt: '',
         hello: null,
         statusline: null,
         limit: null,

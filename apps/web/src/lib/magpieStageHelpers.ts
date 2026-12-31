@@ -113,11 +113,18 @@ export function deriveMagpieHealthStatus(input: MagpieHealthInput): MagpieHealth
 }
 
 function hasDashboardTelemetry(dashboard: MagpieDashboardSnapshot): boolean {
+  const hasProbedAt =
+    typeof dashboard.probedAt === 'string'
+      ? dashboard.probedAt.trim().length > 0
+      : typeof dashboard.probedAt === 'number' && Number.isFinite(dashboard.probedAt);
+  if (dashboard.ok === false || !hasProbedAt) return false;
   return Boolean(
     dashboard.statusline != null ||
     dashboard.usage != null ||
     dashboard.concurrency != null ||
     dashboard.limit != null ||
+    dashboard.quotas != null ||
+    (dashboard.degradedEndpoints?.length ?? 0) > 0 ||
     (dashboard.accounts?.length ?? 0) > 0 ||
     (dashboard.recentRequests?.length ?? 0) > 0 ||
     (dashboard.trace?.length ?? 0) > 0 ||
@@ -190,7 +197,7 @@ export function isMagpieAccountsHealthy(
   dashboard: MagpieDashboardSnapshot | null,
   degradedSet: ReadonlySet<string>,
 ): boolean {
-  if (!dashboard || degradedSet.has('accounts')) return false;
+  if (!dashboard || dashboard.ok === false || degradedSet.has('accounts')) return false;
   return hasDashboardTelemetry(dashboard);
 }
 

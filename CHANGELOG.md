@@ -11,6 +11,7 @@
 - 修复通知设置页清空 ntfy 订阅频道（Topic）后开启推送开关时误回退已保存 Topic、提交未保存服务器/令牌草稿并将输入框回弹为旧值的问题：`SettingsNotificationsPanel` 的 `onToggleEnabled(true)` 改为直接校验 `ntfyTopicDraft.trim()`，并补充回归单元测试。
 - 修复设置页在输入/清空搜索或按返回键切换后残留旧子视图目标（`pluginSubTarget`、`connSubTarget`、`chatSubTarget`），导致清空搜索时重新打开已退出子页面的问题，同时保留外部深链、平台登录与插件配置跳转行为。
 - 修复 `MagpieTelemetrySheet` 在矮屏与窄屏下的布局溢出、MCP 行挤压、触控热区偏小、焦点框裁切及键盘漫游标签未自动滚入视野的问题：将 `.mp-tabpanel-locked` 高度收敛为 `min(430px, 58vh)`（保留 `.is-inline` 自然高度），在 `MagpieMcpServerList` 统一为 `sheet`/`stage` 变体使用 `.mp-mcp-actions` 并允许 `.mp-mcp-row` 折行与 700px 以下全宽堆叠，在 `@media (pointer: coarse), (max-width: 700px)` 下将 `.mp-unread-summary` 及抽屉操作按钮热区提升至 `44px`，为 `.mp-tab-btn` 与 `.mp-unread-summary` 增加内缩 `:focus-visible` 焦点环，并在 `handleTabKeyDown` 切换标签时同步调用 `scrollIntoView({ block: 'nearest', inline: 'nearest' })`。
+- 修复 Magpie 仪表盘状态推导中已同步零项快照在标量接口降级时被误判为未同步（`--`）以及失败快照（`dashboard.ok === false`）携带非空标量时误报健康零计数的问题：`hasDashboardTelemetry` 显式排除失败与未探测（空 `probedAt`）的合成配额占位快照并在已同步快照中纳入 `quotas` 与 `degradedEndpoints` 信号，`isMagpieAccountsHealthy` 补齐 `dashboard.ok === false` 守卫，保留合成配额占位与旧版仅 `hello` 快照的 `unsynced` 契约并补充回归单测。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
