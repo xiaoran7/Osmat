@@ -21,7 +21,7 @@ import type { DEVICES_TERMINAL_MESSAGES_ZH } from './devicesTerminalMessages';
 import type { MAGPIE_MESSAGES_ZH } from './magpieMessages';
 import type { MODAL_MESSAGES_ZH } from './modalMessages';
 import {
-  emitCatalogChange,
+  ensureCoreLocaleMessages,
   enCatalog,
   getCatalogVersion,
   loadedCoreLocales,
@@ -32,7 +32,7 @@ import {
 } from './messageCatalogStore';
 
 export type { OsmatLocale };
-export { registerMessageCatalogSlice };
+export { ensureCoreLocaleMessages, registerMessageCatalogSlice };
 
 export type MessageCatalog = typeof CORE_MESSAGES_ZH &
   typeof MODAL_MESSAGES_ZH &
@@ -47,32 +47,6 @@ export const MESSAGES: { readonly zh: MessageCatalog; readonly en: MessageCatalo
   zh: zhCatalog as unknown as MessageCatalog,
   en: enCatalog as unknown as MessageCatalog,
 };
-
-const inFlightCoreLoads = new Map<OsmatLocale, Promise<void>>();
-
-export function ensureCoreLocaleMessages(locale: OsmatLocale): Promise<void> {
-  if (loadedCoreLocales.has(locale)) return Promise.resolve();
-  const existing = inFlightCoreLoads.get(locale);
-  if (existing) return existing;
-  const loadPromise = (
-    locale === 'en'
-      ? import('./coreMessagesEn').then((mod) => {
-          Object.assign(enCatalog, mod.CORE_MESSAGES_EN);
-        })
-      : import('./coreMessagesZh').then((mod) => {
-          Object.assign(zhCatalog, mod.CORE_MESSAGES_ZH);
-        })
-  ).then(() => {
-    loadedCoreLocales.add(locale);
-    inFlightCoreLoads.delete(locale);
-    emitCatalogChange();
-  }).catch((err) => {
-    inFlightCoreLoads.delete(locale);
-    throw err;
-  });
-  inFlightCoreLoads.set(locale, loadPromise);
-  return loadPromise;
-}
 
 export function getMessages(locale: OsmatLocale): MessageCatalog {
   return MESSAGES[locale];
