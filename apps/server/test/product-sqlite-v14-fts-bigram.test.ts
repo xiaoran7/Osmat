@@ -417,4 +417,118 @@ describe('SQLite v14 contentless bigram FTS5 & fast LIKE filtering', () => {
       ['s_dotted_i', 'e_dotted_i'],
     ]);
   });
+
+  it('keeps fast-path multi-phrase parity, bigram-collision fallback across offsets, orphan fallback, and workspace/role filtered CJK phrase search', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-v14-phrase-fastpath-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+
+    const engine = new ProductSqliteEngine(dataDir, { debounceMs: 0 });
+    cleanups.push(async () => { engine.close(); });
+
+    const withMeta = (
+      sessionId: string,
+      title: string,
+      updatedAt: string,
+      workspacePath: string,
+      entries: Array<{ id: string; content: string; kind?: 'user' | 'assistant' }>,
+    ) => ({
+      ...makeSession(sessionId, title, updatedAt),
+      workspacePath,
+      entries: entries.map((e, idx) => ({
+        id: e.id,
+        parentId: idx === 0 ? null : entries[idx - 1]!.id,
+        timestamp: updatedAt,
+        kind: e.kind ?? ('user' as const),
+        harnessMode: 'pi-sovereign' as const,
+        content: e.content,
+      })),
+    });
+
+    engine.scheduleCreateSession(withMeta('s_fp_1', '常规标题', '2026-12-28T00:00:01Z', '/ws/a', [
+      { id: 'e_fp_1', content: '这里完成性能优化与数据库检索落地', kind: 'user' },
+    ]));
+    engine.scheduleCreateSession(withMeta('s_fp_2', '性能优化与数据库检索专题', '2026-12-28T00:00:02Z', '/ws/b', [
+      { id: 'e_fp_2', content: '普通正文', kind: 'assistant' },
+    ]));
+    engine.scheduleCreateSession(withMeta('s_fp_collision', '双字碰撞会话', '2026-12-28T00:00:03Z', '/ws/a', [
+      { id: 'e_fp_c_ok', content: '较早条目包含数据库检索与性能优化', kind: 'user' },
+      { id: 'e_fp_c_bad', content: '最新条目仅含据库与数据以及能优与性优', kind: 'assistant' },
+    ]));
+    engine.scheduleCreateSession(withMeta('s_fp_only_collision', '据库与数据 标题碰撞', '2026-12-28T00:00:04Z', '/ws/a', [
+      { id: 'e_fp_only_bad', content: '仅有据库与数据，不含连续短语', kind: 'user' },
+    ]));
+    engine.scheduleCreateSession(withMeta('s_fp_3', '最新精确命中', '2026-12-28T00:00:05Z', '/ws/a', [
+      { id: 'e_fp_3_u', content: '用户提问关于数据库检索与性能优化', kind: 'user' },
+      { id: 'e_fp_3_a', content: '助手回复关于数据库检索与性能优化', kind: 'assistant' },
+    ]));
+    engine.scheduleCreateSession(withMeta('s_fp_orphan', '孤立短语回退标题', '2026-12-28T00:00:06Z', '/ws/a', [
+      { id: 'e_fp_orphan', content: '独家孤立短语验证与多短语测试', kind: 'user' },
+    ]));
+    engine.flushSync();
+
+    // Multi-phrase fast-path parity (all top rows match both phrases, no collision)
+    expect(engine.searchSessions('性能优化 数据库检索', 2, 0).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['s_fp_3', 'e_fp_3_a'],
+      ['s_fp_collision', 'e_fp_c_ok'],
+    ]);
+    expect(engine.searchSessions('性能优化 数据库检索', 2, 1).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['s_fp_collision', 'e_fp_c_ok'],
+      ['s_fp_2', undefined],
+    ]);
+
+    // Bigram-collision fallback on page 1 (s_fp_only_collision rejected, s_fp_collision picks earlier exact entry)
+    expect(engine.searchSessions('数据库', 2, 0).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['s_fp_3', 'e_fp_3_a'],
+      ['s_fp_collision', 'e_fp_c_ok'],
+    ]);
+    // Bigram-collision fallback with offset > 0 (s_fp_only_collision in skipped prefix must not shift offset)
+    expect(engine.searchSessions('数据库', 2, 1).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['s_fp_collision', 'e_fp_c_ok'],
+      ['s_fp_2', undefined],
+    ]);
+    expect(engine.searchSessions('数据库', 2, 2).map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['s_fp_2', undefined],
+      ['s_fp_1', 'e_fp_1'],
+    ]);
+
+    // Orphan rowid fallback preserved under fast-path multi-phrase search
+    const { db } = engine as unknown as InternalSqlite;
+    (db as unknown as { prepare: (s: string) => { run: (...a: unknown[]) => void } })
+      .prepare("DELETE FROM session_entries WHERE session_id = 's_fp_orphan'")
+      .run();
+    const orphanMulti = engine.searchSessions('独家孤立短语 多短语测试', 5, 0);
+    expect(orphanMulti).toHaveLength(1);
+    expect(orphanMulti[0]).toMatchObject({
+      sessionId: 's_fp_orphan',
+      title: '孤立短语回退标题',
+      snippet: '孤立短语回退标题',
+    });
+    expect(orphanMulti[0]!.entryId).toBeUndefined();
+
+    // Filtered CJK phrase search with workspacePath and role (rejects excluded workspace, wrong role, and collisions)
+    const wsOnly = engine.searchSessions('数据库', 10, 0, { workspacePath: '/ws/a', hitsPerSession: 3 });
+    expect(wsOnly.map((h) => [h.sessionId, h.entryId, h.matchCount])).toEqual([
+      ['s_fp_3', 'e_fp_3_a', 2],
+      ['s_fp_collision', 'e_fp_c_ok', 1],
+      ['s_fp_1', 'e_fp_1', 1],
+    ]);
+    const wsAndRole = engine.searchSessions('数据库', 10, 0, {
+      workspacePath: '/ws/a',
+      role: 'user',
+      hitsPerSession: 3,
+    });
+    expect(wsAndRole.map((h) => [h.sessionId, h.entryId, h.role])).toEqual([
+      ['s_fp_3', 'e_fp_3_u', 'user'],
+      ['s_fp_collision', 'e_fp_c_ok', 'user'],
+      ['s_fp_1', 'e_fp_1', 'user'],
+    ]);
+    const wsAssistant = engine.searchSessions('数据库', 10, 0, {
+      workspacePath: '/ws/a',
+      role: 'assistant',
+    });
+    expect(wsAssistant.map((h) => [h.sessionId, h.entryId])).toEqual([
+      ['s_fp_3', 'e_fp_3_a'],
+    ]);
+  });
 });
