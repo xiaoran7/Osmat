@@ -437,14 +437,14 @@ export class AcpSessionStore {
       UPDATE acp_sessions
       SET title = ?, model_id = ?, harness_mode = ?, cancelled = ?,
           updated_at = ?, last_accessed_at = ?, history_count = ?
-      WHERE session_id = ?
+      WHERE session_id = ? AND history_count = ?
     `);
     this.stmtInsertEntry = this.db.prepare(`
-      INSERT OR REPLACE INTO acp_session_entries (session_id, seq, entry_id, entry_json)
+      INSERT INTO acp_session_entries (session_id, seq, entry_id, entry_json)
       VALUES (?, ?, ?, ?)
     `);
     this.stmtInsertHistory = this.db.prepare(`
-      INSERT OR REPLACE INTO acp_session_history (session_id, seq, item_id, item_json)
+      INSERT INTO acp_session_history (session_id, seq, item_id, item_json)
       VALUES (?, ?, ?, ?)
     `);
     this.stmtUpdateStatus = this.db.prepare(`
@@ -510,11 +510,15 @@ export class AcpSessionStore {
     };
   }
 
+  hasNewerHistory(sessionId: string, cachedCount: number): boolean {
+    return !this.closed && Number(this.stmtGetSession.get(sessionId)?.history_count) > cachedCount;
+  }
+
   commitTurn(input: AcpCommitTurnInput): void {
     if (this.closed) return;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.stmtUpdateTurnMeta.run(
+      const result = this.stmtUpdateTurnMeta.run(
         input.title,
         input.modelId,
         input.harnessMode,
@@ -523,7 +527,9 @@ export class AcpSessionStore {
         input.lastAccessedAt,
         input.historyCount,
         input.sessionId,
+        input.historySeqStart,
       );
+      if (!result.changes) throw new Error('ACP session changed during this turn. Reload the session and retry.');
       for (let i = 0; i < input.newEntries.length; i += 1) {
         const entry = input.newEntries[i]!;
         this.stmtInsertEntry.run(

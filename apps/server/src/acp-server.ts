@@ -190,7 +190,11 @@ export class OsmatAcpServer {
 
   private resolveOrLoadSession(rawSessionId: string): { sessionId: string; session: AcpSessionState } | undefined {
     const cached = resolveAcpSession(this.sessions, rawSessionId);
-    if (cached) {
+    if (cached && !this.activeAborts.has(cached.sessionId) &&
+        this.sessionStore?.hasNewerHistory(cached.sessionId, cached.session.history.length)) {
+      this.sessions.delete(cached.sessionId);
+      this.promptCache.invalidate(cached.sessionId);
+    } else if (cached) {
       this.touchCachedSession(cached.sessionId, cached.session);
       this.sessionStore?.touchSession(cached.sessionId, new Date().toISOString());
       return cached;

@@ -268,6 +268,43 @@ describe('OsmatAcpServer SQLite persistence, LRU cache, and transactional error 
     expect((reloadedExisting.result as { items: unknown[] }).items).toHaveLength(prevHistoryLen);
   });
 
+  it('continues from the latest persisted turn when another ACP instance has appended to a cached session', async () => {
+    const { dataDir, wsDir } = await makeTempDirs();
+    const streamTurn: WireStreamFn = async req => ({
+      ok: true, protocolUsed: 'openai-responses', text: 'answer', thinking: '', resolvedModel: req.model.id,
+      resolvedProvider: 'openai', ttftMs: 1, stopReason: 'end_turn', toolCalls: [],
+      usage: { inputTokens: 5, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    });
+    const a = new OsmatAcpServer(DEFAULT_DIY_PROFILE, { dataDir, streamTurn });
+    const b = new OsmatAcpServer(DEFAULT_DIY_PROFILE, { dataDir, streamTurn });
+    cleanups.push(() => a.dispose(), () => b.dispose());
+    const { sessionId } = parseLast(await a.handleRpcLine(rpc(1, 'session/new', { cwd: wsDir }))).result as { sessionId: string };
+    const send = async (client: OsmatAcpServer, prompt: string) => {
+      const response = parseLast(await client.handleRpcLine(rpc(2, 'session/prompt', { sessionId, prompt })));
+      expect(response.result).toMatchObject({ stopReason: 'end_turn' });
+    };
+    await send(a, 'first');
+    await b.handleRpcLine(rpc(3, 'session/load', { sessionId }));
+    await send(a, 'second');
+    await send(b, 'third');
+
+    const reader = new AcpSessionStore(dataDir);
+    try {
+      const snapshot = reader.loadSession(sessionId)!;
+      expect(() => reader.commitTurn({
+        ...snapshot, title: 'Stale title', historyCount: 4,
+        entrySeqStart: 2, newEntries: snapshot.entries.slice(0, 2),
+        historySeqStart: 2, newHistoryItems: snapshot.history.slice(0, 2),
+      })).toThrow(/session changed/i);
+      const saved = reader.loadSession(sessionId)!;
+      expect(saved.title).toBe(snapshot.title);
+      expect(saved.history.map(item => item.content)).toEqual(['first', 'answer', 'second', 'answer', 'third', 'answer']);
+      expect(saved.entries.filter(e => e.kind === 'user').map(e => e.content)).toEqual(['first', 'second', 'third']);
+    } finally {
+      reader.close();
+    }
+  });
+
   it('does not commit a failed write twice or expose a phantom reply on retry', async () => {
     const { dataDir, wsDir } = await makeTempDirs();
     const acp = new OsmatAcpServer(DEFAULT_DIY_PROFILE, {
