@@ -625,12 +625,18 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
       if (signal?.aborted || gateOutcome === 'aborted') break;
       if (gateOutcome === 'skip') continue;
 
-      const preHookOutcome = await hooks.onPreToolUse(
-        call, deferredPostToolNotes, emitToolExchange,
-        (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),
-      );
-      if (preHookOutcome === 'aborted' || signal?.aborted) break;
-      if (preHookOutcome === 'blocked') continue;
+      const emitPreHookEnd = (c: WireToolCall, st: 'completed' | 'blocked' | 'failed', isErr: boolean, msg: string) =>
+        emitToolEnd(turn, c, st, isErr, msg, toolStartMs);
+      const preHookOutcome = await hooks.onPreToolUse(call, deferredPostToolNotes, emitToolExchange, emitPreHookEnd);
+      if (preHookOutcome === 'aborted') break;
+      if (preHookOutcome === 'blocked') {
+        if (signal?.aborted) break;
+        continue;
+      }
+      if (signal?.aborted) {
+        settleAbortedToolCall({ call, emitToolExchange, emitToolEnd: emitPreHookEnd });
+        break;
+      }
 
       lastExecutedTool = null;
       let pauseForApproval: { code: string; reason: string } | undefined;
