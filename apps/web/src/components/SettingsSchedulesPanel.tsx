@@ -21,15 +21,19 @@ import {
 
 const DEFAULT_SCHEDULE: Record<ScheduleKind, string> = { cron: '0 9 * * *', every: '1h', at: '' };
 
-/** `datetime-local` has no offset; the browser's zone is the one the user typed in. */
-export function toScheduleValue(kind: ScheduleKind, value: string): string {
-  return kind === 'at' && value ? new Date(value).toISOString() : value.trim();
+function localMinute(date: Date): string {
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+}
+
+/** Reject local times that Date normalizes across a daylight saving gap. */
+export function toScheduleValue(kind: ScheduleKind, value: string): string | null {
+  if (kind !== 'at') return value.trim();
+  const date = new Date(value);
+  return Number.isFinite(date.getTime()) && localMinute(date) === value ? date.toISOString() : null;
 }
 
 function toFormValue(task: ScheduledTask): string {
-  if (task.kind !== 'at') return task.schedule;
-  const date = new Date(task.schedule);
-  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
+  return task.kind === 'at' ? localMinute(new Date(task.schedule)) : task.schedule;
 }
 
 export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
@@ -153,7 +157,12 @@ export function SettingsSchedulesPanel({ store, onBack, onOpenSession }: {
     if (!editing) return;
     // The form drops seconds from one-time tasks, so an untouched time is not sent back.
     const timingUnchanged = editing !== 'new' && kind === editing.kind && schedule === toFormValue(editing);
-    const fields = { name, prompt, modelId, ...(timingUnchanged ? {} : { kind, schedule: toScheduleValue(kind, schedule) }) };
+    const timeValue = toScheduleValue(kind, schedule);
+    if (timeValue === null) {
+      setFormError(isEn ? 'This local time does not exist. Choose a different time.' : '该时间在当前时区不存在，请选择其他时间。');
+      return;
+    }
+    const fields = { name, prompt, modelId, ...(timingUnchanged ? {} : { kind, schedule: timeValue }) };
     // A one-time task switches itself off after running; giving it a new time means running it again.
     const alreadyRan = editing !== 'new' && editing.kind === 'at' && Date.parse(editing.schedule) <= Date.now();
     const error = editing === 'new'

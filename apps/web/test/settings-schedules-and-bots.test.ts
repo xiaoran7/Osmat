@@ -98,7 +98,7 @@ vi.mock('react', async (importOriginal) => {
   };
 });
 
-import { SettingsSchedulesPanel } from '../src/components/SettingsSchedulesPanel';
+import { SettingsSchedulesPanel, toScheduleValue } from '../src/components/SettingsSchedulesPanel';
 import { SettingsBotsPanel } from '../src/components/SettingsBotsPanel';
 import { InlineErrorBanner, ModalDialog } from '../src/components/Primitives';
 import type { OsmatProductStore } from '../src/types/product';
@@ -303,6 +303,20 @@ afterEach(() => {
   globalThis.fetch = origFetch;
   Object.defineProperty(globalThis, 'window', { configurable: true, value: origWindow });
   Object.defineProperty(globalThis, 'document', { configurable: true, value: origDocument });
+});
+
+it('rejects a nonexistent local time during the spring clock change', () => {
+  vi.stubEnv('TZ', 'America/New_York');
+  try {
+    expect(toScheduleValue('at', '2027-03-14T01:30')).toBe('2027-03-14T06:30:00.000Z');
+    expect(toScheduleValue('at', '2027-03-14T02:30')).toBeNull();
+    expect(toScheduleValue('at', '2027-03-14T03:30')).toBe('2027-03-14T07:30:00.000Z');
+    expect(toScheduleValue('at', '2027-02-30T08:00')).toBeNull();
+    expect(toScheduleValue('at', 'invalid')).toBeNull();
+    expect(toScheduleValue('cron', ' 30 2 * * * ')).toBe('30 2 * * *');
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });
 
 describe('SettingsSchedulesPanel', () => {
