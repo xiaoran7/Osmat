@@ -29,6 +29,10 @@ export interface ComposerVariableFillPopoverProps {
   onClose: () => void;
 }
 
+function initialVariableValues(variables: PromptVariableDescriptor[]): Record<string, string> {
+  return Object.fromEntries(variables.map(({ name, defaultValue }) => [name, defaultValue ?? '']));
+}
+
 export function ComposerVariableFillPopover({
   request,
   isEn,
@@ -39,20 +43,10 @@ export function ComposerVariableFillPopover({
   const baseId = useId().replace(/:/g, '');
   const localImeGuard = useImeCompositionGuard({ scopeKey: `var-fill:${request.title}` });
   const firstInputRef = useRef<HTMLInputElement | null>(null);
-  const [values, setValues] = useState<Record<string, string>>(() => {
-    const initial: Record<string, string> = {};
-    for (const v of request.variables) {
-      initial[v.name] = v.defaultValue ?? '';
-    }
-    return initial;
-  });
+  const [values, setValues] = useState(() => initialVariableValues(request.variables));
 
   useEffect(() => {
-    const initial: Record<string, string> = {};
-    for (const v of request.variables) {
-      initial[v.name] = v.defaultValue ?? '';
-    }
-    setValues(initial);
+    setValues(initialVariableValues(request.variables));
     if (canAutoFocusInput()) window.requestAnimationFrame(() => firstInputRef.current?.focus());
   }, [request]);
 

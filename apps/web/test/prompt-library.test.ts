@@ -113,6 +113,24 @@ describe('client-synced prompt library store and popover UI', () => {
     ]);
   });
 
+  it('fills a __proto__ variable in both the input and the prompt preview', () => {
+    const html = renderToStaticMarkup(
+      createElement(ComposerVariableFillPopover, {
+        request: {
+          title: 'Example',
+          template: 'Value: {{__proto__=default}}',
+          variables: [{ name: '__proto__', defaultValue: 'default' }],
+          mode: 'insert',
+        },
+        isEn: true,
+        onConfirm: () => {},
+        onClose: () => {},
+      }),
+    );
+    expect(html).toContain('value="default"');
+    expect(html).toContain('Value: default');
+  });
+
   it('renders bilingual ComposerPromptPicker and ComposerVariableFillPopover without portals', () => {
     const pickerHtmlZh = renderToStaticMarkup(
       createElement(ComposerPromptPicker, {

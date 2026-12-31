@@ -119,13 +119,24 @@ export function substitutePromptVariables(
   template: string,
   values: Readonly<Record<string, string | undefined>>,
 ): string {
+  return substituteTemplate(template, values);
+}
+
+function substituteTemplate(
+  template: string,
+  values: Readonly<Record<string, string | undefined>>,
+  slashArguments?: string,
+): string {
   const descriptors = extractPromptVariables(template);
+  // Slash templates with argument slots share the first default across all occurrences.
+  const shareDefaults = slashArguments !== undefined && template.includes('$ARGUMENTS');
   const fallbackDefaults = new Map<string, string>();
   for (const desc of descriptors) {
     if (desc.defaultValue !== undefined) fallbackDefaults.set(desc.name, desc.defaultValue);
   }
 
   const out: string[] = [];
+  let usedArguments = false;
   let i = 0;
 
   while (i < template.length) {
@@ -154,13 +165,17 @@ export function substitutePromptVariables(
     }
 
     if (token) {
-      const provided = values[token.name];
-      const replacement =
-        provided !== undefined
-          ? provided
-          : token.defaultValue ?? fallbackDefaults.get(token.name) ?? '';
-      out.push(replacement);
+      const provided = Object.hasOwn(values, token.name) ? values[token.name] : undefined;
+      const localDefault = shareDefaults ? undefined : token.defaultValue;
+      out.push(provided ?? localDefault ?? fallbackDefaults.get(token.name) ?? '');
       i = token.endIndex;
+      continue;
+    }
+
+    if (ch === '$' && slashArguments !== undefined && template.startsWith('$ARGUMENTS', i)) {
+      out.push(slashArguments);
+      usedArguments = true;
+      i += '$ARGUMENTS'.length;
       continue;
     }
 
@@ -168,7 +183,9 @@ export function substitutePromptVariables(
     i += 1;
   }
 
-  return out.join('');
+  const expanded = out.join('');
+  if (usedArguments) return expanded.trim();
+  return slashArguments ? `${expanded}\n\n${slashArguments}` : expanded;
 }
 
 /**
@@ -180,23 +197,5 @@ export function substituteSlashCommandTemplate(
   values: Readonly<Record<string, string | undefined>>,
   rawArguments: string,
 ): string {
-  const trimmedBody = body.trim();
-  const args = rawArguments.trim();
-  if (trimmedBody.includes('$ARGUMENTS')) {
-    const descriptors = extractPromptVariables(trimmedBody);
-    const resolvedValues: Record<string, string | undefined> = { ...values };
-    for (const desc of descriptors) {
-      if (resolvedValues[desc.name] === undefined && desc.defaultValue !== undefined) {
-        resolvedValues[desc.name] = desc.defaultValue;
-      }
-    }
-    return trimmedBody
-      .split('$ARGUMENTS')
-      .map((segment) => substitutePromptVariables(segment, resolvedValues))
-      .join(args)
-      .trim();
-  }
-  const substituted = substitutePromptVariables(trimmedBody, values);
-  if (!args) return substituted;
-  return `${substituted}\n\n${args}`;
+  return substituteTemplate(body.trim(), values, rawArguments.trim());
 }

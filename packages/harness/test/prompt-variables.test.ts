@@ -63,6 +63,25 @@ describe('prompt variable extraction and plain-text substitution (packages/harne
     expect(substitutePromptVariables(template, {})).toBe('Deploy staging now, verifying staging health.');
   });
 
+  it('uses only supplied values for names shared with Object.prototype', () => {
+    const template = '{{__proto__=base}} / ${constructor:-ctor} / {{toString}}';
+    expect(substitutePromptVariables(template, {})).toBe('base / ctor / ');
+    expect(substitutePromptVariables(template, { ['__proto__']: 'custom', constructor: '', toString: 'text' }))
+      .toBe('custom /  / text');
+    expect(substituteSlashCommandTemplate('{{constructor=default}} $ARGUMENTS', {}, 'file'))
+      .toBe('default file');
+  });
+
+  it('treats $ARGUMENTS inside a variable default as literal text', () => {
+    const template = 'Explain {{example=$ARGUMENTS}} for $ARGUMENTS';
+    expect(substituteSlashCommandTemplate(template, { example: 'my input' }, 'README.md'))
+      .toBe('Explain my input for README.md');
+    expect(substituteSlashCommandTemplate(template, {}, 'README.md')).toBe('Explain $ARGUMENTS for README.md');
+    expect(substituteSlashCommandTemplate('Explain ${example:-$ARGUMENTS}', {}, 'README.md'))
+      .toBe('Explain $ARGUMENTS\n\nREADME.md');
+    expect(substituteSlashCommandTemplate('{{x=A}} $ARGUMENTS {{x=B}}', {}, 'or')).toBe('A or A');
+  });
+
   it('ignores escaped braces during extraction and unescapes them during substitution', () => {
     const template = 'Literal \\{{not_a_var}} and \\${also_literal}, real {{target}} and ${mode=fast}.';
     expect(extractPromptVariables(template)).toEqual([
