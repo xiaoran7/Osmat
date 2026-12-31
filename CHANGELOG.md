@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复本机原生会话挂接本地 `osmat-runner` 镜像后，侧栏行复用对账（`areConversationsDisplayEqual`）遗漏 `mirror.childItems` 及远端运行态字段导致子代理数量、运行/审批状态徽标与子代理选中高亮卡滞的问题：在 `apps/web/src/lib/sidebarRowStability.ts` 抽离共享比较函数 `areRemoteDisplayFieldsEqual` 与 `areMirrorItemsEqual`，同时覆盖镜像挂接/断开与未变更行的精确对象引用复用，并补充回归单元测试。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
