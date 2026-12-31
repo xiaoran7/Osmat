@@ -187,7 +187,7 @@ describe('GET /v1/sessions/:id paged contextSummary', () => {
     }
   });
 
-  it('computes identical contextSummary on cold linear SQLite reopen without populating hotSessions', async () => {
+  it('prepares a linear summary for the first read after importing and after finishing a run', async () => {
     if (!tryLoadNodeSqlite()) return;
     const dataDir = await mkdtemp(join(tmpdir(), 'osmat-ctx-summary-cold-'));
     tempDirs.push(dataDir);
@@ -196,20 +196,55 @@ describe('GET /v1/sessions/:id paged contextSummary', () => {
     const seed = new ProductStore({ dataDir });
     seed.createSession({ sessionId: 'sess-cold-a', title: 'Cold Case A' });
     seed.appendSessionEntriesFast('sess-cold-a', caseAEntries);
+    seed.createSession({ sessionId: 'continued', entries: caseAEntries });
+    const ctrl = seed.registerRun('new-run', 'continued');
+    const reply = mkEntry('e-181', 'e-180', 'assistant', 'reply');
+    seed.appendSessionEntriesFast('continued', [reply]);
+    seed.finishRun(ctrl.runId, ctrl);
     await seed.flush();
     seed.close();
 
     const reopened = new ProductStore({ dataDir });
+    const reads = vi.spyOn(ProductSqliteEngine.prototype, 'getSessionEntries');
     try {
       const page = reopened.getSessionPage('sess-cold-a', { activeBranchOnly: true, tail: true, limit: 100 });
       expect(page).toBeDefined();
       expect(page!.session.entries).toHaveLength(100);
       expect(page!.hasMore).toBe(true);
       expect(page!.contextSummary).toEqual(computeActiveBranchContextSummary(caseAEntries));
-      const hotIds = Array.from((reopened as unknown as { hotSessions: Map<string, unknown> }).hotSessions.keys());
+      const continued = reopened.getSessionPage('continued', { activeBranchOnly: true, tail: true, limit: 100 });
+      expect(continued?.contextSummary).toEqual(computeActiveBranchContextSummary([...caseAEntries, reply]));
+      expect(reads).toHaveBeenCalledTimes(2);
+      expect(reads.mock.calls.every(([, opts]) => opts?.limit === 100)).toBe(true);
+      const hotIds = Array.from(reopened['history'].sessions.keys());
       expect(hotIds).toEqual([]);
     } finally {
+      reads.mockRestore();
       reopened.close();
+    }
+  });
+
+  it('does not let summary precomputation break writes of incomplete older records', async () => {
+    if (!tryLoadNodeSqlite()) return;
+    const dataDir = await mkdtemp(join(tmpdir(), 'osmat-ctx-old-'));
+    tempDirs.push(dataDir);
+    const entries = buildCaseAEntries();
+    Object.assign(entries[99]!, { thinkingBlocks: [{ type: 'thinking' }] });
+    const seed = new ProductStore({ dataDir });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      seed.createSession({ sessionId: 'old', entries });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('Skipped summary'));
+      expect(seed['history'].summaries.has('old')).toBe(false);
+    } finally {
+      warn.mockRestore();
+      seed.close();
+    }
+    const store = new ProductStore({ dataDir });
+    try {
+      expect(store.getSession('old')?.entries).toEqual(entries);
+    } finally {
+      store.close();
     }
   });
 
@@ -274,7 +309,7 @@ describe('GET /v1/sessions/:id paged contextSummary', () => {
         expect(page?.contextSummary).toEqual(expected);
         expect(page?.totalEntries).toBe(options.activeBranchOnly ? 2 : 3);
       }
-      expect((reopened as unknown as { hotSessions: Map<string, unknown> }).hotSessions.size).toBe(0);
+      expect(reopened['history'].sessions.size).toBe(0);
     } finally {
       reopened.close();
     }
