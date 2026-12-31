@@ -8,10 +8,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { resolve } from 'node:path';
 import type {
-  EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, MemoryTargetFile, ModelStrengthProfile,
+  EmbeddedAgentDescriptor, ExecutionPlane, HarnessMode, ModelStrengthProfile,
   WireStreamFn, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
 import { estimateTextTokens, isPermissionPolicy, isReasoningEffort, projectActiveBranchEntries, validateAssistantPersonasPatch } from '@osmat/protocol';
+import { parseMemoryMutationInput } from '@osmat/harness';
 import { resolveSessionCreationPersonaDefaults } from './assistant-persona-runtime.js';
 import type { AdbCommandRunner } from './android-apk-inspector.js';
 import type { AgentHubRunnerSidecarManager } from './agenthub-runner-sidecar.js';
@@ -759,18 +760,17 @@ export async function handleOsmatProductRoute(
 
   if (method === 'POST' && pathname === '/v1/memory') {
     const body = await readJsonBody(req);
-    const rawAction = String(body.action ?? body.operation ?? 'read').toLowerCase();
-    const action: 'read' | 'add' | 'patch' | 'remove' =
-      rawAction === 'add' || rawAction === 'patch' || rawAction === 'remove' ? rawAction : 'read';
-    const target: MemoryTargetFile = String(body.target ?? 'MEMORY.md').trim().toLowerCase().startsWith('user')
-      ? 'USER.md'
-      : 'MEMORY.md';
+    const parsed = parseMemoryMutationInput(body.action ?? body.operation, body.target);
+    if (!parsed.ok) {
+      sendJson(res, 400, { ok: false, error: parsed.error });
+      return true;
+    }
     const result = productStore.mutateMemory({
-      action, target,
+      action: parsed.action, target: parsed.target,
       content: typeof body.content === 'string' ? body.content : undefined,
       oldText: typeof body.oldText === 'string' ? body.oldText : undefined,
     });
-    if (result.ok && action !== 'read') {
+    if (result.ok && parsed.action !== 'read') {
       invalidatePreviewPromptCache(productStore.promptCache);
     }
     sendJson(res, result.ok ? 200 : 400, {

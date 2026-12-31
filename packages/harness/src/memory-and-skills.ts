@@ -9,6 +9,7 @@ import type {
   SkillScanStatus,
   SkillsRegistryPort,
 } from '@osmat/protocol';
+import { parseMemoryMutationInput } from './memory-validation.js';
 
 /**
  * Dual-File Bounded Declarative Memory (`MEMORY.md` 2200 chars + `USER.md` 1375 chars)
@@ -458,11 +459,27 @@ export class DeclarativeMemoryStore implements DeclarativeMemoryStorePort {
     content?: string;
     oldText?: string;
   }): MemoryMutationResult {
-    const target: MemoryTargetFile = params.target === 'USER.md' ? 'USER.md' : 'MEMORY.md';
-    if (params.action === 'read') return this.read(target);
-    if (params.action === 'add') return this.add(target, params.content ?? '');
-    if (params.action === 'patch') return this.patch(target, params.oldText ?? '', params.content ?? '');
-    return this.remove(target, params.oldText ?? params.content ?? '');
+    const parsed = parseMemoryMutationInput(params.action, params.target);
+    if (!parsed.ok) {
+      return {
+        ok: false,
+        action: 'read',
+        target: 'MEMORY.md',
+        entries: [],
+        charsUsed: 0,
+        charLimit: 0,
+        redactedCount: 0,
+        warnings: [],
+        error: parsed.error,
+        state: this.getState(),
+      };
+    }
+    switch (parsed.action) {
+      case 'read': return this.read(parsed.target);
+      case 'add': return this.add(parsed.target, params.content ?? '');
+      case 'patch': return this.patch(parsed.target, params.oldText ?? '', params.content ?? '');
+      case 'remove': return this.remove(parsed.target, params.oldText ?? params.content ?? '');
+    }
   }
 }
 
