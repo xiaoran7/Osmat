@@ -471,7 +471,7 @@
 
 - 为 `MagpiePluginStore` 持久化归一化 `boundOrigin` 并在 `MagpieEffectiveConnection` 暴露 `originBound`，在 `modelHeaders` 与 `resolveGatewayAdapter` 中门控同源绑定状态：当启用 `reusePrimaryEndpoint` 并切换主模型服务商至非 Magpie 端点时，不再向第三方端点发送 `X-Magpie-Session`、`X-Magpie-Prices`、`X-Magpie-Drawers`、`X-Magpie-Account` 或 `CF-Access-*` 请求头，且跳过 `magpie_price` 注入；切回原 Magpie origin 后自动恢复路由，旧版 `magpie-plugin.json` 启动加载时自动迁移。
 - 修复 Android 端切换主模型服务商后 Magpie `pinnedAccount` 与 `reusePrimaryEndpoint` 跨源残留问题：将 `pinnedAccount` 纳入 `credentialOrigin` 绑定与跨源清理，并在主网关切换至不同 origin 时解绑 `reusePrimaryEndpoint` 且保留原 Magpie 地址，确保新服务商的对话与模型探测请求不再携带 `X-Magpie-*` 或 `CF-Access-*` 请求头。
-
+- Linux 主机遥测会把在线的系统 USB 和 USB PD 电源计入外部供电状态，继续忽略外设供电。
 - Windows 文件操作回调显式持有路径，解决 Rust 闭包类型推断失败；文件下的子路径与真实缺失目录分别返回 400 和 404。ACP 工具配对测试在清理前关闭 SQLite。
 - Windows 跨屏窗口最大化后移动到另一台同缩放显示器时，重开会保留目标屏和原窗口尺寸。
 - 离线归档迁移到账号待同步队列时，目标写入失败会保留原队列，存储恢复后可继续同步。

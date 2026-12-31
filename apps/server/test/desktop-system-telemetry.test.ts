@@ -607,6 +607,12 @@ describe('@osmat/server /v1/desktop/system-status & OpenUU non-secret discovery'
         charging: null,
       });
 
+      const usbDir = makeDir('osmat-usb-power-');
+      writeSupply(usbDir, 'BAT0', { type: 'Battery', capacity: '25', status: 'Charging' });
+      writeSupply(usbDir, 'AC0', { type: 'Mains', online: '0' });
+      writeSupply(usbDir, 'usbc', { type: 'USB_PD', scope: 'System', online: '1' });
+      expect(sampleLinuxPower(usbDir)).toEqual({ source: 'ac', batteryPct: 25, charging: true });
+
       expect(sampleLinuxPower(multiSupplyDir)).toEqual({
         source: 'ac',
         batteryPct: 85,

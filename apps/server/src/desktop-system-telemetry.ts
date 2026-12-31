@@ -141,7 +141,7 @@ export function sampleLinuxPower(baseDir = '/sys/class/power_supply'): DevicePow
         const typePath = join(dir, 'type');
         if (!existsSync(typePath)) continue;
         const type = readFileSync(typePath, 'utf8').trim().toLowerCase();
-        if (type === 'mains' && existsSync(join(dir, 'online'))) {
+        if ((type === 'mains' || type === 'usb' || type.startsWith('usb_')) && existsSync(join(dir, 'online'))) {
           const isOnline = readFileSync(join(dir, 'online'), 'utf8').trim() === '1';
           acOnline = acOnline === true || isOnline;
         } else if (type === 'battery') {
