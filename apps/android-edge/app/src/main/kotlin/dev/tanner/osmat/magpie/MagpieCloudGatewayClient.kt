@@ -160,32 +160,14 @@ class MagpieCloudGatewayClient(
         val cfId = if (canUsePluginCf) effPlugin.cfClientId else ""
         val cfSec = if (canUsePluginCf) effPlugin.cfClientSecret else ""
 
-        val rawKeyOverride = apiKeyOverride?.trim().orEmpty()
-        val savedMasked = primary.toPublicJson()["apiKeyMasked"].strOrNull().orEmpty()
-        val hasExplicitKey = rawKeyOverride.isNotEmpty() && !isMaskedApiKeyPlaceholder(rawKeyOverride, savedMasked)
-        val profileSavedKey = if (!hasExplicitKey && !clearApiKey) {
-            GatewayModelProfiles.resolveProfileApiKeyForProbe(primary.modelProfiles, profileId, targetBase)
-        } else {
-            null
-        }
-        val effectiveKey = when {
-            hasExplicitKey -> rawKeyOverride
-            clearApiKey -> ""
-            profileSavedKey != null -> profileSavedKey
-            sameOriginWithPrimary && primary.apiKey.isNotBlank() -> primary.apiKey.trim()
-            sameOriginWithPlugin -> effPlugin.apiKey
-            else -> ""
-        }
-        val conn = ResolvedConnection(
-            baseUrl = targetBase,
-            apiKey = effectiveKey,
-            cfClientId = cfId,
-            cfClientSecret = cfSec,
-            pinnedAccount = "",
+        val keyPlan = MagpieModelProbeSupport.resolveProbeKeyPlan(
+            primary = primary, effPlugin = effPlugin, targetBase = targetBase,
+            sameOriginWithPrimary = sameOriginWithPrimary, sameOriginWithPlugin = sameOriginWithPlugin,
+            rawKeyOverride = apiKeyOverride?.trim().orEmpty(), clearApiKey = clearApiKey, profileId = profileId,
         )
-        val validated = validateEndpoint(conn.baseUrl, cfId.isNotBlank() || cfSec.isNotBlank())
+        val validated = validateEndpoint(targetBase, cfId.isNotBlank() || cfSec.isNotBlank())
         if (validated == null) {
-            val reason = MagpieModelProbeSupport.describeInvalidEndpoint(conn.baseUrl)
+            val reason = MagpieModelProbeSupport.describeInvalidEndpoint(targetBase)
             val errBody = buildJsonObject {
                 put("ok", false)
                 put("connected", false)
@@ -197,19 +179,23 @@ class MagpieCloudGatewayClient(
             }.toString()
             return GatewayCallResult(false, if (explicitProbe) 400 else 200, errBody, errorCode = "invalid_api_url")
         }
-        val probeSpec = MagpieModelProbeSupport.resolveModelProbeSpec(
-            conn.baseUrl,
-            effectiveKey,
+        val probeAttempt = MagpieModelProbeSupport.collectProbeModelsWithFailover(
+            json = json,
+            validatedBaseUrl = validated.baseUrl,
+            targetBase = targetBase,
+            keyPlan = keyPlan,
             includeMagpieHeaders = plugin.enabled && sameOriginWithPlugin,
-        )
-        val endpointUrl = "${validated.baseUrl}${probeSpec.path}"
-        val outcome = MagpieModelProbeSupport.collectProbeModels(json, probeSpec) { pagePath, pageTimeoutMs ->
+        ) { candidateKey, probeSpec, pagePath, pageTimeoutMs ->
+            val conn = ResolvedConnection(targetBase, candidateKey, cfId, cfSec, pinnedAccount = "")
             executeRaw(validated, conn, "GET", pagePath, null, probeSpec.extraHeaders, pageTimeoutMs, probeSpec.omitBearerAuth)
         }
-        val parsedList = when (outcome) {
+        val endpointUrl = probeAttempt.endpointUrl
+        val parsedList = when (val outcome = probeAttempt.outcome) {
             is MagpieModelProbeSupport.ModelProbePagesOutcome.UpstreamError -> {
                 val res = outcome.result
-                val errMessage = MagpieModelProbeSupport.formatModelProbeFailure(json, endpointUrl, res, effectiveKey, conn.cfClientSecret)
+                val errMessage = MagpieModelProbeSupport.formatModelProbeFailure(
+                    json, endpointUrl, res, keyPlan.candidates.firstOrNull().orEmpty(), cfSec, extraSecrets = keyPlan.candidates,
+                )
                 val errCode = res.errorCode ?: "UPSTREAM_HTTP_${res.status}"
                 val out = buildJsonObject {
                     put("ok", false)

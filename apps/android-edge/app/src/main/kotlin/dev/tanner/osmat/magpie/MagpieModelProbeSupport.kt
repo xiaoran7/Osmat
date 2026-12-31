@@ -2,10 +2,15 @@ package dev.tanner.osmat.magpie
 
 import dev.tanner.osmat.keepalive.HttpOriginGuard
 import dev.tanner.osmat.keepalive.LoopbackHttpSupport
+import dev.tanner.osmat.keepalive.PhoneWireKeyPool
 import dev.tanner.osmat.keepalive.arrOrNull
 import dev.tanner.osmat.keepalive.objOrNull
 import dev.tanner.osmat.keepalive.parseObjectOrNull
 import dev.tanner.osmat.keepalive.strOrNull
+import dev.tanner.osmat.security.AndroidKeyPoolRuntime
+import dev.tanner.osmat.security.ApiKeyFailureInfo
+import dev.tanner.osmat.security.GatewayModelProfiles
+import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -65,6 +70,93 @@ internal object MagpieModelProbeSupport {
         data class Success(val models: JsonArray) : ModelProbePagesOutcome
         data class UpstreamError(val result: MagpieCloudGatewayClient.GatewayCallResult) : ModelProbePagesOutcome
         data object InvalidPayload : ModelProbePagesOutcome
+    }
+
+    data class ProbeKeyPlan(
+        val candidates: List<String>,
+        val scopeKey: String?,
+    )
+
+    data class ProbeFailoverOutcome(
+        val outcome: ModelProbePagesOutcome,
+        val endpointUrl: String,
+    )
+
+    fun resolveProbeKeyPlan(
+        primary: SecureConfigStore.StandaloneGatewayConfig,
+        effPlugin: MagpieCloudGatewayClient.ResolvedConnection?,
+        targetBase: String,
+        sameOriginWithPrimary: Boolean,
+        sameOriginWithPlugin: Boolean,
+        rawKeyOverride: String,
+        clearApiKey: Boolean,
+        profileId: String?,
+        runtime: AndroidKeyPoolRuntime = AndroidKeyPoolRuntime.default,
+    ): ProbeKeyPlan {
+        val savedMasked = primary.toPublicJson()["apiKeyMasked"].strOrNull().orEmpty()
+        val hasExplicitKey = rawKeyOverride.isNotEmpty() && !isMaskedApiKeyPlaceholder(rawKeyOverride, savedMasked)
+        if (hasExplicitKey) return ProbeKeyPlan(listOf(rawKeyOverride), null)
+        if (clearApiKey) return ProbeKeyPlan(listOf(""), null)
+        val profilePool = GatewayModelProfiles.resolveProfileApiKeyPoolForProbe(primary.modelProfiles, profileId, targetBase)
+        if (profilePool != null) {
+            if (profilePool.isEmpty()) return ProbeKeyPlan(listOf(""), null)
+            val scopeKey = AndroidKeyPoolRuntime.buildScopeKey(profileId, targetBase)
+            return ProbeKeyPlan(runtime.selectCandidateKeys(scopeKey, profilePool), scopeKey)
+        }
+        if (sameOriginWithPrimary) {
+            val primaryPool = AndroidKeyPoolRuntime.enabledKeysFromConfig(primary)
+            if (primaryPool.isNotEmpty()) {
+                val scopeKey = AndroidKeyPoolRuntime.buildScopeKey(primary.activeModelProfileId, targetBase)
+                return ProbeKeyPlan(runtime.selectCandidateKeys(scopeKey, primaryPool), scopeKey)
+            }
+        }
+        if (sameOriginWithPlugin && effPlugin != null) {
+            return ProbeKeyPlan(listOf(effPlugin.apiKey), null)
+        }
+        return ProbeKeyPlan(listOf(""), null)
+    }
+
+    fun collectProbeModelsWithFailover(
+        json: Json,
+        validatedBaseUrl: String,
+        targetBase: String,
+        keyPlan: ProbeKeyPlan,
+        includeMagpieHeaders: Boolean,
+        runtime: AndroidKeyPoolRuntime = AndroidKeyPoolRuntime.default,
+        fetchPage: (apiKey: String, spec: ModelProbeSpec, pagePath: String, pageTimeoutMs: Int) -> MagpieCloudGatewayClient.GatewayCallResult,
+    ): ProbeFailoverOutcome {
+        val candidates = keyPlan.candidates.ifEmpty { listOf("") }
+        var lastOutcome: ModelProbePagesOutcome = ModelProbePagesOutcome.InvalidPayload
+        var lastEndpointUrl = validatedBaseUrl
+        for (idx in candidates.indices) {
+            val candidateKey = candidates[idx]
+            val probeSpec = resolveModelProbeSpec(targetBase, candidateKey, includeMagpieHeaders)
+            lastEndpointUrl = "$validatedBaseUrl${probeSpec.path}"
+            val outcome = collectProbeModels(json, probeSpec) { pagePath, pageTimeoutMs ->
+                fetchPage(candidateKey, probeSpec, pagePath, pageTimeoutMs)
+            }
+            if (outcome is ModelProbePagesOutcome.UpstreamError) {
+                val status = outcome.result.status
+                if (status == 401 || status == 429) {
+                    if (keyPlan.scopeKey != null && candidateKey.isNotBlank()) {
+                        val rawErr = outcome.result.rawText.ifBlank { outcome.result.bodyJson }
+                        runtime.recordKeyFailure(
+                            keyPlan.scopeKey,
+                            candidateKey,
+                            ApiKeyFailureInfo(
+                                apiKey = candidateKey,
+                                statusCode = status,
+                                quotaExhausted = status == 429 && PhoneWireKeyPool.isQuotaExhausted(rawErr),
+                            ),
+                        )
+                    }
+                    if (idx + 1 < candidates.size) continue
+                }
+            }
+            lastOutcome = outcome
+            break
+        }
+        return ProbeFailoverOutcome(lastOutcome, lastEndpointUrl)
     }
 
     fun isNativeGeminiProbeEndpoint(rawBaseUrl: String): Boolean {
@@ -288,8 +380,8 @@ internal object MagpieModelProbeSupport {
             !lower.startsWith("tts-")
     }
 
-    private fun redactSecrets(raw: String, vararg secrets: String): String =
-        MagpieErrorRedactionSupport.redactText(raw, *secrets)
+    private fun redactSecrets(raw: String, secrets: List<String>): String =
+        MagpieErrorRedactionSupport.redactText(raw, secrets)
 
     fun formatModelProbeFailure(
         json: Json,
@@ -297,18 +389,24 @@ internal object MagpieModelProbeSupport {
         res: MagpieCloudGatewayClient.GatewayCallResult,
         secretToRedact: String,
         cfClientSecretToRedact: String = "",
+        extraSecrets: List<String> = emptyList(),
     ): String {
-        val safeEndpointUrl = redactSecrets(endpointUrl, secretToRedact, cfClientSecretToRedact)
+        val allSecrets = ArrayList<String>(extraSecrets.size + 2).apply {
+            add(secretToRedact)
+            add(cfClientSecretToRedact)
+            addAll(extraSecrets)
+        }
+        val safeEndpointUrl = redactSecrets(endpointUrl, allSecrets)
         val code = res.errorCode.orEmpty()
         if (code == "UPSTREAM_DNS_ERROR" || code == "UPSTREAM_TIMEOUT" || code == "UPSTREAM_CONNECTION_REFUSED") {
             val parsed = json.parseObjectOrNull(res.bodyJson)
             val msg = parsed?.get("message").strOrNull() ?: "无法连接模型网关。"
-            return redactSecrets(msg, secretToRedact, cfClientSecretToRedact)
+            return redactSecrets(msg, allSecrets)
         }
         if (code == "MAGPIE_REDIRECT_BLOCKED") {
             return "模型网关返回了重定向响应，已出于安全原因拦截，请核对完整接口地址。"
         }
-        val detail = extractSafeErrorDetail(json, res.rawText.ifBlank { res.bodyJson }, secretToRedact, cfClientSecretToRedact)
+        val detail = extractSafeErrorDetail(json, res.rawText.ifBlank { res.bodyJson }, secretToRedact, cfClientSecretToRedact, extraSecrets)
         return when (res.status) {
             401, 403 -> "模型网关鉴权失败 (HTTP ${res.status})${if (detail.isNotEmpty()) "：$detail" else ""}，请检查访问密钥 (API Key)。"
             404 -> "模型列表接口不存在 (HTTP 404)：$safeEndpointUrl，请检查模型接口地址。"
@@ -323,6 +421,7 @@ internal object MagpieModelProbeSupport {
         raw: String,
         secretToRedact: String,
         cfClientSecretToRedact: String = "",
+        extraSecrets: List<String> = emptyList(),
     ): String {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return ""
@@ -332,7 +431,12 @@ internal object MagpieModelProbeSupport {
             ?: parsed?.get("message").strOrNull()?.trim()
             ?: errEl.strOrNull()?.trim()
             ?: trimmed.replace(Regex("<[^>]+>"), " ").replace(Regex("\\s+"), " ").trim()
-        return redactSecrets(extracted, secretToRedact, cfClientSecretToRedact).take(180)
+        val allSecrets = ArrayList<String>(extraSecrets.size + 2).apply {
+            add(secretToRedact)
+            add(cfClientSecretToRedact)
+            addAll(extraSecrets)
+        }
+        return redactSecrets(extracted, allSecrets).take(180)
     }
 
     private val TRAILING_MODEL_PATH_REGEX =

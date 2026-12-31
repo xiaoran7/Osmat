@@ -2,6 +2,7 @@ package dev.tanner.osmat.keepalive
 
 import android.util.Log
 import dev.tanner.osmat.security.AtomicFileSupport
+import dev.tanner.osmat.security.AndroidKeyPoolRuntime
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -202,8 +203,9 @@ internal class AndroidDreams(
         }
         val extra = mutableMapOf<String, String>()
         headers(config.apiBaseUrl, extra)
+        val keySel = AndroidKeyPoolRuntime.selectForConfig(config)
         val response = wire.streamAgentTurn(PhoneDirectWireClient.AgentWireRequest(
-            baseUrl = config.apiBaseUrl, apiKey = config.apiKey, modelId = model,
+            baseUrl = config.apiBaseUrl, apiKey = keySel.apiKey, modelId = model,
             protocol = PhoneDirectWireClient.WireProtocol.resolveEffectiveProtocol(config.wireProtocol, config.apiBaseUrl, model),
             systemPrompt = INSTRUCTIONS, sessionId = "dream-" + UUID.randomUUID(),
             messages = listOf(PhoneDirectWireClient.AgentMessage.User(input.toString())),
@@ -214,6 +216,7 @@ internal class AndroidDreams(
                     if (cancelled) abort?.invoke()
                 }
             },
+            apiKeyPool = keySel.apiKeyPool, onApiKeyFailure = keySel.onApiKeyFailure,
         ))
         check(response.ok && response.toolCalls.isEmpty() && response.stopReason !in setOf("error", "length", "cancelled"))
         val result = requireNotNull(codec.parseObjectOrNull(response.text))

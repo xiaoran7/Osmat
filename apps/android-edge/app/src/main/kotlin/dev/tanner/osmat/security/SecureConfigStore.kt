@@ -93,6 +93,7 @@ class SecureConfigStore private constructor(
     data class StandaloneGatewayConfig(
         val apiBaseUrl: String = DEFAULT_API_BASE_URL,
         val apiKey: String = "",
+        val apiKeyPool: List<String> = emptyList(),
         val wireProtocol: String = DEFAULT_WIRE_PROTOCOL,
         val defaultModel: String = DEFAULT_MODEL_ID,
         val startInstruction: String = "",
@@ -316,6 +317,7 @@ class SecureConfigStore private constructor(
         return StandaloneGatewayConfig(
             apiBaseUrl = unified.apiBaseUrl.ifEmpty { DEFAULT_API_BASE_URL },
             apiKey = unified.apiKey,
+            apiKeyPool = unified.apiKeyPool,
             wireProtocol = getSecret(KEY_WIRE_PROTOCOL)?.trim()?.ifEmpty { DEFAULT_WIRE_PROTOCOL } ?: DEFAULT_WIRE_PROTOCOL,
             defaultModel = unified.defaultModel.ifEmpty { DEFAULT_MODEL_ID },
             startInstruction = getSecret(KEY_START_INSTRUCTION).orEmpty(),
