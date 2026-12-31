@@ -1,13 +1,13 @@
 /**
  * Osmat — Behavioral regressions for protocol image-token constant ownership
- * and Cloud Gateway lazy App Suspense fallback geometry (`bundle-entry-split.test.ts`).
+ * and Cloud Gateway lazy App fallback geometry (`bundle-entry-split.test.ts`).
  * Author: Tanner
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { ESTIMATED_TOKENS_PER_IMAGE as HARNESS_TOKENS_PER_IMAGE } from '@osmat/harness';
 import { ESTIMATED_TOKENS_PER_IMAGE as PROTOCOL_TOKENS_PER_IMAGE } from '@osmat/protocol';
-import { Suspense, createElement, type ReactElement } from 'react';
+import { createElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { AppEntry as GatewayAppEntry } from '../src/AppEntryGateway';
@@ -74,12 +74,10 @@ describe('gateway entry split and protocol image token constant', () => {
     expect(enHtml).toContain('Connecting to Osmat');
   });
 
-  it('wraps lazy App in PlatformGatewayShell and React.Suspense with BootSkeleton fallback', () => {
-    const root = GatewayAppEntry() as ReactElement<{ children: ReactElement<{ fallback: ReactElement }> }>;
+  it('keeps the gateway skeleton until the authorized workbench and locale are ready', () => {
+    const root = GatewayAppEntry() as ReactElement<{ children: ReactElement }>;
     expect(root.type).toBe(PlatformGatewayShell);
-    const suspenseEl = root.props.children;
-    expect(suspenseEl.type).toBe(Suspense);
-    expect(suspenseEl.props.fallback.type).toBe(BootSkeleton);
+    expect(renderToStaticMarkup(root.props.children)).toContain('class="osmat-boot-shell"');
   });
 
   it('keeps gateway entry static graph free of workbench stores, non-gateway CSS, and plugin runtimes', () => {

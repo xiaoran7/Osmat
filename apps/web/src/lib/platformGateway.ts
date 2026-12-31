@@ -131,7 +131,7 @@ export function shouldLoadRemoteWebFonts(): boolean {
   if (typeof window === 'undefined' || typeof document === 'undefined') return false;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
   if (!window.location?.protocol?.startsWith('http')) return false;
-  if ((window as unknown as { OsmatAndroidBridge?: unknown }).OsmatAndroidBridge) return false;
+  if ((window as unknown as { OsmatAndroidBridge?: unknown }).OsmatAndroidBridge || window.__TAURI_INTERNALS__?.invoke) return false;
   if (isPlatformGatewayBuild()) {
     return import.meta.env.VITE_OSMAT_REMOTE_FONTS === 'true';
   }
