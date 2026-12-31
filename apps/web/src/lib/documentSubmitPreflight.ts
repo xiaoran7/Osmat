@@ -34,7 +34,7 @@ export type DocumentSubmitPreflightResult =
   | { ok: false; errorMessage: string };
 
 export function needsDocumentSubmitPreflight(
-  documents: ReadonlyArray<ComposerDocumentAttachment>,
+  documents: readonly WireDocumentAttachment[],
   activeModel?: DocumentSubmitModelLike | null,
 ): boolean {
   if (documents.length === 0) return false;

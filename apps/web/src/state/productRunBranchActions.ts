@@ -3,7 +3,7 @@
  * Split from `productRunActions.ts` to keep every file well below the 800-line gate.
  * Author: Tanner
  */
-import { useCallback, type MutableRefObject } from 'react';
+import { useCallback, useRef, type MutableRefObject } from 'react';
 import {
   resolveBranchParentIdForEntry,
   type PersistentChatSession,
@@ -11,7 +11,9 @@ import {
   type WireDocumentAttachment,
   type WireImageAttachment,
 } from '@osmat/protocol';
-import { getActiveStoreMessages } from '../i18n/storeToastMessages';
+import { getActiveStoreMessages, resolveActiveLocale } from '../i18n/storeToastMessages';
+import { estimateBase64DecodedBytes } from '../lib/composerSubmitPreflight';
+import { needsDocumentSubmitPreflight, resolveDocumentsForSubmit, type DocumentSubmitModelLike } from '../lib/documentSubmitPreflight';
 import type { ActiveStreamingRun, ConnectionRuntimeMode } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
 
@@ -38,6 +40,8 @@ export interface ProductRunBranchActionsDeps {
   sessionsRef: MutableRefObject<PersistentChatSession[]>;
   streamingRunRef: MutableRefObject<ActiveStreamingRun | null>;
   startingRunRef: MutableRefObject<boolean>;
+  runEpochRef: MutableRefObject<number>;
+  resolveDocumentModel: (session: PersistentChatSession, overrideId?: string) => DocumentSubmitModelLike | undefined;
   sendPromptRef: MutableRefObject<SendPromptFn>;
   pushToast: (message: string, actionLabel?: string, onAction?: () => void) => void;
 }
@@ -80,7 +84,45 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
     startingRunRef,
     sendPromptRef,
     pushToast,
+    runEpochRef,
+    resolveDocumentModel,
   } = deps;
+
+  const extracting = useRef<{ sid: string; epoch: number } | null>(null);
+  const sendBranch = useCallback(async (
+    session: PersistentChatSession, text: string, opts: Omit<SendPromptOptions, 'onAccepted'>,
+  ): Promise<boolean> => {
+    const sid = session.sessionId;
+    const documents = opts.documents;
+    if (documents?.length) {
+      const activeModel = resolveDocumentModel(session, opts.modelId);
+      if (needsDocumentSubmitPreflight(documents, activeModel)) {
+        const epoch = runEpochRef.current;
+        if (extracting.current?.sid === sid && extracting.current.epoch === epoch) return false;
+        const request = { sid, epoch };
+        extracting.current = request;
+        try {
+          const result = await resolveDocumentsForSubmit({
+            documents: documents.map((doc, i) => ({
+              ...doc, id: sid + '-doc-' + i, name: doc.name || 'document.pdf',
+              sizeBytes: estimateBase64DecodedBytes(doc.dataBase64),
+            })),
+            activeModel, connectionMode, isEn: resolveActiveLocale() === 'en',
+          });
+          if (extracting.current !== request || epoch !== runEpochRef.current || sid !== activeSessionIdRef.current
+            || startingRunRef.current || streamingRunRef.current) return false;
+          if (!result.ok) {
+            pushToast(result.errorMessage);
+            return false;
+          }
+          opts = { ...opts, documents: result.documents };
+        } finally {
+          if (extracting.current === request) extracting.current = null;
+        }
+      }
+    }
+    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, text, sid, opts);
+  }, [activeSessionIdRef, connectionMode, pushToast, resolveDocumentModel, runEpochRef, sendPromptRef, startingRunRef, streamingRunRef]);
 
   const regenerateFromEntry = useCallback(async (
     assistantEntryId: string,
@@ -106,13 +148,13 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
       ? { branchParentId: resolveBranchParentIdForEntry(sess.entries, userEntry.id, sess.activeLeafId) }
       : { truncateBeforeEntryId: userEntry.id };
     const overrideModelId = opts?.modelId?.trim() || undefined;
-    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, userEntry.content ?? '', sid, {
+    return sendBranch(sess, userEntry.content ?? '', {
       ...(userEntry.images && userEntry.images.length > 0 ? { images: userEntry.images } : {}),
       ...(userEntry.documents && userEntry.documents.length > 0 ? { documents: userEntry.documents } : {}),
       ...(overrideModelId ? { modelId: overrideModelId, persistModel: false } : {}),
       ...branchOpts,
     });
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
+  }, [activeSessionIdRef, connectionMode, pushToast, sendBranch, sessionsRef, startingRunRef, streamingRunRef]);
 
   const editUserEntryAndRerun = useCallback(async (userEntryId: string, nextText: string): Promise<boolean> => {
     const clean = nextText.trim();
@@ -128,12 +170,12 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
     const branchOpts = connectionMode === 'server-hub'
       ? { branchParentId: resolveBranchParentIdForEntry(sess.entries, target.id, sess.activeLeafId) }
       : { truncateBeforeEntryId: target.id };
-    return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, clean, sid, {
+    return sendBranch(sess, clean, {
       ...(target.images && target.images.length > 0 ? { images: target.images } : {}),
       ...(target.documents && target.documents.length > 0 ? { documents: target.documents } : {}),
       ...branchOpts,
     });
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
+  }, [activeSessionIdRef, connectionMode, pushToast, sendBranch, sessionsRef, startingRunRef, streamingRunRef]);
 
   const retryLastTurn = useCallback(async (): Promise<boolean> => {
     const sid = activeSessionIdRef.current;
@@ -151,7 +193,7 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
         const branchOpts = connectionMode === 'server-hub'
           ? { branchParentId: resolveBranchParentIdForEntry(sess.entries, e.id, sess.activeLeafId) }
           : { truncateBeforeEntryId: e.id };
-        return dispatchPromptAndWaitForAcceptance(sendPromptRef.current, e.content ?? '', sid, {
+        return sendBranch(sess, e.content ?? '', {
           ...(e.images && e.images.length > 0 ? { images: e.images } : {}),
           ...(e.documents && e.documents.length > 0 ? { documents: e.documents } : {}),
           ...branchOpts,
@@ -159,7 +201,7 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
       }
     }
     return false;
-  }, [activeSessionIdRef, connectionMode, pushToast, sendPromptRef, sessionsRef, startingRunRef, streamingRunRef]);
+  }, [activeSessionIdRef, connectionMode, pushToast, sendBranch, sessionsRef, startingRunRef, streamingRunRef]);
 
   return { regenerateFromEntry, editUserEntryAndRerun, retryLastTurn };
 }

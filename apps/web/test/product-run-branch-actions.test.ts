@@ -10,6 +10,7 @@ vi.mock('react', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react')>();
   return {
     ...actual,
+    useRef: <T>(current: T) => ({ current }),
     useCallback: <T extends (...args: never[]) => unknown>(fn: T) => fn,
   };
 });
@@ -68,16 +69,24 @@ function createActions(session: PersistentChatSession, connectionMode: 'server-h
     opts?.onAccepted?.();
     return true;
   };
+  const pushToast = vi.fn();
+  const activeSessionIdRef = { current: session.sessionId };
+  const runEpochRef = { current: 0 };
+  const sessionsRef = { current: [session] };
   const actions = useProductRunBranchActions({
+    runEpochRef,
+    resolveDocumentModel: (target, overrideId) => (overrideId ?? target.modelId) === 'text-only'
+      ? { modalities: { input: ['text'], output: ['text'] }, preferredWireApi: 'openai-completions' }
+      : { modalities: { input: ['text', 'pdf'], output: ['text'] }, preferredWireApi: 'anthropic-messages' },
     connectionMode,
-    activeSessionIdRef: { current: session.sessionId },
-    sessionsRef: { current: [session] },
+    activeSessionIdRef,
+    sessionsRef,
     streamingRunRef: { current: null },
     startingRunRef: { current: false },
     sendPromptRef: { current: sendPrompt },
-    pushToast: vi.fn(),
+    pushToast,
   });
-  return { actions, calls };
+  return { actions, calls, pushToast, activeSessionIdRef, sessionsRef, runEpochRef };
 }
 
 describe('useProductRunBranchActions on legacy flat sessions', () => {
@@ -152,6 +161,90 @@ describe('useProductRunBranchActions document forwarding', () => {
       activeLeafId: 'a2',
     };
   }
+
+  const native: WireDocumentAttachment = {
+    mediaType: 'application/pdf', name: 'native.pdf', dataBase64: 'JVBERi0xLjQK',
+  };
+
+  it('extracts native PDFs for a text-only regeneration without mutating the original turn', async () => {
+    const docs = [native, ...sampleDocs];
+    const { actions, calls } = createActions(makeDocumentSession(docs));
+    const extract = vi.fn(async () => Response.json({ ok: true, text: 'Extracted on retry' }));
+    vi.stubGlobal('fetch', extract);
+    try {
+      expect(await actions.regenerateFromEntry('a2', { modelId: 'text-only' })).toBe(true);
+      expect(calls[0]?.opts).toMatchObject({
+        branchParentId: 'a1', images: [sampleImage], modelId: 'text-only', persistModel: false,
+        documents: [{ ...native, extractedText: 'Extracted on retry' }, ...sampleDocs],
+      });
+      expect(native.extractedText).toBeUndefined();
+      expect(await actions.retryLastTurn()).toBe(true);
+      expect(calls[1]?.opts?.documents).toBe(docs);
+      expect(extract).toHaveBeenCalledTimes(1);
+      expect(extract).toHaveBeenCalledWith(expect.stringContaining('/v1/documents/extract'), expect.anything());
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not submit stale PDF text after a session or gateway switch, or duplicate a pending extraction', async () => {
+    const extract = vi.fn(async () => Response.json({ ok: true, text: 'Old session' }));
+    vi.stubGlobal('fetch', extract);
+    try {
+      const session = { ...makeDocumentSession([native]), modelId: 'text-only' };
+      const { actions, calls, activeSessionIdRef, runEpochRef } = createActions(session);
+      const first = actions.retryLastTurn();
+      expect(await actions.retryLastTurn()).toBe(false);
+      activeSessionIdRef.current = 'other';
+      expect(await first).toBe(false);
+      activeSessionIdRef.current = session.sessionId;
+      const second = actions.retryLastTurn();
+      runEpochRef.current++;
+      expect(await second).toBe(false);
+      expect(calls).toHaveLength(0);
+      expect(extract).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('allows a second session to send while the previous PDF is still being extracted', async () => {
+    const session = { ...makeDocumentSession([native]), modelId: 'text-only' };
+    const next = { ...makeLegacyFlatSession(), sessionId: 'other' };
+    const { actions, calls, activeSessionIdRef, sessionsRef } = createActions(session);
+    sessionsRef.current.push(next);
+    let finish!: (res: Response) => void;
+    const response = new Promise<Response>((resolve) => { finish = resolve; });
+    vi.stubGlobal('fetch', vi.fn(() => response));
+    try {
+      const pending = actions.retryLastTurn();
+      activeSessionIdRef.current = next.sessionId;
+      expect(await actions.retryLastTurn()).toBe(true);
+      finish(Response.json({ ok: true, text: 'Old session' }));
+      expect(await pending).toBe(false);
+      expect(calls.map((call) => call.sid)).toEqual(['other']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('blocks edit and retry before dispatch or truncation if original PDF text cannot be obtained', async () => {
+    const extract = vi.fn(async () => Response.json({ ok: false, error: 'empty_file' }));
+    vi.stubGlobal('fetch', extract);
+    try {
+      for (const mode of ['server-hub', 'phone-direct-api'] as const) {
+        const session = { ...makeDocumentSession([native]), modelId: 'text-only' };
+        const { actions, calls, pushToast } = createActions(session, mode);
+        expect(await actions.editUserEntryAndRerun('u2', 'Edited')).toBe(false);
+        expect(await actions.retryLastTurn()).toBe(false);
+        expect(calls).toHaveLength(0);
+        expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('native.pdf'));
+      }
+      expect(extract).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   for (const mode of ['server-hub', 'phone-direct-api'] as const) {
     it(`forwards exact documents alongside images in ${mode} mode`, async () => {
