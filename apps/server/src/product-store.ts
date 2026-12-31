@@ -43,8 +43,7 @@ import {
   type PublicProductSettings, type RegisterRunOptions, type UpdateSessionPatch,
 } from './product-store-helpers.js';
 import {
-  ProductStoreAsyncWriter, loadPersistedCheckpoints, loadPersistedSessions,
-  readJsonFileSafe, writeAtomicUtf8Sync,
+  ProductStoreAsyncWriter, loadJsonFallbackBootSnapshot, writeAtomicUtf8Sync,
   type PersistedCheckpointRecord,
 } from './product-store-io.js';
 import { DiskSkillSynchronizer, computeEnabledSkillsDigest, type SkillPromptCacheOptions } from './skill-sync.js';
@@ -126,9 +125,10 @@ export class ProductStore {
         this.checkpointsMetaById.set(rec.checkpointId, rec);
       }
     } else if (this.dataDir) {
-      loadedSettings = readJsonFileSafe<Partial<ProductSettings>>(join(this.dataDir, 'product-settings.json'));
-      loadedSkills = readJsonFileSafe<SkillDocument[]>(join(this.dataDir, 'product-skills.json'));
-      for (const s of loadPersistedSessions(this.dataDir)) {
+      const boot = loadJsonFallbackBootSnapshot<Partial<ProductSettings>>(this.dataDir, MAX_CHECKPOINTS);
+      loadedSettings = boot.settings;
+      loadedSkills = boot.skills;
+      for (const s of boot.sessions) {
         const entries = Array.isArray(s.entries) ? s.entries : [];
         const normalized: PersistentChatSession = {
           ...s,
@@ -140,7 +140,7 @@ export class ProductStore {
         this.sessionMeta.set(s.sessionId, sessionToSummaryRow(normalized));
         this.history.sessions.set(s.sessionId, normalized);
       }
-      for (const rec of loadPersistedCheckpoints(this.dataDir, MAX_CHECKPOINTS)) {
+      for (const rec of boot.checkpoints) {
         const meta = stripCheckpointBlobs(rec);
         this.checkpointsMeta.push(meta);
         this.checkpointsMetaById.set(rec.checkpointId, meta);
