@@ -1508,3 +1508,171 @@ test("latestTurnFailure settles retrying to false on host_lost while preserving 
   // host_lost with no prior failure stays null.
   assert.equal(latestTurnFailure([hostLost], "hub-no-failure-lost"), null);
 });
+
+test("rebaseOptimisticPromptsAfterSeed settles already-observed prompts without bumping subsequent unseeded offsets", () => {
+  const now = 1_700_000_000_000;
+  const landedPrompt: OptimisticPrompt = {
+    id: "cmd-observed-1",
+    text: "第一条已落盘消息",
+    createdAt: now,
+    neededUserRows: 1,
+    createdUnseeded: true,
+  };
+  const rejectedPrompt: OptimisticPrompt = {
+    id: "cmd-rejected-2",
+    text: "被拒绝的消息",
+    createdAt: now + 10,
+    neededUserRows: 2,
+    createdUnseeded: true,
+  };
+  const stillPendingPrompt: OptimisticPrompt = {
+    id: "cmd-pending-3",
+    text: "仍在路上的消息",
+    createdAt: now + 20,
+    neededUserRows: 1,
+    createdUnseeded: true,
+  };
+  const commands: RemoteCommandRecord[] = [
+    {
+      command: {
+        client_cmd_id: "cmd-rejected-2",
+        hub_session_id: "hub-1",
+        host_generation: "gen-1",
+        command: { action: "send_prompt", text: "被拒绝的消息" },
+      },
+      receipt: { status: "rejected", code: "busy" },
+    },
+  ];
+
+  const rebased = rebaseOptimisticPromptsAfterSeed(
+    [landedPrompt, rejectedPrompt, stillPendingPrompt],
+    2,
+    {
+      commands,
+      renderedItemIds: new Set(["cmd-observed-1"]),
+      userItems: [
+        { kind: "user", id: "r1/hub-1/history-0", text: "历史消息" },
+        { kind: "user", id: "cmd-observed-1", text: "第一条已落盘消息" },
+      ],
+      sessionIdle: false,
+    },
+  );
+
+  assert.equal(rebased.length, 1);
+  assert.equal(rebased[0]?.id, "cmd-pending-3");
+  assert.equal(rebased[0]?.neededUserRows, 3);
+  assert.equal(rebased[0]?.createdUnseeded, false);
+});
+
+test("history/snapshot reconnect settles accepted prompt when sessionIdle is true but keeps active-turn repeated short text", () => {
+  const now = 1_700_000_000_000;
+  const snapshotPrompt: OptimisticPrompt = {
+    id: "cmd-snap-1",
+    text: "总结当前变更\n并列出风险",
+    createdAt: now,
+    neededUserRows: 1,
+    createdUnseeded: true,
+  };
+  const acceptedSnapshotCmd: RemoteCommandRecord = {
+    command: {
+      client_cmd_id: "cmd-snap-1",
+      hub_session_id: "hub-1",
+      host_generation: "gen-1",
+      command: { action: "send_prompt", text: "总结当前变更\n并列出风险" },
+    },
+    receipt: { status: "accepted", result: { turn: { id: "turn-snap-1" } } },
+  };
+  const snapshotItems = [
+    {
+      kind: "user",
+      id: "r1/hub-1/history-0",
+      text: "总结当前变更   并列出风险",
+    },
+    { kind: "assistant", id: "r1/hub-1/history-1", text: "已完成总结。" },
+  ];
+  const snapshotRenderedIds = new Set(snapshotItems.map((item) => item.id));
+
+  // Rebase settles the snapshot-backed prompt immediately when sessionIdle is true.
+  const rebasedIdle = rebaseOptimisticPromptsAfterSeed([snapshotPrompt], 1, {
+    commands: [acceptedSnapshotCmd],
+    renderedItemIds: snapshotRenderedIds,
+    userItems: snapshotItems,
+    sessionIdle: true,
+  });
+  assert.deepEqual(rebasedIdle, []);
+
+  // pendingOptimisticPrompts / pruneOptimisticPrompts also settle immediately on idle snapshot.
+  assert.deepEqual(
+    pruneOptimisticPrompts([snapshotPrompt], snapshotItems, now + 500, {
+      seeded: true,
+      commands: [acceptedSnapshotCmd],
+      renderedItemIds: snapshotRenderedIds,
+      sessionIdle: true,
+    }).visible,
+    [],
+  );
+
+  // Active turn with repeated short prompt ("继续", sessionIdle: false) must NOT be swallowed by history-0.
+  const repeatPrompt: OptimisticPrompt = {
+    id: "cmd-repeat-2",
+    text: "继续",
+    createdAt: now + 1_000,
+    neededUserRows: 1,
+    createdUnseeded: true,
+  };
+  const repeatCmd: RemoteCommandRecord = {
+    command: {
+      client_cmd_id: "cmd-repeat-2",
+      hub_session_id: "hub-1",
+      host_generation: "gen-2",
+      command: { action: "send_prompt", text: "继续" },
+    },
+    receipt: { status: "accepted", result: { turn: { id: "turn-live-2" } } },
+  };
+  const historicalRepeatItems = [
+    { kind: "user", id: "r1/hub-1/history-0", text: "继续" },
+    { kind: "assistant", id: "r1/hub-1/history-1", text: "上轮回复" },
+  ];
+  const historicalRepeatIds = new Set(
+    historicalRepeatItems.map((item) => item.id),
+  );
+  const secondRepeat = { ...repeatPrompt, neededUserRows: 2 };
+  assert.deepEqual(
+    pendingOptimisticPrompts([secondRepeat], historicalRepeatItems, {
+      seeded: true,
+      commands: [repeatCmd],
+      renderedItemIds: historicalRepeatIds,
+      sessionIdle: true,
+    }),
+    [secondRepeat],
+  );
+
+  const rebasedActive = rebaseOptimisticPromptsAfterSeed([repeatPrompt], 1, {
+    commands: [repeatCmd],
+    renderedItemIds: historicalRepeatIds,
+    userItems: historicalRepeatItems,
+    sessionIdle: false,
+  });
+  assert.equal(rebasedActive.length, 1);
+  assert.equal(rebasedActive[0]?.neededUserRows, 2);
+  assert.equal(rebasedActive[0]?.createdUnseeded, false);
+  assert.deepEqual(
+    pendingOptimisticPrompts(rebasedActive, historicalRepeatItems, {
+      seeded: true,
+      commands: [repeatCmd],
+      renderedItemIds: historicalRepeatIds,
+      sessionIdle: true,
+    }),
+    rebasedActive,
+  );
+
+  assert.equal(
+    pendingOptimisticPrompts(rebasedActive, historicalRepeatItems, {
+      seeded: true,
+      commands: [repeatCmd],
+      renderedItemIds: historicalRepeatIds,
+      sessionIdle: false,
+    }).length,
+    1,
+  );
+});

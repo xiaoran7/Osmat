@@ -77,6 +77,7 @@ impl CatalogWorker {
                 if let Ok(mut guard) = idle_host.lock() {
                     *guard = None;
                 }
+                crate::collectors::release_codex_catalog();
                 crate::memory_trim::trim_os_allocator();
             },
         )
