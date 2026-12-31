@@ -290,14 +290,18 @@ export function ComposerRemoteLaunchPermissionControl({
 function MemoryDraftItem({ root, isEn, insert }: { root?: string; isEn: boolean; insert: (text: string) => void }) {
   const [preview, setPreview] = useState('');
   const [status, setStatus] = useState('');
+  const latestRequest = useRef(0);
   const mode = getActiveConnectionInfo().mode;
   const phone = mode === 'android-standalone';
   if (!phone && (mode !== 'server-hub' || !root)) return null;
   const label = phone ? (isEn ? 'Phone summary' : '手机记忆摘要') : (isEn ? 'Workspace summary' : '工作区记忆摘要');
   async function load() {
+    const request = ++latestRequest.current;
+    setPreview('');
     setStatus(isEn ? 'Loading…' : '加载中…');
     const url = resolveHubApiUrl('/v1/memory/dream?workspacePath=' + encodeURIComponent(phone ? '' : root!));
     const response = await fetchProductJson(url);
+    if (request !== latestRequest.current) return;
     const memory = response.data?.memory as { text?: string } | undefined;
     if (!response.ok || !memory?.text) {
       setStatus(isEn ? 'No matching summary' : '本机没有匹配的摘要');

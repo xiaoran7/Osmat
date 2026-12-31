@@ -435,12 +435,19 @@ describe('AgentHubComposerPopover attach dialog & ScrollableCodeRegion a11y', ()
     unmountHarness(h);
   });
 
-  it('uses Chinese aria-label for loaded phone/workspace summaries and omits ScrollableCodeRegion on failed load', async () => {
+  it.each([
+    ['empty', { ok: true, data: { memory: { text: '' } } }],
+    ['failed', { ok: false }],
+  ] as const)('labels the phone preview in Chinese and discards stale results on %s refresh', async (_, refresh) => {
     const { makeEl } = setupFakeDom();
     mockConnection.mode = 'android-standalone';
+    const success = { ok: true, data: { memory: { text: '手机端摘要正文' } } };
+    const previous = Promise.withResolvers<typeof success>();
     mockFetchProductJson
       .mockResolvedValueOnce({ ok: false })
-      .mockResolvedValueOnce({ ok: true, data: { memory: { text: '手机端摘要正文' } } });
+      .mockResolvedValueOnce(success)
+      .mockReturnValueOnce(previous.promise)
+      .mockResolvedValueOnce(refresh);
 
     const h = createHookHarness();
     const popoverRef = { current: null as HTMLDivElement | null };
@@ -466,9 +473,11 @@ describe('AgentHubComposerPopover attach dialog & ScrollableCodeRegion a11y', ()
       return root;
     };
 
-    const root1 = renderZh();
-    const phoneBtn = root1.querySelectorAll('button').find((b) => b.textContent.includes('手机记忆摘要'))!;
-    (phoneBtn.props.onClick as () => void)();
+    const click = (root: FakeElement, label: string) => {
+      const button = root.querySelectorAll('button').find((b) => b.textContent.includes(label))!;
+      (button.props.onClick as () => void)();
+    };
+    click(renderZh(), '手机记忆摘要');
     await Promise.resolve();
     await Promise.resolve();
 
@@ -477,8 +486,7 @@ describe('AgentHubComposerPopover attach dialog & ScrollableCodeRegion a11y', ()
     expect(failedRoot.querySelectorAll('button').some((b) => b.textContent.includes('本机没有匹配的摘要'))).toBe(true);
 
     // Retry succeeds and renders localized Chinese aria-label
-    const retryBtn = failedRoot.querySelectorAll('button').find((b) => b.textContent.includes('本机没有匹配的摘要'))!;
-    (retryBtn.props.onClick as () => void)();
+    click(failedRoot, '本机没有匹配的摘要');
     await Promise.resolve();
     await Promise.resolve();
 
@@ -487,6 +495,20 @@ describe('AgentHubComposerPopover attach dialog & ScrollableCodeRegion a11y', ()
     expect(region).toBeDefined();
     expect(region!.props['aria-label']).toBe('手机记忆摘要预览');
     expect(region!.props.tabIndex).toBe(0);
+    expect(loadedRoot.textContent).toContain('插入当前草稿');
+
+    click(loadedRoot, '手机记忆摘要');
+    const pending = renderZh();
+    expect(pending.textContent).not.toMatch(/手机端摘要正文|插入当前草稿/);
+    click(pending, '加载中');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(renderZh().textContent).toContain('本机没有匹配的摘要');
+    previous.resolve(success);
+    await previous.promise;
+    const refreshed = renderZh();
+    expect(refreshed.textContent).toContain('本机没有匹配的摘要');
+    expect(refreshed.textContent).not.toMatch(/手机端摘要正文|插入当前草稿/);
     unmountHarness(h);
   });
 });
