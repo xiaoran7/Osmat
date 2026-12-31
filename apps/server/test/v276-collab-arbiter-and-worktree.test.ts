@@ -754,6 +754,16 @@ describe('HTTP /v1/collab/* and /v1/arbiter/* Routes', () => {
     });
     expect(mergeRes.status).toBe(200);
     expect(existsSync(join(repo, 'src', 'http-slot.ts'))).toBe(true);
+
+    // Cleanup-pending merged slot (status='merged' with lastError) remains visible in /v1/collab/overview without overlap alerts
+    const retained = (await server.collab.slots.createSlot({ repoPath: repo, taskTitle: 'Cleanup Pending HTTP' })).slot!;
+    writeFileSync(join(retained.worktreePath, 'src', 'http-retained.ts'), 'export const R = 1;\n', 'utf8');
+    expect((await server.collab.slots.mergeSlot(retained.slotId, { cleanupAfterMerge: false })).ok).toBe(true);
+    const ovClean = (await (await fetch(`${url}/v1/collab/overview?workspacePath=${encodeURIComponent(repo)}`)).json()) as {
+      overview: { slots: Array<{ slotId: string }> };
+    };
+    expect(ovClean.overview.slots.some((s) => s.slotId === retained.slotId)).toBe(false);
+    await server.collab.slots.removeSlot(retained.slotId);
   });
 
   it('blocks unread /v1/arbiter/check on dirty tracked files until read and supports sessionId continuity', async () => {

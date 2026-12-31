@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Worktree 顺序合并清理失败（`SLOT_CLEANUP_FAILED`）、中断重启恢复及合并后异常导致的槽位隐藏与残留问题：`listSlots` 与 `scanOverlapRadar` 保留含 `last_error` 的 `merged` 槽位以便 `ContextCollabPanel` 展示错误并支持重试清理或放弃（同时排除在重叠冲突雷达之外且保持禁用"切入对话"）；启动恢复 `reconcileInterruptedMerges` 在工作树存活时自动重建缺失的 `node_modules` 链接，在目录缺失时执行 `git worktree prune`、清理 `osmat/slot/*` 分支并释放 `RepoArbiter` 租约；`git merge --no-ff` 推进主干后立即持久化 `merged` 状态并释放租约，将 `arbiter.addDecision` 异常降级为非致命告警。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。

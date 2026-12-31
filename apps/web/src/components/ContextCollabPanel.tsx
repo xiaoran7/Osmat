@@ -472,14 +472,15 @@ export function ContextCollabPanel({
               Boolean(slot.conflictFiles && slot.conflictFiles.length > 0) ||
               conflictIntents.length > 0;
             const isError = slot.status === 'error';
+            const lastError = slot.lastError?.trim() ?? '';
+            const canRetryCleanup = slot.status === 'merged' && Boolean(lastError);
             const nonRunnable =
               slot.status === 'error' ||
               slot.status === 'merged' ||
               slot.status === 'creating' ||
               slot.status === 'removed';
-            const disableMerge = nonRunnable || mergingId !== null || slot.status === 'merging';
+            const disableMerge = (nonRunnable && !canRetryCleanup) || mergingId !== null || slot.status === 'merging';
             const disableDiscard = mergingId === slot.slotId || slot.status === 'merging';
-            const lastError = slot.lastError?.trim() ?? '';
             return (
               <div key={slot.slotId} className={`ctx-card ctx-collab-slot-card${hasConflict ? ' is-conflict' : ''}${isError ? ' is-error' : ''}`}>
                 <div className="ctx-card-row">

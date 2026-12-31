@@ -729,4 +729,44 @@ describe('ContextCollabPanel & Right Sidebar Collaboration Integration', () => {
     expect(htmlAfter).toContain('<p class="ctx-collab-conflict-line">fatal: ambiguous argument main...HEAD</p>');
     expect(htmlAfter).not.toContain(MESSAGES.zh.collabDiffEmpty);
   });
+
+  it('enables merge cleanup retry and discard on merged slots with lastError while keeping Open Slot Chat disabled', async () => {
+    const cleanupPendingSlot = makeConflictSlot({
+      slotId: 'slot_cleanup_retry',
+      taskTitle: 'Cleanup Pending Merged Slot',
+      status: 'merged',
+      conflictFiles: undefined,
+      conflictIntents: undefined,
+      lastError: 'EBUSY: transient file lock',
+    });
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/collab/overview')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, overview: makeOverview([cleanupPendingSlot]) }) };
+      }
+      if (url.includes('/v1/collab/slots/slot_cleanup_retry/merge')) {
+        return { ok: true, status: 200, json: async () => ({ ok: true, slotId: 'slot_cleanup_retry', baseBranch: 'main', cleanedUp: true }) };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const harness = createLifecycleHarness();
+    const store = makeStore();
+    renderWithHarness(harness, () => ContextCollabPanel({ store }));
+    await new Promise((r) => setTimeout(r, 0));
+
+    const tree = renderWithHarness(harness, () => ContextCollabPanel({ store })) as ReactElement;
+    expect(renderToStaticMarkup(tree)).toContain('EBUSY: transient file lock');
+    expect(findButtonByText(tree, '切入对话')?.props).toMatchObject({ disabled: true });
+    const mergeBtn = findButtonByText(tree, '顺序合并');
+    expect(mergeBtn?.props).toMatchObject({ disabled: false });
+    expect(findButtonByText(tree, '放弃')?.props).toMatchObject({ disabled: false });
+
+    await mergeBtn!.props.onClick?.();
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('/v1/collab/slots/slot_cleanup_retry/merge'),
+      expect.objectContaining({ method: 'POST' }),
+    );
+  });
 });

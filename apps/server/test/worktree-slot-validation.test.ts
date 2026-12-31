@@ -342,7 +342,7 @@ describe('WorktreeSlotManager merge persistence and contained rmSync fallback', 
     expect(afterFail?.lastError).toContain('EBUSY');
     expect(afterFail?.conflictFiles).toBeUndefined();
     expect(afterFail?.conflictIntents).toBeUndefined();
-    expect(mgr.listSlots(repoKey, false)).toEqual([]);
+    expect(mgr.listSlots(repoKey, false).map((s) => s.slotId)).toEqual([slot.slotId]);
     expect(arbiter.getLease('run-locked')).toBeNull();
 
     // Retry of mergeSlot with cleanupAfterMerge=false fails fast with ALREADY_MERGED,
@@ -359,6 +359,7 @@ describe('WorktreeSlotManager merge persistence and contained rmSync fallback', 
     const finalized = mgr.getSlot(slot.slotId);
     expect(finalized?.status).toBe('merged');
     expect(finalized?.lastError).toBeUndefined();
+    expect(mgr.listSlots(repoKey, false)).toEqual([]);
   });
 
   it('keeps merged status and skips restoreSlotLink when removeSlot fails on a retained merged slot', async () => {
