@@ -229,6 +229,8 @@ class SecureConfigStore private constructor(
         val effort: String = "",
         val allowedTools: List<String> = emptyList(),
         val generationParams: WireGenerationParams? = null,
+        val parentSessionId: String = "",
+        val branchedFromEntryId: String = "",
     ) {
         internal fun toJson(
             includeEntries: Boolean = true,
@@ -660,13 +662,12 @@ class SecureConfigStore private constructor(
         newSessionId: String? = null,
         newTitle: String? = null,
         beforeEntry: Boolean = false,
+        groupId: String? = null,
     ): BranchSessionResult = synchronized(sessionIoLock) {
         val previous = ensureSessionsLoaded()
-        val result = SessionStoreSupport.branchSessionInList(previous, sourceSessionId, entryId, newSessionId, newTitle, beforeEntry)
+        val result = SessionStoreSupport.branchSessionInList(previous, sourceSessionId, entryId, newSessionId, newTitle, beforeEntry, groupId)
         if (result is BranchSessionResult.Success) {
-            if (result.allSessions.none { it.id == sourceSessionId }) {
-                throw SessionCapacityExceededException(message = "请先腾出会话空间，创建分支会移除原会话。")
-            }
+            SessionMutationFencing.requireBranchRetainsSource(result, sourceSessionId)
             commitSessionUpdate(result.session, previous, result.allSessions)
         }
         result

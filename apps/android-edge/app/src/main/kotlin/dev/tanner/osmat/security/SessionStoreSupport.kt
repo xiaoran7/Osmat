@@ -187,6 +187,8 @@ internal object SessionStoreSupport {
             generationParams = if (updateGenerationParams) PhoneWireGenerationParams.normalize(generationParams) else current?.generationParams,
             todos = todos ?: current?.todos.orEmpty(),
             allowedTools = normalizeAllowedTools(current?.allowedTools.orEmpty() + allowedTools.orEmpty()),
+            parentSessionId = current?.parentSessionId.orEmpty(),
+            branchedFromEntryId = current?.branchedFromEntryId.orEmpty(),
         )
         if (idx >= 0) mutable[idx] = updated else mutable.add(0, updated)
         val sorted = retainSessions(mutable)
@@ -220,7 +222,7 @@ internal object SessionStoreSupport {
         val nextUpdatedAt = if (archived == true) base.updatedAt else maxOf(now, base.updatedAt)
         val updated = base.copy(
             title = cleanTitle ?: base.title,
-            modelId = modelId?.trim() ?: base.modelId,
+            modelId = modelId?.trim()?.ifEmpty { base.modelId } ?: base.modelId,
             updatedAt = nextUpdatedAt,
             pinned = pinned ?: base.pinned,
             archived = archived ?: base.archived,
@@ -255,7 +257,7 @@ internal object SessionStoreSupport {
         return "${fallback}_$suffix"
     }
 
-    private fun findEntryRef(
+    internal fun findEntryRef(
         record: SecureConfigStore.StoredSessionRecord,
         refs: List<ProjectedEntryRef>,
         targetEntryId: String,
@@ -321,7 +323,7 @@ internal object SessionStoreSupport {
         return out
     }
 
-    private fun sliceBeforeEntry(
+    internal fun sliceBeforeEntry(
         record: SecureConfigStore.StoredSessionRecord,
         refs: List<ProjectedEntryRef>,
         beforeEntryId: String,
@@ -336,7 +338,7 @@ internal object SessionStoreSupport {
         return sanitizeTrailingDanglingTools(record.messages.take(cutIdx))
     }
 
-    private fun sliceInclusiveAtEntry(
+    internal fun sliceInclusiveAtEntry(
         record: SecureConfigStore.StoredSessionRecord,
         refs: List<ProjectedEntryRef>,
         entryId: String,
@@ -382,15 +384,10 @@ internal object SessionStoreSupport {
         newSessionId: String? = null,
         newTitle: String? = null,
         beforeEntry: Boolean = false,
-    ): BranchSessionResult {
-        val source = existing.firstOrNull { it.id == sourceSessionId } ?: return BranchSessionResult.NotFound
-        val sliced = when {
-            beforeEntry -> sliceBeforeEntry(source, projectEntries(source), entryId)
-            entryId.isBlank() -> sanitizeTrailingDanglingTools(source.messages)
-            else -> sliceInclusiveAtEntry(source, projectEntries(source), entryId)
-        } ?: return BranchSessionResult.NotFound
-        return SessionMutationFencing.createBranchResult(existing, source, sliced, newSessionId, newTitle)
-    }
+        groupId: String? = null,
+    ): BranchSessionResult = SessionMutationFencing.branchSessionInList(
+        existing, sourceSessionId, entryId, newSessionId, newTitle, beforeEntry, groupId,
+    )
 
     fun exportSessionMarkdown(
         record: SecureConfigStore.StoredSessionRecord,
@@ -449,6 +446,8 @@ internal object SessionStoreSupport {
         put("groupId", if (record.groupId.isNotBlank()) JsonPrimitive(record.groupId) else JsonNull)
         put("harnessMode", record.harnessMode); put("executionPlane", record.executionPlane); put("strengthProfile", record.strengthProfile)
         put("effort", record.effort)
+        if (record.parentSessionId.isNotBlank()) put("parentSessionId", record.parentSessionId)
+        if (record.branchedFromEntryId.isNotBlank()) put("branchedFromEntryId", record.branchedFromEntryId)
         PhoneWireGenerationParams.normalize(record.generationParams)?.let { put("generationParams", PhoneWireGenerationParams.toJson(it)) }
         put("messageCount", record.messages.size)
         put("todos", buildJsonArray {

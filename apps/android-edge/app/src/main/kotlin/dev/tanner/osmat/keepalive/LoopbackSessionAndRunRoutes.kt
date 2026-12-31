@@ -62,9 +62,8 @@ internal class LoopbackSessionAndRunRoutes(
 
         when {
             method == "GET" && path == "/v1/sessions" -> {
-                val summary = req.query["summary"] == "1" || req.query["summary"].equals("true", ignoreCase = true)
-                val includeArchived = req.query["includeArchived"] == "1" ||
-                    req.query["includeArchived"].equals("true", ignoreCase = true)
+                val summary = SessionBranchPatchSupport.isTruthyQueryFlag(req.query["summary"])
+                val includeArchived = SessionBranchPatchSupport.isTruthyQueryFlag(req.query["includeArchived"])
                 val list = configStore.listSessions()
                     .let { records -> if (includeArchived) records else records.filterNot { it.archived } }
                     .sortedWith(compareByDescending<SecureConfigStore.StoredSessionRecord> { it.pinned }.thenByDescending { it.updatedAt })
@@ -271,11 +270,7 @@ internal class LoopbackSessionAndRunRoutes(
                         ?.mapNotNull { it.strOrNull()?.trim()?.takeIf(String::isNotEmpty) }
                         ?.distinct()
                     val parsedGen = PhoneWireGenerationParams.parseOrRespond(body, respond) ?: return true
-                    val groupIdPatch = when {
-                        !body.containsKey("groupId") -> null
-                        body["groupId"] is JsonNull -> ""
-                        else -> body["groupId"].strOrNull()?.trim() ?: ""
-                    }
+                    val groupIdPatch = SessionBranchPatchSupport.parseGroupIdPatch(body)
                     val updated = try {
                         configStore.patchSessionMetadata(
                             sessionId = sessionId,
@@ -300,7 +295,13 @@ internal class LoopbackSessionAndRunRoutes(
                     if (updated == null) respond(404, """{"ok":false,"error":"session_not_found"}""")
                     else respond(200, buildJsonObject {
                         put("ok", true)
-                        put("session", updated.toJson(includeEntries = req.query["summary"] != "1", activeAccount = activeAccountScope()))
+                        put(
+                            "session",
+                            updated.toJson(
+                                includeEntries = !SessionBranchPatchSupport.isTruthyQueryFlag(req.query["summary"]),
+                                activeAccount = activeAccountScope(),
+                            ),
+                        )
                     }.toString())
                     return true
                 }
@@ -355,16 +356,19 @@ internal class LoopbackSessionAndRunRoutes(
                     respond(400, """{"ok":false,"error":"invalid_json"}""")
                     return true
                 }
-                val before = body["beforeEntryId"].strOrNull()?.trim()
-                if (before != null && before.isEmpty()) {
+                val parsed = SessionBranchPatchSupport.parseBranchRequest(body) ?: run {
                     respond(400, """{"ok":false,"error":"invalid_entry_id"}""")
                     return true
                 }
-                val entryId = before ?: body["entryId"].strOrNull().orEmpty()
-                val newSessionId = body["newSessionId"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-                val newTitle = body["newTitle"].strOrNull() ?: body["title"].strOrNull()
                 val result = try {
-                    configStore.branchSessionWithResult(sessionId, entryId, newSessionId, newTitle, beforeEntry = before != null)
+                    configStore.branchSessionWithResult(
+                        sessionId,
+                        parsed.entryId,
+                        parsed.newSessionId,
+                        parsed.newTitle,
+                        beforeEntry = parsed.beforeEntry,
+                        groupId = parsed.groupId,
+                    )
                 } catch (err: SessionCapacityExceededException) {
                     respondSessionCapacityExceeded(respond, err)
                     return true

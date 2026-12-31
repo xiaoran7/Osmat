@@ -121,12 +121,48 @@ internal object SessionMutationFencing {
         return emptyList()
     }
 
+    internal fun branchSessionInList(
+        existing: List<SecureConfigStore.StoredSessionRecord>,
+        sourceSessionId: String,
+        entryId: String,
+        newSessionId: String? = null,
+        newTitle: String? = null,
+        beforeEntry: Boolean = false,
+        groupId: String? = null,
+    ): BranchSessionResult {
+        val source = existing.firstOrNull { it.id == sourceSessionId } ?: return BranchSessionResult.NotFound
+        val refs = SessionStoreSupport.projectEntries(source)
+        val (sliced, resolvedBranchedFromEntryId) = when {
+            beforeEntry -> {
+                val kept = SessionStoreSupport.sliceBeforeEntry(source, refs, entryId)
+                    ?: return BranchSessionResult.NotFound
+                kept to SessionStoreSupport.projectEntries(source.copy(messages = kept)).lastOrNull()?.entryId.orEmpty()
+            }
+            entryId.isBlank() -> {
+                val kept = SessionStoreSupport.sanitizeTrailingDanglingTools(source.messages)
+                kept to SessionStoreSupport.projectEntries(source.copy(messages = kept)).lastOrNull()?.entryId.orEmpty()
+            }
+            else -> {
+                val hit = SessionStoreSupport.findEntryRef(source, refs, entryId)
+                    ?: return BranchSessionResult.NotFound
+                val kept = SessionStoreSupport.sliceInclusiveAtEntry(source, refs, entryId)
+                    ?: return BranchSessionResult.NotFound
+                kept to if (kept.isEmpty()) "" else hit.entryId
+            }
+        }
+        return createBranchResult(
+            existing, source, sliced, newSessionId, newTitle, resolvedBranchedFromEntryId, groupId,
+        )
+    }
+
     fun createBranchResult(
         existing: List<SecureConfigStore.StoredSessionRecord>,
         source: SecureConfigStore.StoredSessionRecord,
         slicedMessages: List<SecureConfigStore.StoredSessionMessage>,
         newSessionId: String? = null,
         newTitle: String? = null,
+        branchedFromEntryId: String = "",
+        groupId: String? = null,
     ): BranchSessionResult {
         val explicitId = newSessionId?.trim()?.takeIf { it.isNotEmpty() }
         val existingIds = existing.mapTo(HashSet(existing.size * 2)) { it.id }
@@ -136,6 +172,7 @@ internal object SessionMutationFencing {
         val now = System.currentTimeMillis()
         val id = explicitId ?: generateBranchSessionId(existingIds, now)
         val title = newTitle?.trim()?.takeIf { it.isNotEmpty() } ?: "${source.title} (分支)"
+        val resolvedGroupId = groupId?.trim() ?: source.groupId
         val branched = SecureConfigStore.StoredSessionRecord(
             id = id,
             title = title,
@@ -145,18 +182,27 @@ internal object SessionMutationFencing {
             messages = slicedMessages,
             pinned = false,
             archived = false,
-            groupId = source.groupId,
+            groupId = resolvedGroupId,
             harnessMode = source.harnessMode,
             executionPlane = source.executionPlane,
             strengthProfile = source.strengthProfile,
             effort = source.effort,
             todos = projectTodosForKeptPrefix(source.messages, slicedMessages, source.todos),
             allowedTools = source.allowedTools,
+            generationParams = source.generationParams,
+            parentSessionId = source.id,
+            branchedFromEntryId = branchedFromEntryId.trim(),
         )
         val mutable = existing.toMutableList()
         mutable.add(0, branched)
         val sorted = SessionStoreSupport.retainSessions(mutable)
         return BranchSessionResult.Success(session = branched, allSessions = sorted)
+    }
+
+    internal fun requireBranchRetainsSource(result: BranchSessionResult.Success, sourceSessionId: String) {
+        if (result.allSessions.none { it.id == sourceSessionId }) {
+            throw SessionCapacityExceededException(message = "请先腾出会话空间，创建分支会移除原会话。")
+        }
     }
 
     internal fun generateBranchSessionId(existingIds: Set<String>, nowMs: Long = System.currentTimeMillis()): String {
