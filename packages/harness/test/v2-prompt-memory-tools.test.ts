@@ -1,11 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  FileCheckpointRecord,
-  RunStreamSseEvent,
-  TodoChecklistItem,
-  WireConversationMessage,
-  WireToolSchema,
-} from '@osmat/protocol';
+import type { FileCheckpointRecord, RunStreamSseEvent, TodoChecklistItem, WireConversationMessage, WireToolSchema } from '@osmat/protocol';
 import {
   DeclarativeMemoryStore,
   MEMORY_CHAR_LIMIT,
@@ -25,6 +19,7 @@ import {
   runAdaptiveAgentLoop,
   runCompressionCommitFence,
   scanSkillContent,
+  truncateAgentsMdSmart,
 } from '../src/index.js';
 import { getOrCompileSessionPrompt } from '../src/system-prompt-engine.js';
 import { CLAUDE_MODEL, createScriptedStream, createV2Workspace, makeCall, makeDiy } from './helpers/v2-test-fixtures.js';
@@ -38,6 +33,19 @@ import { CLAUDE_MODEL, createScriptedStream, createV2Workspace, makeCall, makeDi
  */
 
 describe('@osmat/harness v2.0 — 3-Tier System Prompt & SessionPromptCache', () => {
+  it('counts long omitted headings against the AGENTS.md budget without losing the tail or heading metadata', () => {
+    const heading = '# ' + 'w'.repeat(4500);
+    const head = 'A'.repeat(16800);
+    const tail = 'B'.repeat(4800);
+    const result = truncateAgentsMdSmart([head, heading, tail].join('\n'));
+    expect(result.text.length).toBeLessThanOrEqual(24000);
+    expect(result.text.startsWith(head)).toBe(true);
+    expect(result.text.endsWith(tail)).toBe(true);
+    expect(result.text).toContain('smart-truncated');
+    expect(result.omittedHeadings).toEqual([heading]);
+    expect(truncateAgentsMdSmart(heading, 20).text.length).toBeLessThanOrEqual(20);
+  });
+
   it('compiles byte-identical stable layer, smart-truncates oversized AGENTS.md, and freezes prompt until compression', async () => {
     const diy = makeDiy();
     const decision = routeTaskAndModel(CLAUDE_MODEL, analyzeTaskPrompt('重构模块', 'desktop'), diy, 'pi-sovereign');

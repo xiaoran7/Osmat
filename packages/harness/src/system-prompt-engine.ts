@@ -134,11 +134,13 @@ export function truncateAgentsMdSmart(
       ? `Omitted headings: ${omittedHeadings.join(' | ')}`
       : 'No Markdown headings detected in omitted middle span.';
 
-  const notice = [
-    '',
-    `<!-- [AGENTS.md smart-truncated: omitted ${middle.length} chars between head 70% (${headLen}) and tail 20% (${tailLen}). ${headingSummary}. Call read_file("AGENTS.md", { offsetLine, limitLines }) if needed.] -->`,
-    '',
-  ].join('\n');
+  const prefix = `\n<!-- [AGENTS.md smart-truncated: omitted ${middle.length} chars between head 70% (${headLen}) and tail 20% (${tailLen}). `;
+  const suffix = '. Call read_file("AGENTS.md", { offsetLine, limitLines }) if needed.] -->\n';
+  const budget = maxChars - headLen - tailLen;
+  const room = budget - prefix.length - suffix.length;
+  const notice = room < 1
+    ? '\n…\n'.slice(0, budget)
+    : prefix + (headingSummary.length <= room ? headingSummary : headingSummary.slice(0, room - 1) + '…') + suffix;
 
   return {
     text: `${head}${notice}${tail}`,
