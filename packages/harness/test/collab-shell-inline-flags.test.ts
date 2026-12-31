@@ -116,6 +116,17 @@ describe('collab shell guard attached inline script flags', () => {
       'sed "$SCRIPT" src/ok.ts',
       'sed -i -es/a/b/',
       'sed -i -e',
+      "sed -n '1e touch x' README.md",
+      "sed -n '1s/^.*/echo x/e' README.md",
+      "sed 's/a/b/ge' README.md",
+      "sed 's/a/b/2e' README.md",
+      "sed '1,2e' README.md",
+      "sed '{e}' README.md",
+      "sed 'p;e' README.md",
+      "sed -e 'e id' README.md",
+      "sed -ne'1e id' README.md",
+      "sed 's|a|b|ge' README.md",
+      "printf 'echo x\\n' | sed 'e'",
     ]) {
       const ro = detectDestructiveGitCommand(cmd, 'readonly');
       expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
@@ -138,6 +149,7 @@ describe('collab shell guard attached inline script flags', () => {
       'sed -n "1,5W src/out.ts" src/ok.ts',
       'sed "s/a/b/gw src/out.ts" src/ok.ts',
       'sed -i "s/a/b/w src/out.ts" src/ok.ts',
+      "sed -n 's/a/b/w src/edge.ts' src/a.ts",
     ]) {
       expect(detectDestructiveGitCommand(cmd, 'readonly').code, `readonly: ${cmd}`).toBe('READONLY_MODE');
       expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `in-scope: ${cmd}`).toBe(false);
@@ -164,6 +176,10 @@ describe('collab shell guard attached inline script flags', () => {
       "sed -n 'w /dev/null' src/auth.ts",
       "sed 's/a/b/w /dev/null' src/auth.ts",
       'sed -n "1,20p" "$INPUT_FILE"',
+      "sed 's/foo/edge/g' src/a.ts",
+      "sed '/echo/p' src/a.ts",
+      "sed ':end;p' src/a.ts",
+      "sed '# e' src/a.ts",
     ]) {
       expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `readonly: ${cmd}`).toBe(false);
       expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `scoped_shared: ${cmd}`).toBe(false);
