@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复远端会话历史刷新与后台预加载结算终态失败时未透传请求观测时间戳，导致网络耗时 `>= 1ms` 时 `bindingStateAtMs` 被响应到达时刻抬高并误拒同响应 `bindingUpdate`（控制权释放或同游标元数据更新）的问题：为 `HistorySource.onTurnFailed` 与 `settleHistoryFailure` 新增可选 `observedAtMs` 参数，在 `useAgentHubStore` 与 `agentHubPreload` 中透传请求发起时间戳，同时保留实时 SSE 默认 `Date.now()` 与 `#1937` 滞后控制权翻转围栏，并补充回归单元测试。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。

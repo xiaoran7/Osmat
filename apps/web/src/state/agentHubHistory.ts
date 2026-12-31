@@ -19,7 +19,7 @@ import type { ActiveRemoteTarget } from './useAgentHubActions';
 
 export type HistorySource = () => {
   runners: readonly RemoteRunnerInfo[];
-  onTurnFailed?: (failure: FailedRemoteTurn) => void;
+  onTurnFailed?: (failure: FailedRemoteTurn, observedAtMs?: number) => void;
   streamConnected?: boolean;
   sessions: readonly RemoteSessionInfo[];
   alreadyPreviewed: Set<string>;
@@ -58,12 +58,20 @@ export function hasLoadedHistory(events: readonly RemoteEventEnvelope[]) {
   return hasTranscriptContent(events) || events.some(frame => interruptedTurnIds(toCoreRemoteEvent(frame).payload.event).length > 0);
 }
 
-export function settleHistoryFailure(source: HistorySource, target: ActiveRemoteTarget, events: readonly RemoteEventEnvelope[]) {
+export function settleHistoryFailure(
+  source: HistorySource,
+  target: ActiveRemoteTarget,
+  events: readonly RemoteEventEnvelope[],
+  observedAtMs?: number,
+) {
   const context = source();
   const session = context.sessions.find(item => item.runnerId === target.runnerId && item.hubSessionId === target.hubSessionId);
   if (!context.onTurnFailed || !session || (!session.currentTurnId && (events.at(-1)?.cursor ?? 0) <= (session.bindingCursor ?? 0))) return;
   const failure = latestFailedTurn(events, target);
-  if (failure) context.onTurnFailed(failure);
+  if (failure) {
+    if (observedAtMs === undefined) context.onTurnFailed(failure);
+    else context.onTurnFailed(failure, observedAtMs);
+  }
 }
 
 export function shouldPreferLocalBackgroundPoll(params: {

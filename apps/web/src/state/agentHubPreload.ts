@@ -541,7 +541,7 @@ export function createRemotePreloader(
     const live = latest?.previewEvents?.length ? filterOutPreviewEvents(latest.events, latest.previewEvents) : (latest?.events ?? []);
     const events = mergeHistoryWithLiveEvents(result, cached, live);
     if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct))) return false;
-    settleHistoryFailure(source, target, events);
+    settleHistoryFailure(source, target, events, detailRequestedAt);
     const detailCursor = normalizePositiveCursor(result.detail?.cursor);
     const bindingSnapshot: CachedRemoteBindingSnapshot | undefined = result.detail?.binding
       ? {
