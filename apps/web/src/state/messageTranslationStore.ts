@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { useSyncExternalStore } from 'react';
+import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import { fetchWithAndroidLoopbackAuth, resolveHubApiUrl } from './productApiClient';
 import { normalizeSseChunk, parseSseBlock } from './productSseFraming';
 
@@ -425,3 +426,5 @@ export function clearMessageTranslations(): void {
   snapshotCache.clear();
   for (const listener of listeners) listener();
 }
+
+registerPlatformTenantCacheResetHook(clearMessageTranslations);
