@@ -276,7 +276,9 @@ export async function consumeGatewaySessionsPreload(
     return result;
   }
   if (!result.ok && result.status === 429) {
-    return result;
+    if (!result.retryAfterMs) return result;
+    const remaining = getGatewaySessionsPreloadRateLimit(expectedScope);
+    return remaining ? { ...result, retryAfterMs: remaining.retryAfterMs } : null;
   }
   return null;
 }

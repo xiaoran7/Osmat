@@ -299,6 +299,21 @@ describe('gateway cold-start preload and eager leak elimination', () => {
     expect(getGatewaySessionsPreloadRateLimit('account-b:workspace-b')).toBeNull();
   });
 
+  it.each([3000, 6000])('accounts for %i ms elapsed before consuming a preloaded 429', async elapsed => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', async () => new Response('{}', { status: 429, headers: { 'retry-after': '5' } }));
+      const scope = 'user-a:ws-a';
+      await startGatewaySessionsPreload(scope);
+      vi.advanceTimersByTime(elapsed);
+      const result = await consumeGatewaySessionsPreload(scope);
+      if (elapsed < 5000) expect(result?.retryAfterMs).toBe(5000 - elapsed);
+      else expect(result).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('honors HTTP 429 Retry-After on preload without immediate duplicate fetches until cooldown expires', async () => {
     vi.useFakeTimers();
     try {
