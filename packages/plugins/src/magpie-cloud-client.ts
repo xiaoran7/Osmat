@@ -573,7 +573,7 @@ export class MagpieCloudClient {
       .filter((x): x is MagpieMcpServerInfo => x !== null);
   }
 
-  public async listMcpTools(server: string): Promise<{
+  public async listMcpTools(server: string, signal?: AbortSignal): Promise<{
     ok: boolean;
     server: string;
     tools: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }>;
@@ -593,6 +593,7 @@ export class MagpieCloudClient {
       body: payload,
       headers: { Accept: 'application/json, text/event-stream' },
       timeoutMs: this.timeoutMs,
+      signal,
       responseMode: 'mcp',
     });
     const rpcObj = parseMcpRpcResponse(res, payload.id);
@@ -628,7 +629,12 @@ export class MagpieCloudClient {
     return { ok: true, server: cleanServer, tools };
   }
 
-  public async callMcpTool(server: string, toolName: string, args: Record<string, unknown> = {}): Promise<MagpieMcpCallResult> {
+  public async callMcpTool(
+    server: string,
+    toolName: string,
+    args: Record<string, unknown> = {},
+    signal?: AbortSignal,
+  ): Promise<MagpieMcpCallResult> {
     const cleanServer = server.trim();
     if (!/^[a-z0-9_-]{1,48}$/i.test(cleanServer)) {
       return { ok: false, server: cleanServer, tool: toolName, contentText: '', error: 'Invalid MCP server name.' };
@@ -643,6 +649,7 @@ export class MagpieCloudClient {
       body: payload,
       headers: { Accept: 'application/json, text/event-stream' },
       timeoutMs: this.hasExplicitTimeout ? this.timeoutMs : Math.max(this.timeoutMs, 15_000),
+      signal,
       responseMode: 'mcp',
     });
     const rpcObj = parseMcpRpcResponse(res, payload.id);
