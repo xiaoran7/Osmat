@@ -9,10 +9,8 @@ use rusqlite::{Connection, OpenFlags};
 use super::{
     CollectorError,
     claude_trash::{move_all_into, written_within},
-    codex::codex_threads_cache,
-    codex_enrich::{
-        clear_codex_enrichment_cache, parse_codex_subagent_meta, strip_windows_verbatim,
-    },
+    clear_codex_catalog,
+    codex_enrich::{parse_codex_subagent_meta, strip_windows_verbatim},
     home_dir,
 };
 
@@ -255,9 +253,6 @@ pub(crate) fn delete_codex_session_in(
         }
     }
 
-    if let Ok(mut guard) = codex_threads_cache().write() {
-        *guard = None;
-    }
-    clear_codex_enrichment_cache();
+    clear_codex_catalog();
     Ok(trash)
 }

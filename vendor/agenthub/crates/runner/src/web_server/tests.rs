@@ -1104,4 +1104,34 @@ fn dashboard_summary_excludes_gateway_plugins_and_emits_category() {
     assert_eq!(by_id["readonly_tool"]["category"], "tool");
 }
 
+#[test]
+fn dashboard_plugin_install_requires_confirmation_and_defaults_disabled() {
+    let js = dashboard_js_embedded();
+    let install_start = js
+        .find("async function installPluginById(")
+        .expect("installPluginById must exist in embedded dashboard JS");
+    let install_end = install_start
+        + js[install_start..]
+            .find("async function togglePluginById(")
+            .expect("togglePluginById must follow installPluginById");
+    let install_fn = &js[install_start..install_end];
+
+    assert!(
+        install_fn.contains("askQuestion("),
+        "installPluginById must confirm via askQuestion before posting"
+    );
+    assert!(
+        install_fn.contains("buildPluginInstallConfirm("),
+        "installPluginById must build confirmation copy with plugin metadata and security warning"
+    );
+    assert!(
+        js.contains("安全提示：插件会在本机以无沙箱宿主子进程方式运行，请仅从受信任来源安装。"),
+        "embedded dashboard JS must include the unsandboxed host subprocess security warning"
+    );
+    assert!(
+        !install_fn.contains("enable_after: true") && !install_fn.contains("enable_after:true"),
+        "installPluginById must not hardcode enable_after: true"
+    );
+}
+
 mod icons;

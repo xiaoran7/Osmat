@@ -532,9 +532,6 @@ export function useTauriDesktopLifecycle(layoutKey?: string): void {
     let rafInner = 0;
     const unbindPrepareRelease = bindTauriPrepareReleaseListener();
 
-    if (typeof document !== 'undefined') {
-      document.documentElement.dataset.desktopHost = 'true';
-    }
     const isDark =
       typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark';
     void syncDesktopWindowTheme(isDark, readDesktopThemeMode(isDark));

@@ -63,7 +63,18 @@ pub(crate) use collector_magpie::*;
 pub use collector_magpie::{
     MAGPIE_LEDGER_DISABLE_ENV, is_magpie_ledger_disabled, set_magpie_ledger_disabled,
 };
-pub use collector_magpie::{MagpieUsageSource, magpie_usage_source, set_magpie_usage_source};
+pub use collector_magpie::{
+    MagpieUsageSource, magpie_usage_source, select_magpie_usage_source_from_plugins,
+    set_magpie_usage_source, sync_magpie_usage_source_from_plugins,
+};
+
+pub mod plugin_ingest;
+pub use plugin_ingest::{
+    PLUGIN_USAGE_SCHEMA_VERSION, PluginUsageIngestError, PluginUsageIngestOutcome,
+    SanitizedPluginUsageBatch, SanitizedPluginUsageRecord, clear_plugin_usage_records,
+    ingest_plugin_usage_batch, ingest_plugin_usage_batch_with_routed,
+    parse_sanitized_plugin_usage_json, validate_and_map_plugin_record,
+};
 
 pub mod collector_claude;
 pub(crate) use collector_claude::*;
@@ -83,5 +94,7 @@ pub use digest::*;
 
 #[cfg(test)]
 pub(crate) mod magpie_parity_tests;
+#[cfg(test)]
+pub(crate) mod plugin_ingest_tests;
 #[cfg(test)]
 pub(crate) mod tests;

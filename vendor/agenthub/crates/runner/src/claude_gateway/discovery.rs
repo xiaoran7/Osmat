@@ -315,6 +315,42 @@ pub(crate) fn gateway_pair_from_values(
     Some((base_url.to_string(), auth_token.to_string()))
 }
 
+pub(crate) const DESKTOP_GATEWAY_CACHE_TTL: Duration = Duration::from_secs(10);
+
+pub(crate) fn current_desktop_gateway_cache_key() -> DesktopGatewayCacheKey {
+    (
+        current_builtin_magpie_fallback(),
+        crate::plugins::state_generation(),
+    )
+}
+
+pub(crate) fn discover_claude_desktop_gateway_outcome_cached<F>(
+    cache: &RwLock<Option<DesktopGatewayCacheEntry>>,
+    key: DesktopGatewayCacheKey,
+    now: Instant,
+    ttl: Duration,
+    load: F,
+) -> ClaudeGatewayDiscoveryOutcome
+where
+    F: FnOnce() -> ClaudeGatewayDiscoveryOutcome,
+{
+    if let Ok(guard) = cache.read()
+        && let Some((cached_at, cached_key, ref cached_outcome)) = *guard
+        && cached_key == key
+        && now.saturating_duration_since(cached_at) < ttl
+    {
+        return cached_outcome.clone();
+    }
+
+    let outcome = load();
+
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((now, key, outcome.clone()));
+    }
+
+    outcome
+}
+
 /// Discovers active gateway configuration specifically for Claude Desktop (`claude-desktop`).
 pub fn discover_claude_desktop_gateway() -> Option<ClaudeGatewayProfile> {
     discover_claude_desktop_gateway_outcome().profile
@@ -324,27 +360,20 @@ pub fn discover_claude_desktop_gateway() -> Option<ClaudeGatewayProfile> {
 /// specifically for Claude Desktop (`claude-desktop`).
 pub fn discover_claude_desktop_gateway_outcome() -> ClaudeGatewayDiscoveryOutcome {
     #[cfg(not(test))]
-    if !is_builtin_magpie_discovery_disabled()
-        && let Ok(guard) = CLAUDE_DESKTOP_GATEWAY_CACHE.read()
-        && let Some((cached_at, ref cached)) = *guard
-        && cached_at.elapsed() < Duration::from_secs(10)
     {
-        return ClaudeGatewayDiscoveryOutcome {
-            profile: cached.clone(),
-            migration_hint: None,
-        };
+        discover_claude_desktop_gateway_outcome_cached(
+            &CLAUDE_DESKTOP_GATEWAY_CACHE,
+            current_desktop_gateway_cache_key(),
+            Instant::now(),
+            DESKTOP_GATEWAY_CACHE_TTL,
+            discover_claude_desktop_gateway_outcome_uncached,
+        )
     }
 
-    let outcome = discover_claude_desktop_gateway_outcome_uncached();
-
-    #[cfg(not(test))]
-    if !is_builtin_magpie_discovery_disabled()
-        && let Ok(mut guard) = CLAUDE_DESKTOP_GATEWAY_CACHE.write()
+    #[cfg(test)]
     {
-        *guard = Some((Instant::now(), outcome.profile.clone()));
+        discover_claude_desktop_gateway_outcome_uncached()
     }
-
-    outcome
 }
 
 pub(crate) struct DesktopDiscoveryContext<'a> {
