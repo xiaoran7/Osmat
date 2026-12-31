@@ -462,7 +462,8 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
       : scopedImages.map((img) => ({ mediaType: img.mediaType, dataBase64: img.dataBase64, name: img.name }));
     const submittedDraft = opts?.overrideText === undefined ? getComposerText() : '';
     const trimmedInput = (opts?.overrideText ?? submittedDraft).trim();
-    const rawBody = trimmedInput ? expandSlashCommandPrompt(trimmedInput, commandsRef?.current ?? []).text : '';
+    const rawBody = opts?.alreadyExpanded || isSingleRetry
+      ? trimmedInput : expandSlashCommandPrompt(trimmedInput, commandsRef?.current ?? []).text;
     const fullPrompt = formatQuotedPrompt(rawBody, scopedQuotes) || (useImages.length > 0 ? '请分析附带的图片。' : '');
     if (!fullPrompt && !isSingleRetry) return false;
 

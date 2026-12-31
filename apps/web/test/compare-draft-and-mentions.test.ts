@@ -317,7 +317,7 @@ describe('submitLocalOrComparePrompt & resolveLocalSubmissionTargets draft clear
     });
     expect(sendComparePrompt).toHaveBeenCalledWith(
       ['claude-sonnet-4', 'gpt-4o'],
-      expect.objectContaining({ overrideText: 'Review src/app.ts' }),
+      expect.objectContaining({ overrideText: 'Review src/app.ts', alreadyExpanded: true }),
     );
     compareAccepted?.();
     expect(setComposerText).toHaveBeenCalledWith('');
@@ -349,7 +349,7 @@ describe('submitLocalOrComparePrompt & resolveLocalSubmissionTargets draft clear
       draftScopeKeyRef,
       composerTextRef,
     });
-    expect(sendPrompt).toHaveBeenCalledWith('Review src/index.ts', undefined, expect.any(Object));
+    expect(sendPrompt).toHaveBeenCalledWith('Review src/index.ts', undefined, expect.objectContaining({ alreadyExpanded: true }));
     singleAccepted?.();
     expect(setComposerText).toHaveBeenCalledWith('');
     expect(readSessionDraft(scopeKey)).toBe('');

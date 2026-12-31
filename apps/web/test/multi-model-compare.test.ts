@@ -743,6 +743,22 @@ describe('useCompareRunActions lifecycle hardening', () => {
     expect(abortSignals[1]?.aborted).toBe(true);
   });
 
+  it('treats an expanded template as literal compare input but still expands direct commands', async () => {
+    const prompts: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (!String(url).endsWith('/v1/runs/compare')) return Response.json({ ok: true });
+      prompts.push(JSON.parse(String(init?.body)).prompt);
+      return new Response('', { headers: { 'Content-Type': 'text/event-stream' } });
+    }));
+    const commandsRef = { current: [{ id: 'translate', body: 'Translate $ARGUMENTS' }] };
+    const overrideText = '/translate README.md';
+    for (const alreadyExpanded of [true, false]) {
+      const { render } = await mountCompareActions({ commandsRef });
+      await render().sendComparePrompt(['claude-sonnet-4', 'gpt-4o'], { overrideText, alreadyExpanded });
+    }
+    expect(prompts).toEqual([overrideText, 'Translate README.md']);
+  });
+
   it('sends resolved agentId (targetSession.agentId -> selectedAgentId -> osmat) to /v1/runs/compare', async () => {
     const sentAgentIds: string[] = [];
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {

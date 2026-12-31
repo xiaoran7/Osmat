@@ -139,7 +139,8 @@ export function submitLocalOrComparePrompt(params: {
   };
   if (compareModelIds.length >= MIN_COMPARE_TARGETS && store.sendComparePrompt) {
     void store.sendComparePrompt([...compareModelIds], {
-      overrideText: cleanedPrompt !== composerText ? cleanedPrompt : undefined,
+      overrideText: params.expandedPrompt ?? (cleanedPrompt !== composerText ? cleanedPrompt : undefined),
+      ...(params.expandedPrompt !== undefined ? { alreadyExpanded: true } : {}),
       onAccepted,
     });
     return;
@@ -156,6 +157,7 @@ export function submitLocalOrComparePrompt(params: {
     onError: store.pushToast,
     onReady: (resolvedDocuments) => {
       void store.sendPrompt(params.expandedPrompt, undefined, {
+        ...(params.expandedPrompt !== undefined ? { alreadyExpanded: true } : {}),
         onAccepted,
         ...(resolvedDocuments?.length ? { documents: resolvedDocuments } : {}),
       });

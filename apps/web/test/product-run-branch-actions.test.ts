@@ -104,6 +104,17 @@ describe('useProductRunBranchActions on legacy flat sessions', () => {
     expect(calls[1]?.opts?.branchParentId).toBeNull();
   });
 
+  it('keeps retried text literal but lets a newly edited slash command expand', async () => {
+    const session = makeLegacyFlatSession();
+    session.entries[2]!.content = '/translate README.md';
+    const { actions, calls } = createActions(session);
+    await actions.regenerateFromEntry('a2');
+    await actions.retryLastTurn();
+    await actions.editUserEntryAndRerun('u2', '/translate README.md');
+    await actions.editUserEntryAndRerun('u2', '/translate NEW.md');
+    expect(calls.map((call) => call.opts?.alreadyExpanded)).toEqual([true, true, true, false]);
+  });
+
   it('regenerateFromEntry resolves a1 for Turn 2 assistant and null for Turn 1 assistant in server-hub mode', async () => {
     const { actions, calls } = createActions(makeLegacyFlatSession(), 'server-hub');
 

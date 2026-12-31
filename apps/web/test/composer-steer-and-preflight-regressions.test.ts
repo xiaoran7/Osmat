@@ -431,7 +431,7 @@ describe('Local mid-run steering acceptance-gated draft clear & promoting serial
     });
     expect(resTrue).toBe(true);
     expect(harnessOk.sendPromptRef.current).toHaveBeenCalledWith('settled prompt', 'sess_1', {
-      onAccepted: onAcceptedForwarded,
+      alreadyExpanded: true, onAccepted: onAcceptedForwarded,
     });
     expect(onAcceptedForwarded).toHaveBeenCalledTimes(1);
   });

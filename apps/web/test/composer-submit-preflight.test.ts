@@ -17,6 +17,7 @@ import {
   MAX_REMOTE_COMMAND_BYTES,
   type PersistentChatSession,
 } from '@osmat/protocol';
+import { submitLocalOrComparePrompt } from '../src/components/MultiModelTargetPicker';
 import { OsmatRemoteComposer } from '../src/components/OsmatRemoteComposer';
 import { I18nProvider } from '../src/i18n/messages';
 import { remotePermissionSettings } from '../src/lib/composerPermissions';
@@ -424,6 +425,33 @@ describe('Local Welcome sendPrompt transactional rollback & acceptance timing', 
       getSessions: () => sessionsState,
     };
   }
+
+  it('submits a filled slash template literally and expands raw commands only once', async () => {
+    const sessionId = 'sess_literal';
+    const harness = createRunActionsHarness({
+      commandsRef: { current: [{ id: 'translate', body: 'Translate $ARGUMENTS' }] },
+      activeSessionIdRef: { current: sessionId },
+      streamingRunRef: { current: {
+        runId: 'busy', sessionId, startedAtMs: 1,
+        thinkingText: '', assistantText: '', activeTools: [], todos: [],
+      } },
+    });
+    const submittedDraft = '/literal';
+    const expandedPrompt = '/translate README.md';
+    const store = {
+      sendPrompt: harness.sendPrompt, setComposerText: vi.fn(), connectionMode: 'server-hub',
+    } as unknown as OsmatProductStore;
+    submitLocalOrComparePrompt({
+      store, compareModelIds: [], cleanedPrompt: expandedPrompt, expandedPrompt,
+      composerText: submittedDraft, submittedDraft, submittedScopeKey: sessionId,
+      composerTextRef: { current: submittedDraft }, draftScopeKeyRef: { current: sessionId },
+    });
+    await harness.sendPrompt(expandedPrompt);
+    await harness.sendPrompt(expandedPrompt, sessionId, { queuedId: 'q1' });
+    expect(vi.mocked(harness.deps.enqueuePrompt).mock.calls.map(([text]) => text)).toEqual([
+      '/translate README.md', 'Translate README.md', '/translate README.md',
+    ]);
+  });
 
   it('preserves text, quotes, and images and releases startingRunRef when createProductSession rejects', async () => {
     vi.spyOn(productApiClient, 'createProductSession').mockRejectedValueOnce(new Error('database locked'));

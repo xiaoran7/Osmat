@@ -170,7 +170,8 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       : scopedDocs.map((d) => ({ mediaType: d.mediaType, dataBase64: d.dataBase64, name: d.name, ...(d.extractedText ? { extractedText: d.extractedText } : {}) }));
     const submittedDraft = overrideText === undefined ? getComposerText() : '';
     const trimmedInput = (overrideText ?? submittedDraft).trim();
-    const rawBody = trimmedInput ? expandSlashCommandPrompt(trimmedInput, commandsRef?.current ?? []).text : '';
+    const rawBody = opts?.alreadyExpanded || opts?.queuedId
+      ? trimmedInput : expandSlashCommandPrompt(trimmedInput, commandsRef?.current ?? []).text;
     if (!rawBody && scopedQuotes.length === 0 && useImages.length === 0 && useDocs.length === 0) return false;
     const defaultAttachPrompt = useDocs.length > 0 && useImages.length === 0 ? '请分析附带的文档。' : useImages.length > 0 ? '请分析附带的图片。' : '';
     const fullPrompt = formatQuotedPrompt(rawBody, scopedQuotes) || defaultAttachPrompt;
@@ -674,6 +675,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
       const targetSid = opts?.targetSessionId ?? activeSessionIdRef.current;
       if (queuedId || !targetSid) return false;
       return sendPromptRef.current(clean, targetSid, {
+        alreadyExpanded: true,
         ...(images?.length ? { images } : {}), ...(docs?.length ? { documents: docs } : {}), onAccepted: opts?.onAccepted,
       });
     }

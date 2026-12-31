@@ -134,6 +134,7 @@ export interface ActiveCompareRun {
 }
 
 export interface SendComparePromptOptions {
+  alreadyExpanded?: boolean;
   overrideText?: string;
   targetSessionId?: string;
   sharedUserEntryId?: string;
@@ -382,6 +383,7 @@ export interface OsmatProductStore {
     overrideText?: string,
     targetSessionId?: string,
     opts?: {
+      alreadyExpanded?: boolean;
       images?: WireImageAttachment[];
       documents?: WireDocumentAttachment[];
       truncateBeforeEntryId?: string;

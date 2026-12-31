@@ -18,6 +18,7 @@ import type { ActiveStreamingRun, ConnectionRuntimeMode } from '../types/product
 import { getSessionActiveBranchEntries } from './productSessionTree';
 
 export interface SendPromptOptions {
+  alreadyExpanded?: boolean;
   queuedId?: string;
   images?: WireImageAttachment[];
   documents?: WireDocumentAttachment[];
@@ -151,6 +152,7 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
     return sendBranch(sess, userEntry.content ?? '', {
       ...(userEntry.images && userEntry.images.length > 0 ? { images: userEntry.images } : {}),
       ...(userEntry.documents && userEntry.documents.length > 0 ? { documents: userEntry.documents } : {}),
+      alreadyExpanded: true,
       ...(overrideModelId ? { modelId: overrideModelId, persistModel: false } : {}),
       ...branchOpts,
     });
@@ -173,6 +175,7 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
     return sendBranch(sess, clean, {
       ...(target.images && target.images.length > 0 ? { images: target.images } : {}),
       ...(target.documents && target.documents.length > 0 ? { documents: target.documents } : {}),
+      alreadyExpanded: clean === (target.content ?? '').trim(),
       ...branchOpts,
     });
   }, [activeSessionIdRef, connectionMode, pushToast, sendBranch, sessionsRef, startingRunRef, streamingRunRef]);
@@ -196,6 +199,7 @@ export function useProductRunBranchActions(deps: ProductRunBranchActionsDeps) {
         return sendBranch(sess, e.content ?? '', {
           ...(e.images && e.images.length > 0 ? { images: e.images } : {}),
           ...(e.documents && e.documents.length > 0 ? { documents: e.documents } : {}),
+          alreadyExpanded: true,
           ...branchOpts,
         });
       }
