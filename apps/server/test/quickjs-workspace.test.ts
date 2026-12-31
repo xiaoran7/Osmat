@@ -546,6 +546,13 @@ describe('QuickJS workspace calls', () => {
     }
   });
 
+  it('keeps application errors containing interrupted distinct from an actual timeout', async () => {
+    const result = await executeQuickJsWasiCodemode('throw new Error("uninterrupted playback");');
+    expect(result).toMatchObject({
+      ok: false, interrupted: false, errorHint: expect.stringContaining('uninterrupted playback'),
+    });
+  });
+
   it('classifies synchronous infinite loop timeouts as TimeoutError instead of InternalError: interrupted', async () => {
     const res = await executeQuickJsWasiCodemode('while (true) {}', { timeoutMs: 60 });
     expect(res.ok).toBe(false);

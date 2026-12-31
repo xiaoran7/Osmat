@@ -716,7 +716,6 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     const finalDone = doneResult as { ok: boolean; payload?: string } | null;
     if (!finalDone || !finalDone.ok || interrupted) {
       const rawErr = finalDone?.payload ?? 'Unknown QuickJS execution failure';
-      if (rawErr.includes('interrupted')) interrupted = true;
       return failOut(
         interrupted ? describeInterruptError(callerSignal, timeoutMs, 'QuickJS execution interrupted') : rawErr,
       );
@@ -732,7 +731,6 @@ async function runSingleWasmPass(params: WasmPassParams): Promise<WasmPassOutcom
     if (signal.aborted) interrupted = true;
     if (err instanceof JSException) {
       const msg = `${err.name}: ${err.message}`;
-      if (msg.includes('interrupted')) interrupted = true;
       err.dispose();
       return failOut(
         interrupted ? describeInterruptError(callerSignal, timeoutMs, 'QuickJS execution interrupted') : msg,
