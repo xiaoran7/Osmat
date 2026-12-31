@@ -373,6 +373,7 @@
 - 远端一次打开共用 30 秒时限，Android 普通历史请求不再额外重试，可按请求编号断开。设置、搜索和远控覆盖聊天时不再仅因选中会话抑制回复和审批通知。
 - 全局搜索支持按需分批查询工作站历史。只读已绑定会话，每批最多五条，关键词留在客户端，不更改会话读取游标。
 - Android 已解锁且已授权 Shizuku 的设备可从主屏导航点击回执生成临时技能。回放逐步确认，遇到错屏、控件漂移或无有效回执即停止。
+- 远程会话导出保留引用段落省略引用标记的续行代码，空行、标题、列表和分隔线仍会结束代码匹配。
 - Responses 流按消息合并增量、输出项和终态正文，避免首段内容遮掉正式答案；仅收到文本增量就断开的连接不再视为正常完成。
 - 修复会话变更面板误合并同名文件的问题。工具输入、Codex 补丁和前后文件名相同的统一差异保留真实的 `a/`、`b/` 目录，仅匹配 Git 成对前缀时去掉一层。无文件头的补丁保留 Windows 盘符，避免文件计数、复制的补丁和行内评论指向错误路径。
 - 会话首屏合并同一次选择的并发请求，Hub 默认只读当前分支最近 100 条，提示词预览按需编译。切换分支后另取新叶，旧响应不能覆盖新分支。远端等待工作站连接回执，打开正在预加载的会话时可先读已返回的分页。
@@ -417,6 +418,7 @@
 - CI 新增按路径触发的 `docker-checks` 门禁并接入 `ci-gate`（`.github/workflows/ci.yml`、`AGENTS.md`）：在 `nginx:1.29-alpine` 内校验 `deploy/nginx/osmat-platform-web.conf.template` 的 `envsubst` 渲染与 `nginx -t`，通过 Buildx 缓存构建 `deploy/hub.Dockerfile` 与 `deploy/platform-web.Dockerfile`，并启动容器实测 `/v1/health` 与 `/manifest.webmanifest` HTTP 200 冒烟探活，同时在 `AGENTS.md` 补充本地复现命令。
 - 修复 `@osmat/harness` 中 OMO-DAG 与子代理附件透传及模型归属不一致问题：`runIsolatedDelegatedSubagent` 支持显式传入 `images` 并固定将 `documents` 置为 `undefined`，防止父轮次 PDF 附件泄漏到所有委派子代理；`executeLiveOmoDagPrelude` 仅在 `dag-explore` 节点为 `multimodal-looker` 且目标模型支持图像输入时透传 `options.images`（继续受子循环 `multimodal-context-firewall` 守卫约束）；`planFrontierDag` 按 `exploreCategory` 解析 `dag-explore.assignedModel`，避免首帧 `dag_update` 误报纯文本快模型，并补充回归测试。
 - 修复本机 Runner 迁移后解绑回弹与状态守卫：在 `~/.Osmat/runner/legacy-migration.json` 原子持久化迁移标记，解绑删除 `binding.json` 后不再回退或重拷 `~/.agenthub/binding.json`（保留现有 `binding.json` / `device.json` 的同设备 mtime 增量刷新与无损回滚）；`hasConfirmedBindingFor` 要求 `binding.registered === true` 以对齐上游 Runner；`stop()` 在外部 Runner 处于 `daemon_starting`（`runnerStarting`）时返回 `409 EXTERNAL_RUNNER_PROTECTED`，并将元数据与绑定校验辅助函数下沉至 `osmat-runner-migration.ts`。
+- 修复远端整场会话导出时思考内容混入助手答复的问题（#1633）。JSON 分开保存思考和正文，Markdown 和 HTML 将思考放入折叠区。保留用户消息、跨行代码、缩进代码及引用块和列表围栏内的字面标签，保留原始 CR、LF 或 CRLF 换行；未闭合的引用围栏不会吞掉引用外的正文，普通段落内的缩进续行仍可识别思考段。围栏信息串中的 Unicode 行、段分隔符不打断开头识别，结束标记后只接受普通空格和制表符。
 - 将配置备份的 URL 凭据脱敏与合并模式还原助手（`SENSITIVE_KEY_RE`、`SENSITIVE_VALUE_RE`、`hasRedactedPlaceholder`、`redactUrlSecrets`、`resolveRedactedUrl`）抽离至零依赖共享模块 `packages/protocol/src/config-backup-url-redaction.ts` 并由 `@osmat/protocol` 统一导出，移除 `apps/server/src/config-backup-validation.ts` 与 `apps/web/src/components/settingsBackupUiPrefs.ts` 中的重复实现并保留既有再导出，补充协议层单元测试。
 - 将 `scripts/smoke-viewport.mjs` 与 `scripts/smoke-plugin-migration.mjs` 重复的原生 Node 22+ CDP 浏览器发现、防锁号配置目录、启动、发现弹窗关闭与进程树清理逻辑抽取为共享模块 `scripts/smoke-cdp-harness.mjs`，统一 Linux CI 启动参数、45s 超时与异步进程回收，两份冒烟脚本均降至 630 行以内。
 - 加固 `scripts/smoke-plugin-migration.mjs` 在 Linux CI 下的 Headless Chrome 启动参数（补齐 `--password-store=basic`、`--disable-crash-reporter` 与 CI 默认 45 秒 DevTools 超时，保留调用方覆盖项），并更新 `AGENTS.md` 的 `verify-node` 本地复现文档以包含 `npm run smoke:plugin-migration`。

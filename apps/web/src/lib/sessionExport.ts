@@ -20,6 +20,7 @@ import {
   type RemoteSessionInfo,
   type RemoteTranscriptItem,
 } from './agenthubRemoteClient';
+import { splitThinkingContent } from './agenthubRemoteFold';
 import { buildRunnerDeviceLabelMap } from './agenthubRunnerLabels';
 import { getAgentBrandMeta } from './agenthubSessionTree';
 import { hasLoadedHistory, readRemoteHistory, type HistorySource } from '../state/agentHubHistory';
@@ -199,6 +200,13 @@ function localEntryToExportItem(entry: SessionTreeEntry): SessionExportTranscrip
   return null;
 }
 
+function appendAssistantMarkdown(lines: string[], item: SessionExportTranscriptItem): void {
+  if (item.thinking) {
+    lines.push('<details><summary>Thinking</summary>', '', item.thinking, '', '</details>', '');
+  }
+  if (item.content) lines.push(item.content, '');
+}
+
 export function formatLocalSessionExport(
   session: PersistentChatSession,
   exportedAt = new Date().toISOString(),
@@ -270,10 +278,7 @@ export function formatLocalSessionExport(
       lines.push(`### User (${item.timestamp ?? ''})`, '', item.content ?? '', '');
     } else if (item.kind === 'assistant') {
       lines.push(`### Assistant — ${item.modelId ?? session.modelId} (${item.timestamp ?? ''})`, '');
-      if (item.thinking) {
-        lines.push('<details><summary>Thinking</summary>', '', item.thinking, '', '</details>', '');
-      }
-      if (item.content) lines.push(item.content, '');
+      appendAssistantMarkdown(lines, item);
     } else if (item.kind === 'tool_call') {
       lines.push(
         `#### Tool Call: \`${item.toolName ?? 'tool'}\`${item.timestamp ? ` (${item.timestamp})` : ''}`,
@@ -301,6 +306,59 @@ export function formatLocalSessionExport(
   };
 }
 
+function splitExportThinking(text: string) {
+  const tag = /<(?:thinking|thought)>/i;
+  if (!tag.test(text)) return { cleanText: text, thinking: null };
+  const snippets: string[] = [];
+  const protect = (code: string) => `&code${snippets.push(code)};`;
+  const blocks: string[] = [];
+  let paragraph = '';
+  let depth = 0;
+  let fence: { marker: string; depth: number; indent: number } | undefined;
+  const flush = () => {
+    if (paragraph) blocks.push(paragraph.replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, protect));
+    paragraph = '';
+  };
+  for (const line of text.replaceAll('&', '&amp;').split(/(?<=\n)|(?<=\r)(?!\n)/)) {
+    const prefix = /^(?: {0,3}>[ \t]?)*/.exec(line)![0];
+    const quoteDepth = prefix.split('>').length - 1;
+    const body = line.slice(prefix.length).replace(/(?:\r\n?|\n)$/, '');
+    const blank = /^[ \t]*$/.test(body);
+    if (fence && (quoteDepth < fence.depth || (!blank && !body.startsWith(' '.repeat(fence.indent))))) fence = undefined;
+    if (fence) {
+      const closing = body.slice(fence.indent);
+      if (quoteDepth === fence.depth && /^ {0,3}(?:`{3,}|~{3,})[ \t]*$/.test(closing) && closing.trimStart().startsWith(fence.marker)) {
+        fence = undefined;
+      }
+      blocks.push(protect(line));
+      continue;
+    }
+    const standalone = /^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,}|=+[ \t]*)$)/.test(body);
+    if (quoteDepth > depth || standalone || /^ {0,3}(?:[-+*]|0{0,8}1[.)])[ \t]+[^ \t]/.test(body)) flush();
+    if (!paragraph) depth = quoteDepth;
+    const opening = /^( {0,3}(?:[-+*]|\d{1,9}[.)])[ \t]{1,4})? {0,3}(`{3,}|~{3,})(.*)$/s.exec(body);
+    if (opening && (opening[2]![0] === '~' || !opening[3]!.includes('`'))) {
+      flush();
+      fence = { marker: opening[2]!, depth: quoteDepth, indent: opening[1]?.length ?? 0 };
+      blocks.push(protect(line));
+    } else if (blank) {
+      flush();
+      blocks.push(line);
+    } else if (!paragraph && /^(?: {4}| {0,3}\t)/.test(body)) {
+      blocks.push(protect(line));
+    } else {
+      paragraph += line;
+      if (standalone) flush();
+    }
+  }
+  flush();
+  const protectedText = blocks.join('');
+  if (!tag.test(protectedText)) return { cleanText: text, thinking: null };
+  const { cleanText, thinking } = splitThinkingContent(protectedText);
+  const restore = (value: string) => value.replace(/&code(\d+);/g, (_, id) => snippets[Number(id) - 1]!).replaceAll('&amp;', '&');
+  return { cleanText: restore(cleanText), thinking: thinking && restore(thinking) };
+}
+
 function remoteItemToExportItem(item: RemoteTranscriptItem): SessionExportTranscriptItem {
   const ts = formatTimestampIso(item.timestamp);
   if (item.kind === 'tool') {
@@ -318,12 +376,16 @@ function remoteItemToExportItem(item: RemoteTranscriptItem): SessionExportTransc
       ...(typeof item.durationMs === 'number' ? { durationMs: item.durationMs } : {}),
     };
   }
+  const text = item.text ?? '';
+  const parsed = item.kind === 'assistant' ? splitExportThinking(text) : null;
   return {
     id: item.id,
     kind: item.kind,
     ...(ts ? { timestamp: ts } : {}),
     ...(item.title ? { title: item.title } : {}),
-    content: item.text ?? '',
+    // The shared splitter trims plain replies too. Preserve the original when no tags were removed.
+    content: parsed && parsed.cleanText !== text.trim() ? parsed.cleanText : text,
+    ...(parsed?.thinking ? { thinking: parsed.thinking } : {}),
     ...(item.phase ? { phase: item.phase } : {}),
   };
 }
@@ -390,7 +452,8 @@ export function formatRemoteSessionExport(input: {
       lines.push(`### User${tsSuffix}`, '', item.content ?? '', '');
     } else if (item.kind === 'assistant') {
       const modelTag = session.model ? ` — ${session.model}` : ` — ${agentLabel}`;
-      lines.push(`### Assistant${modelTag}${tsSuffix}`, '', item.content ?? '', '');
+      lines.push(`### Assistant${modelTag}${tsSuffix}`, '');
+      appendAssistantMarkdown(lines, item);
     } else if (item.kind === 'tool') {
       const statusTag = item.status ? ` [${item.status}]` : '';
       lines.push(`#### Tool: \`${item.title ?? 'tool'}\`${statusTag}${tsSuffix}`, '');

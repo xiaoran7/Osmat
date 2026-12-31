@@ -26,6 +26,7 @@ import {
   sanitizeExportSlug,
   SESSION_EXPORT_SCHEMA_VERSION,
 } from '../src/lib/sessionExport';
+import { renderSessionExportHtml } from '../src/lib/sessionVisualExport';
 import { mergeBootstrapSessionsPreservingEntries } from '../src/state/sessionPatchMerge';
 import type { AgentHubGlobalStore } from '../src/state/useAgentHubStore';
 import type { OsmatProductStore } from '../src/types/product';
@@ -285,6 +286,152 @@ describe('sessionExport formatting & sanitization', () => {
     expect(parsed.session.model).toBe('gpt-5.4');
     expect(parsed.checklist).toEqual([{ title: 'Run vitest', status: 'completed' }]);
     expect(parsed.transcript).toHaveLength(3);
+  });
+
+  it('separates remote assistant thinking from the exported answer in JSON, Markdown and HTML', () => {
+    const out = formatRemoteSessionExport({
+      session: makeRemoteSession(),
+      items: [{ id: 'a', kind: 'assistant', text: '<thinking>First</thinking>\n<thought>Second</thought>\n\nAnswer' }],
+    });
+    expect(JSON.parse(out.json).transcript).toEqual([
+      { id: 'a', kind: 'assistant', thinking: 'First\n\nSecond', content: 'Answer' },
+    ]);
+    expect(out.markdown).toContain('<details><summary>Thinking</summary>\n\nFirst\n\nSecond\n\n</details>\n\nAnswer');
+    const html = renderSessionExportHtml(out.document);
+    expect(html).toContain('<pre class="thinking-pre">First\n\nSecond</pre>');
+    expect(html).toContain('<div class="turn-body">Answer</div>');
+  });
+
+  it.each([
+    '`<thinking>example</thinking>`', '`<thinking>`', '`` `<thought>` ``',
+    '`alpha\n<thinking>example</thinking>\nomega`', '`alpha\n<thinking>\nomega`', '``alpha\r\n<thought> `\r\nomega``',
+  ])('keeps inline code %s in remote replies', (code) => {
+    const text = `Use ${code} as an example. Keep &lt;, &amp; and &code1;.`;
+    const out = formatRemoteSessionExport({
+      session: makeRemoteSession(),
+      items: [
+        { id: 'plain', kind: 'assistant', text },
+        { id: 'mixed', kind: 'assistant', text: `<thought>Check</thought>\n${text}` },
+      ],
+    });
+    expect(out.document.transcript).toEqual([
+      { id: 'plain', kind: 'assistant', content: text },
+      { id: 'mixed', kind: 'assistant', thinking: 'Check', content: text },
+    ]);
+    expect(out.markdown).toContain(text);
+  });
+
+  const exportReply = (text: string) => formatRemoteSessionExport({
+    session: makeRemoteSession(), items: [{ id: 'reply', kind: 'assistant', text }],
+  });
+
+  it.each(['\n\n', '\n  \n', '\n```xml\n<thinking>Literal</thinking>\n```\n', '\n~~~\nvalue\n~~~\n'])(
+    'does not pair stray backticks across Markdown blocks %s', separator => {
+      const text = 'Unmatched ` before <thought>Check</thought>ok' + separator + 'after `';
+      const out = exportReply(text);
+      expect(out.document.transcript[0]).toMatchObject({
+        thinking: 'Check', content: 'Unmatched ` before ok' + separator + 'after `',
+      });
+    },
+  );
+
+  it.each(['```xml\r\n<thinking>Literal</thinking>\r\n```\r\n', '  ~~~xml\n<thinking>Literal</thinking>\n  ~~~~\n'])(
+    'separates thought after a Windows or indented fence %s', example => {
+      const out = exportReply(`Before\n${example}<thought>Check</thought>Answer`);
+      expect(out.document.transcript[0]).toMatchObject({ thinking: 'Check', content: `Before\n${example}Answer` });
+    },
+  );
+
+  it.each([
+    '> ~~~xml\n> <thinking>Literal</thinking>\n> ~~~',
+    '> > ```xml\r\n> > <thought>Literal\r\n> > ````',
+    '> ~~~xml\n> <thinking>Literal',
+    '    <thinking>Literal</thinking>\n    <thought>Open',
+    '\t<thought>Literal',
+    '>     <thinking>Literal</thinking>',
+    '- ~~~xml\n  <thinking>Literal</thinking>\n  ~~~',
+  ])('keeps literal tags in Markdown containers and separates subsequent prose: %s', example => {
+    const out = exportReply(`${example}\n<thought>Check</thought>Answer`);
+    expect(out.document.transcript[0]).toMatchObject({ content: `${example}\nAnswer`, thinking: 'Check' });
+    expect(out.markdown).toContain(example);
+    expect(renderSessionExportHtml(out.document)).toContain('Literal');
+  });
+
+  it.each(['\u00a0', '\u3000', '\u2003', '\u202f'])('rejects non-ASCII fence suffixes in lists: %j', space => {
+    for (const prefix of ['- ', '10. ']) {
+      const indent = ' '.repeat(prefix.length);
+      for (const marker of ['```', '````', '~~~', '~~~~']) {
+        const example = [
+          prefix + marker + 'xml',
+          indent + marker + space,
+          indent + '<thinking>Literal</thinking>',
+          indent + marker + ' \t',
+        ].join('\r\n');
+        const out = exportReply(`${example}\r\n<thought>Check</thought>Answer`);
+        expect(out.document.transcript[0]).toMatchObject({ content: `${example}\r\nAnswer`, thinking: 'Check' });
+      }
+    }
+  });
+
+  it.each(['\r', '\n', '\r\n'])('protects lazy quote continuations without crossing blocks with %j', newline => {
+    for (const prefix of ['> ', '>> ', '> > ', '  >\t']) {
+      const start = prefix + 'Intro ```foo';
+      const end = 'bar <thinking>Literal</thinking>``` prose';
+      for (const lines of [[start, end], [start, 'middle', prefix + end], [start, prefix + end]]) {
+        const text = lines.join(newline);
+        expect(exportReply(text).document.transcript[0]).toEqual({ id: 'reply', kind: 'assistant', content: text });
+      }
+      for (const boundary of ['', '# Heading', '- Item', '1. Item', '---', prefix + '> Nested']) {
+        const out = exportReply([start, boundary, end].join(newline));
+        expect(out.document.transcript[0]?.thinking).toBe('Literal');
+      }
+    }
+  });
+
+  it.each(['\r', '\n', '\r\n'])('preserves %j in fenced examples and separates following reasoning', newline => {
+    for (const marker of ['```', '~~~~']) {
+      for (const prefix of ['', '> ', '- ', '> - ']) {
+        const continuation = prefix.replace('- ', '  ');
+        const code = [`${prefix}${marker}xml`, `${continuation}<thinking>Literal</thinking>`, continuation + marker].join(newline);
+        const text = `${code}${newline}<thought>Check</thought>Answer`;
+        const out = exportReply(text);
+        expect(out.document.transcript[0]).toMatchObject({ content: `${code}${newline}Answer`, thinking: 'Check' });
+      }
+    }
+  });
+
+  it.each(['\u2028', '\u2029'])('keeps %j inside a list fence info string', separator => {
+    for (const prefix of ['', '> ']) {
+      for (const marker of ['```', '~~~~']) {
+        const code = [`- ${marker}xml${separator}`, '  <thinking>Literal</thinking>', `  ${marker}`]
+          .map(line => prefix + line).join('\n');
+        const out = exportReply(`${code}\n<thought>Check</thought>Answer`);
+        expect(out.document.transcript[0]).toMatchObject({ content: `${code}\nAnswer`, thinking: 'Check' });
+      }
+    }
+  });
+
+  it('keeps an indented paragraph continuation distinct from an indented code block', () => {
+    const out = exportReply('Intro\n    <thought>Check</thought>Answer\n\n    <thinking>Literal');
+    expect(out.document.transcript[0]).toMatchObject({ thinking: 'Check', content: 'Intro\n    Answer\n\n    <thinking>Literal' });
+  });
+
+  it('preserves literal tags in user messages and fenced examples, including surrounding whitespace', () => {
+    const literal = '<thinking>example</thinking>';
+    const code = '\n~~~xml\n' + literal + '\n~~~\n';
+    const out = formatRemoteSessionExport({
+      session: makeRemoteSession(),
+      items: [
+        { id: 'u', kind: 'user', text: literal },
+        { id: 'a', kind: 'assistant', text: code },
+        { id: 'b', kind: 'assistant', text: '<thinking>In progress' },
+      ],
+    });
+    expect(out.document.transcript).toEqual([
+      { id: 'u', kind: 'user', content: literal },
+      { id: 'a', kind: 'assistant', content: code },
+      { id: 'b', kind: 'assistant', content: '', thinking: 'In progress' },
+    ]);
   });
 });
 
