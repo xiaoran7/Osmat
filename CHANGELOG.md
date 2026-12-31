@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `collab-shell-sed.ts` 未识别 GNU `sed` 的 `e` 命令与 `s/.../.../e` 替换标志导致在 `readonly` 与 `scoped_shared` 协作租约下可绕过壳层守卫执行任意命令的问题：`scanSedScriptWrites` 新增 `hasShellExec` 检测并在 `inspectSedMutation` 中以 `sed_script_exec` 规则 fail-closed 拦截，同时保留正则、替换串、标签、注释与 `w` 文件名中包含 `e` 字符的正常 `sed` 命令，并补充回归单测。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。

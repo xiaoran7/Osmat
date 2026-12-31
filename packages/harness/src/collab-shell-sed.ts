@@ -2,7 +2,7 @@
  * Pure Isomorphic `sed` Flag & Script Mutation Inspector (`collab-shell-sed.ts`).
  * - Parses short, attached, clustered, and long `sed` flags (`-i`, `-e`, `-f`, `--in-place`, `--expression`, `--file`)
  * - Scans static inline `sed` scripts for `w`, `W`, and substitute `w` file-write commands
- * - Fails closed on `-f`/`--file` script files, dynamic inline scripts, missing script args, and empty `w` targets
+ * - Fails closed on `-f`/`--file` script files, dynamic inline scripts, missing script args, empty `w` targets, and GNU `e`/`s///e` shell execution
  * - Zero `node:*` or DOM imports; runs identically on server, web, and mobile-bridge.
  * Author: Tanner
  */
@@ -19,6 +19,7 @@ interface InlineSedScript {
 interface SedScriptWriteScan {
   targets: string[];
   emptyTarget: boolean;
+  hasShellExec: boolean;
 }
 
 function isSafeNullTarget(raw: string): boolean {
@@ -166,6 +167,7 @@ function skipAddresses(src: string, idx: number): number {
 function scanSedScriptWrites(script: string): SedScriptWriteScan {
   const targets: string[] = [];
   let emptyTarget = false;
+  let hasShellExec = false;
   let i = 0;
 
   const recordWriteTarget = (target: string): void => {
@@ -200,6 +202,12 @@ function scanSedScriptWrites(script: string): SedScriptWriteScan {
       continue;
     }
 
+    if (cmd === 'e') {
+      hasShellExec = true;
+      i = skipLine(script, i + 1);
+      continue;
+    }
+
     if (cmd === 'w' || cmd === 'W') {
       const parsed = readWriteFilename(script, i + 1);
       recordWriteTarget(parsed.target);
@@ -218,6 +226,9 @@ function scanSedScriptWrites(script: string): SedScriptWriteScan {
       while (i < script.length) {
         const flag = script[i]!;
         if (flag === ';' || flag === '}' || flag === '\n') break;
+        if (flag === 'e') {
+          hasShellExec = true;
+        }
         if (flag === 'w' || flag === 'W') {
           const parsed = readWriteFilename(script, i + 1);
           recordWriteTarget(parsed.target);
@@ -258,7 +269,7 @@ function scanSedScriptWrites(script: string): SedScriptWriteScan {
     i = skipToCommandBoundary(script, i + 1);
   }
 
-  return { targets, emptyTarget };
+  return { targets, emptyTarget, hasShellExec };
 }
 
 function makeSedMutation(rule: string, targets: ShellToken[], unparseable?: string): MutationExtraction {
@@ -366,12 +377,22 @@ export function inspectSedMutation(args: readonly ShellToken[], viaXargs: boolea
 
   const writeTargets: ShellToken[] = [];
   let emptyWriteTarget = false;
+  let hasShellExec = false;
   for (const script of inlineScripts) {
     const scan = scanSedScriptWrites(script.value);
     if (scan.emptyTarget) emptyWriteTarget = true;
+    if (scan.hasShellExec) hasShellExec = true;
     for (const target of scan.targets) {
       writeTargets.push({ value: target, quoted: false, dynamic: false, hasGlob: false });
     }
+  }
+
+  if (hasShellExec) {
+    return makeSedMutation(
+      'sed_script_exec',
+      writeTargets,
+      'sed script uses GNU e shell execution and is blocked fail-closed.',
+    );
   }
 
   if (emptyWriteTarget) {
