@@ -212,34 +212,39 @@ export function summaryRowToSession(
   entries: SessionTreeEntry[],
   summaryOnly = false,
 ): PersistentChatSessionSummary {
-  return {
+  const session: PersistentChatSessionSummary = {
     sessionId: meta.sessionId,
     title: meta.title,
     pinned: meta.pinned,
     archived: meta.archived,
-    ...(typeof meta.groupId === 'string' && meta.groupId.trim() ? { groupId: meta.groupId.trim() } : {}),
     workspaceLabel: meta.workspaceLabel,
-    ...(meta.workspacePath ? { workspacePath: meta.workspacePath } : {}),
     agentId: meta.agentId,
-    ...(meta.assistantId ? { assistantId: meta.assistantId } : {}),
-    ...(meta.assistantInstruction ? { assistantInstruction: meta.assistantInstruction } : {}),
     strengthProfile: meta.strengthProfile,
     effort: meta.effort,
-    ...(meta.generationParams ? { generationParams: { ...meta.generationParams } } : {}),
     modelId: meta.modelId,
     harnessMode: meta.harnessMode,
-    ...(meta.permissionPolicy ? { permissionPolicy: meta.permissionPolicy } : {}),
     executionPlane: meta.executionPlane,
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
     entries,
     todos: meta.todos.map((t) => ({ ...t })),
-    ...(meta.parentSessionId ? { parentSessionId: meta.parentSessionId } : {}),
-    ...(meta.branchedFromEntryId ? { branchedFromEntryId: meta.branchedFromEntryId } : {}),
-    ...(meta.activeLeafId !== undefined ? { activeLeafId: meta.activeLeafId } : {}),
-    ...(meta.allowedTools && meta.allowedTools.length > 0 ? { allowedTools: [...meta.allowedTools] } : {}),
-    ...(summaryOnly ? { entryCount: meta.entryCount, lastPreview: meta.lastPreview, summaryOnly: true } : {}),
   };
+  if (typeof meta.groupId === 'string' && meta.groupId.trim()) session.groupId = meta.groupId.trim();
+  if (meta.workspacePath) session.workspacePath = meta.workspacePath;
+  if (meta.assistantId) session.assistantId = meta.assistantId;
+  if (meta.assistantInstruction) session.assistantInstruction = meta.assistantInstruction;
+  if (meta.generationParams) session.generationParams = { ...meta.generationParams };
+  if (meta.permissionPolicy) session.permissionPolicy = meta.permissionPolicy;
+  if (meta.parentSessionId) session.parentSessionId = meta.parentSessionId;
+  if (meta.branchedFromEntryId) session.branchedFromEntryId = meta.branchedFromEntryId;
+  if (meta.activeLeafId !== undefined) session.activeLeafId = meta.activeLeafId;
+  if (meta.allowedTools && meta.allowedTools.length > 0) session.allowedTools = [...meta.allowedTools];
+  if (summaryOnly) {
+    session.entryCount = meta.entryCount;
+    session.lastPreview = meta.lastPreview;
+    session.summaryOnly = true;
+  }
+  return session;
 }
 
 export function sliceEntriesUpToBranch(entries: SessionTreeEntry[], entryId?: string): SessionTreeEntry[] | null {

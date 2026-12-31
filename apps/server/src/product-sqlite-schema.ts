@@ -160,35 +160,40 @@ export function rowToSessionMeta(row: Record<string, unknown>): SessionSummaryRo
   }
   const generationParams = decodeGenerationParamsJson(row.generation_params_json);
   const permissionPolicy = isPermissionPolicy(row.permission_policy) ? row.permission_policy : undefined;
-  return {
+  const meta: SessionSummaryRow = {
     sessionId: String(row.session_id),
     title: String(row.title ?? '新建对话'),
     pinned: Number(row.pinned) === 1,
     archived: Number(row.archived) === 1,
-    ...(typeof row.group_id === 'string' && row.group_id.trim() ? { groupId: row.group_id.trim() } : {}),
     workspaceLabel: String(row.workspace_label ?? '.osmat-workspace'),
-    ...(typeof row.workspace_path === 'string' && row.workspace_path ? { workspacePath: row.workspace_path } : {}),
     agentId: String(row.agent_id ?? 'osmat'),
-    ...(typeof row.assistant_id === 'string' && row.assistant_id.trim() ? { assistantId: row.assistant_id.trim() } : {}),
-    ...(typeof row.assistant_instruction === 'string' && row.assistant_instruction.trim() ? { assistantInstruction: row.assistant_instruction } : {}),
     strengthProfile: (row.strength_profile as PersistentChatSession['strengthProfile']) || 'auto',
     effort: (row.effort as PersistentChatSession['effort']) || '',
-    ...(generationParams ? { generationParams } : {}),
     modelId: String(row.model_id ?? ''),
     harnessMode: (row.harness_mode as PersistentChatSession['harnessMode']) || 'auto',
-    ...(permissionPolicy ? { permissionPolicy } : {}),
     executionPlane: (row.execution_plane as PersistentChatSession['executionPlane']) || 'hybrid-auto',
     createdAt: String(row.created_at ?? ''),
     updatedAt: String(row.updated_at ?? ''),
-    ...(typeof row.parent_session_id === 'string' && row.parent_session_id ? { parentSessionId: row.parent_session_id } : {}),
-    ...(typeof row.branched_from_entry_id === 'string' && row.branched_from_entry_id ? { branchedFromEntryId: row.branched_from_entry_id } : {}),
-    ...(activeLeafId !== undefined ? { activeLeafId } : {}),
-    ...(allowedTools.length ? { allowedTools } : {}),
     todos,
     entryCount: Number(row.entry_count ?? 0),
     lastPreview: String(row.last_preview ?? ''),
     hasBranches: row.has_branches === undefined ? true : Number(row.has_branches) !== 0,
   };
+  if (typeof row.group_id === 'string' && row.group_id.trim()) meta.groupId = row.group_id.trim();
+  if (typeof row.workspace_path === 'string' && row.workspace_path) meta.workspacePath = row.workspace_path;
+  if (typeof row.assistant_id === 'string' && row.assistant_id.trim()) meta.assistantId = row.assistant_id.trim();
+  if (typeof row.assistant_instruction === 'string' && row.assistant_instruction.trim()) {
+    meta.assistantInstruction = row.assistant_instruction;
+  }
+  if (generationParams) meta.generationParams = generationParams;
+  if (permissionPolicy) meta.permissionPolicy = permissionPolicy;
+  if (typeof row.parent_session_id === 'string' && row.parent_session_id) meta.parentSessionId = row.parent_session_id;
+  if (typeof row.branched_from_entry_id === 'string' && row.branched_from_entry_id) {
+    meta.branchedFromEntryId = row.branched_from_entry_id;
+  }
+  if (activeLeafId !== undefined) meta.activeLeafId = activeLeafId;
+  if (allowedTools.length) meta.allowedTools = allowedTools;
+  return meta;
 }
 
 export function rowToCheckpointMeta(row: Record<string, unknown>): FileCheckpointRecord {
