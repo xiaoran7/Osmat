@@ -6,10 +6,41 @@
   position: relative;
 }
 
-.composer-prompt-wrap {
+.composer-prompt-wrap,
+.composer-persona-wrap {
   display: inline-flex;
   align-items: center;
   flex: none;
+}
+
+@media (max-width: 700px) {
+  .composer-tool-btn.is-persona {
+    width: var(--composer-control);
+    padding: 0;
+  }
+  .composer-tool-btn.is-persona .composer-tool-label,
+  .composer-tool-btn.is-persona .composer-tool-caret {
+    display: none;
+  }
+}
+
+@media (max-width: 410px) {
+  .remote-composer-shell:has(.compare-picker-trigger):has(.composer-persona-wrap) {
+    --composer-control: 32px;
+    --composer-gap: 2px;
+  }
+}
+
+@media (width < 360px) {
+  .remote-composer-toolbar:has(.composer-persona-wrap) {
+    --composer-control: 26px;
+  }
+  .remote-composer-toolbar:has(.composer-persona-wrap) .remote-composer-left {
+    --option-gap: 1px;
+  }
+  .remote-composer-toolbar:has(.composer-persona-wrap) .is-model-wrap:has(.is-effort) {
+    min-width: 56px;
+  }
 }
 
 .composer-prompt-layer { z-index: 190; }

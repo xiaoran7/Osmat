@@ -34,26 +34,44 @@ export interface RuleMutationResult {
   status?: number;
 }
 
-type RulesHubTabListener = () => void;
-let pendingRulesHubJump = false;
-const rulesHubTabListeners = new Set<RulesHubTabListener>();
+export type PromptsHubTabId = 'skills' | 'personas' | 'rules' | 'hooks' | 'commands' | 'tools' | 'memory';
+
+type PromptsHubTabListener = (tab: PromptsHubTabId) => void;
+let pendingPromptsHubTab: PromptsHubTabId | null = null;
+const promptsHubTabListeners = new Set<PromptsHubTabListener>();
+
+export function requestPromptsHubTab(tab: PromptsHubTabId): void {
+  pendingPromptsHubTab = tab;
+  for (const listener of promptsHubTabListeners) listener(tab);
+}
+
+export function consumePendingPromptsHubTab(): PromptsHubTabId | null {
+  const next = pendingPromptsHubTab;
+  pendingPromptsHubTab = null;
+  return next;
+}
+
+export function subscribePromptsHubTabRequest(listener: PromptsHubTabListener): () => void {
+  promptsHubTabListeners.add(listener);
+  return () => {
+    promptsHubTabListeners.delete(listener);
+  };
+}
 
 export function requestRulesHubTab(): void {
-  pendingRulesHubJump = true;
-  for (const listener of rulesHubTabListeners) listener();
+  requestPromptsHubTab('rules');
 }
 
 export function consumePendingRulesHubTab(): boolean {
-  if (!pendingRulesHubJump) return false;
-  pendingRulesHubJump = false;
+  if (pendingPromptsHubTab !== 'rules') return false;
+  pendingPromptsHubTab = null;
   return true;
 }
 
-export function subscribeRulesHubTabRequest(listener: RulesHubTabListener): () => void {
-  rulesHubTabListeners.add(listener);
-  return () => {
-    rulesHubTabListeners.delete(listener);
-  };
+export function subscribeRulesHubTabRequest(listener: () => void): () => void {
+  return subscribePromptsHubTabRequest((tab) => {
+    if (tab === 'rules') listener();
+  });
 }
 
 function parseSummary(data: Record<string, unknown> | null): ProjectRulesSummary | null {

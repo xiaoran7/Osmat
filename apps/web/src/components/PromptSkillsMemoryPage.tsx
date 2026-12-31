@@ -16,7 +16,7 @@ import { CommandsHubTab } from './CommandsHubTab';
 import { HooksHubTab } from './HooksHubTab';
 import { RulesHubTab } from './RulesHubTab';
 import { AssistantPersonasPanel } from './AssistantPersonasPanel';
-import { consumePendingRulesHubTab, subscribeRulesHubTabRequest } from '../state/productRulesApi';
+import { consumePendingPromptsHubTab, subscribePromptsHubTabRequest, type PromptsHubTabId } from '../state/productRulesApi';
 import { useI18n } from '../i18n/messages';
 import { loadSkillForEdit, updateProductSession } from '../state/productApiClient';
 import type { OsmatProductStore } from '../types/product';
@@ -33,7 +33,7 @@ import {
   hasLiveAndroidToolCatalog,
 } from './promptToolsCatalog';
 
-type HubTabId = 'skills' | 'personas' | 'rules' | 'hooks' | 'commands' | 'tools' | 'memory';
+type HubTabId = PromptsHubTabId;
 
 function formatSkillScope(skill: Pick<SkillDocument, 'source' | 'builtin'>, isEn: boolean): { label: string; className: string } {
   if (skill.source === 'project') return { label: isEn ? 'Project' : '项目', className: 'pill pill-ok' };
@@ -51,7 +51,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const baseId = useId().replace(/:/g, '');
   const { locale } = useI18n();
   const isEn = locale === 'en';
-  const [activeTab, setActiveTab] = useState<HubTabId>(() => (consumePendingRulesHubTab() ? 'rules' : initialTab));
+  const [activeTab, setActiveTab] = useState<HubTabId>(() => consumePendingPromptsHubTab() ?? initialTab);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [creatingMode, setCreatingMode] = useState<boolean>(false);
   const editRequest = useRef<AbortController | null>(null);
@@ -82,7 +82,7 @@ export function PromptSkillsMemoryPage({ store, isMobile = false, initialTab = '
   const [skillError, setSkillError] = useState<string>('');
   const [creatingSkill, setCreatingSkill] = useState<boolean>(false);
 
-  useEffect(() => subscribeRulesHubTabRequest(() => { consumePendingRulesHubTab(); setActiveTab('rules'); }), []);
+  useEffect(() => subscribePromptsHubTabRequest((tab) => { consumePendingPromptsHubTab(); setActiveTab(tab); }), []);
   useEffect(() => {
     if (activeTab === 'skills' && !store.compiledPrompt) void store.refreshCompiledPrompt(false);
   }, [activeTab, store.compiledPrompt, store.refreshCompiledPrompt]);
