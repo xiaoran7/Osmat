@@ -86,6 +86,7 @@ export default defineConfig({
   resolve: {
     alias: {
       '@osmat/protocol': resolve(__dirname, '../../packages/protocol/src/index.ts'),
+      '@osmat/harness/memory-and-skills': resolve(__dirname, '../../packages/harness/src/memory-and-skills.ts'),
       '@osmat/harness/prefix-hash': resolve(__dirname, '../../packages/harness/src/prefix-hash.ts'),
       '@osmat/harness/unified-diff': resolve(__dirname, '../../packages/harness/src/unified-diff.ts'),
       '@osmat/harness/entry-tokens': resolve(__dirname, '../../packages/harness/src/entry-tokens.ts'),
@@ -116,6 +117,8 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const normalized = id.replace(/\\/g, '/');
+          const locale = normalized.match(/\/src\/i18n\/(?:coreMessages|storeToastMessages)(En|Zh)\.ts$/);
+          if (locale) return `coreMessages${locale[1]}`;
           if (
             normalized.includes('/node_modules/react/') ||
             normalized.includes('/node_modules/react-dom/') ||

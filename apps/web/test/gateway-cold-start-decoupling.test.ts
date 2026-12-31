@@ -2,7 +2,7 @@
  * Behavioral regression tests for Web Gateway cold-start decoupling (`gateway-cold-start-decoupling.test.ts`).
  * Verifies:
  * 1. Gateway bootstrap returns `EMPTY_DECLARATIVE_MEMORY` and `[]` without loading `@osmat/harness`,
- *    while standalone memory/skill mutations still lazily load `@osmat/harness` on demand.
+ *    while standalone memory/skill mutations load only the memory-and-skills subpath.
  * 2. `clearPlatformTenantCaches` clears browser storage keys even before runtime store hooks are
  *    registered, and invokes registered store reset hooks once registered.
  * 3. `osmatTheme` helpers preserve query/storage persistence, DOM attributes, Android bridge sync,
@@ -73,6 +73,11 @@ describe('Gateway bootstrap harness lazy-loading', () => {
     vi.stubGlobal('sessionStorage', sessionStorage);
 
     const harnessLoaded = vi.fn();
+    const memoryLoaded = vi.fn();
+    vi.doMock('@osmat/harness/memory-and-skills', async () => {
+      memoryLoaded();
+      return vi.importActual('@osmat/harness/memory-and-skills');
+    });
     vi.doMock('@osmat/harness', async () => {
       harnessLoaded();
       return vi.importActual<typeof import('@osmat/harness')>('@osmat/harness');
@@ -86,16 +91,18 @@ describe('Gateway bootstrap harness lazy-loading', () => {
     expect(payload.memory).toEqual(EMPTY_DECLARATIVE_MEMORY);
     expect(payload.skills).toEqual([]);
     expect(harnessLoaded).not.toHaveBeenCalled();
+    expect(memoryLoaded).not.toHaveBeenCalled();
 
-    // Invoking a local memory mutation still lazily loads @osmat/harness on demand.
     const mutation = await mutateProductMemory({
       action: 'add',
       target: 'MEMORY.md',
       content: 'On-demand gateway note',
     });
     expect(mutation.ok).toBe(true);
-    expect(harnessLoaded).toHaveBeenCalledTimes(1);
+    expect(memoryLoaded).toHaveBeenCalledTimes(1);
+    expect(harnessLoaded).not.toHaveBeenCalled();
 
+    vi.doUnmock('@osmat/harness/memory-and-skills');
     vi.doUnmock('@osmat/harness');
   });
 });
