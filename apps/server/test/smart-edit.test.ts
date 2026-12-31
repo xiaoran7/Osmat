@@ -162,4 +162,97 @@ describe('smart edits', () => {
     expect(result.error).toContain('Atomic edit aborted at hunk #2/2');
     expect(await readFile(join(ws.rootDir, 'a.txt'), 'utf8')).toBe(source);
   });
+
+  it('validates UTF-8 BOM JSON without false syntaxWarning and still reports real JSON errors', async ({ onTestFinished }) => {
+    const root = await mkdtemp(join(tmpdir(), 'osmat-bom-json-'));
+    onTestFinished(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const ws = new NodeWorkspaceOperations(root);
+    const bomPrefix = Buffer.from([0xef, 0xbb, 0xbf]);
+
+    const validJson = '\uFEFF{\r\n  "name": "osmat",\r\n  "port": 3100\r\n}\r\n';
+    await writeFile(join(ws.rootDir, 'config.json'), validJson, 'utf8');
+
+    const editRes = await ws.editFile({
+      path: 'config.json',
+      oldText: '  "port": 3100',
+      newText: '  "port": 3200',
+    });
+    expect(editRes.ok).toBe(true);
+    expect(editRes.syntaxWarning).toBeUndefined();
+    expect(editRes.lineEndingPreserved).toBe('CRLF');
+
+    const diskBytes = await readFile(join(ws.rootDir, 'config.json'));
+    expect(diskBytes.subarray(0, 3).equals(bomPrefix)).toBe(true);
+    expect(diskBytes.toString('utf8')).toBe('\uFEFF{\r\n  "name": "osmat",\r\n  "port": 3200\r\n}\r\n');
+
+    expect(checkPostEditSyntaxAndLines('config.json', '\uFEFF{"ok": true}\n').syntaxWarning).toBeUndefined();
+
+    const invalidBom = checkPostEditSyntaxAndLines('broken.json', '\uFEFF{"ok": true,}\n');
+    expect(invalidBom.syntaxWarning).toBeDefined();
+    expect(invalidBom.syntaxWarning).toContain('JSON syntax error in "broken.json"');
+    expect(invalidBom.syntaxWarning).not.toContain('\uFEFF');
+
+    const invalidEdit = await ws.editFile({
+      path: 'config.json',
+      oldText: '  "port": 3200',
+      newText: '  "port": 3200,',
+    });
+    expect(invalidEdit.ok).toBe(true);
+    expect(invalidEdit.syntaxWarning).toBeDefined();
+    expect(invalidEdit.syntaxWarning).not.toContain('\uFEFF');
+  });
+
+  it('preserves UTF-8 BOM on Tier-3 indent-fuzzy line-1 edits for .ts and .json and keeps non-BOM files unchanged', async ({ onTestFinished }) => {
+    const root = await mkdtemp(join(tmpdir(), 'osmat-bom-tier3-'));
+    onTestFinished(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+    const ws = new NodeWorkspaceOperations(root);
+    const bomPrefix = Buffer.from([0xef, 0xbb, 0xbf]);
+
+    // Tier-3 line-1 edit on UTF-8 BOM .ts file (omitting BOM in oldText/newText, keeping interior \uFEFF)
+    const tsSource = '\uFEFF  export const ver = 1;\n  export const marker = "\uFEFF";\n';
+    await writeFile(join(ws.rootDir, 'mod.ts'), tsSource, 'utf8');
+    const tsRes = await ws.editFile({
+      path: 'mod.ts',
+      oldText: '    export const ver = 1;',
+      newText: '    export const ver = 2;',
+    });
+    expect(tsRes.ok).toBe(true);
+    expect(tsRes.syntaxWarning).toBeUndefined();
+    const tsBytes = await readFile(join(ws.rootDir, 'mod.ts'));
+    expect(tsBytes.subarray(0, 3).equals(bomPrefix)).toBe(true);
+    expect(tsBytes.toString('utf8')).toBe('\uFEFF  export const ver = 2;\n  export const marker = "\uFEFF";\n');
+
+    // Tier-3 line-1 edit on UTF-8 BOM .json file (also works when caller includes BOM in hunk)
+    const jsonSource = '\uFEFF{\r\n  "enabled": false\r\n}\r\n';
+    await writeFile(join(ws.rootDir, 'settings.json'), jsonSource, 'utf8');
+    const jsonRes = await ws.editFile({
+      path: 'settings.json',
+      oldText: '  {\n    "enabled": false\n  }',
+      newText: '  {\n    "enabled": true\n  }',
+    });
+    expect(jsonRes.ok).toBe(true);
+    expect(jsonRes.syntaxWarning).toBeUndefined();
+    expect(jsonRes.lineEndingPreserved).toBe('CRLF');
+    const jsonBytes = await readFile(join(ws.rootDir, 'settings.json'));
+    expect(jsonBytes.subarray(0, 3).equals(bomPrefix)).toBe(true);
+    expect(jsonBytes.toString('utf8')).toBe('\uFEFF{\r\n  "enabled": true\r\n}\r\n');
+
+    const withExplicitBom = applySmartEdit('\uFEFFconst a = 1;\n', 'a.ts', [
+      { oldText: '\uFEFFconst a = 1;', newText: '\uFEFFconst a = 2;' },
+    ]);
+    expect(withExplicitBom).toEqual({ ok: true, nextLf: '\uFEFFconst a = 2;\n' });
+
+    // Non-BOM files remain unchanged (no BOM added)
+    await writeFile(join(ws.rootDir, 'plain.json'), '{\n  "v": 1\n}\n', 'utf8');
+    const plainRes = await ws.editFile({
+      path: 'plain.json',
+      oldText: '  {\n    "v": 1\n  }',
+      newText: '  {\n    "v": 2\n  }',
+    });
+    expect(plainRes.ok).toBe(true);
+    expect(plainRes.syntaxWarning).toBeUndefined();
+    const plainBytes = await readFile(join(ws.rootDir, 'plain.json'));
+    expect(plainBytes.subarray(0, 3).equals(bomPrefix)).toBe(false);
+    expect(plainBytes.toString('utf8')).toBe('{\n  "v": 2\n}\n');
+  });
 });

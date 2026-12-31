@@ -220,9 +220,18 @@ export function applySmartEdit(
   if (hunks.length === 0) {
     return { ok: false, error: 'At least one edit hunk is required.' };
   }
-  let working = prevLf;
+  const hasBom = prevLf.startsWith('\uFEFF');
+  let working = hasBom ? prevLf.slice(1) : prevLf;
   for (let i = 0; i < hunks.length; i += 1) {
-    const res = applySingleSmartHunk(working, relPath, hunks[i]!);
+    const rawHunk = hunks[i]!;
+    const hunk = hasBom && (rawHunk.oldText.startsWith('\uFEFF') || rawHunk.newText.startsWith('\uFEFF'))
+      ? {
+          ...rawHunk,
+          oldText: rawHunk.oldText.startsWith('\uFEFF') ? rawHunk.oldText.slice(1) : rawHunk.oldText,
+          newText: rawHunk.newText.startsWith('\uFEFF') ? rawHunk.newText.slice(1) : rawHunk.newText,
+        }
+      : rawHunk;
+    const res = applySingleSmartHunk(working, relPath, hunk);
     if (!res.ok) {
       return {
         ok: false,
@@ -231,7 +240,7 @@ export function applySmartEdit(
     }
     working = res.nextLf;
   }
-  return { ok: true, nextLf: working };
+  return { ok: true, nextLf: hasBom ? `\uFEFF${working}` : working };
 }
 
 /** Fast (<5ms) non-blocking syntax + line-count diagnostic after workspace edits. */
@@ -250,7 +259,7 @@ export function checkPostEditSyntaxAndLines(
   const ext = extname(relPath).toLowerCase();
   if (ext === '.json') {
     try {
-      JSON.parse(contentLf);
+      JSON.parse(contentLf.startsWith('\uFEFF') ? contentLf.slice(1) : contentLf);
     } catch (err) {
       out.syntaxWarning = `JSON syntax error in "${relPath}": ${err instanceof Error ? err.message : String(err)}`;
     }
