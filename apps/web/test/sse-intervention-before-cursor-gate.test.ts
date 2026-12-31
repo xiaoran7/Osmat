@@ -157,7 +157,13 @@ vi.mock('../src/lib/agenthubRemoteClient', async (importOriginal) => {
 
 import { createRateLimitCooldownTracker } from '../src/lib/rateLimitCooldown';
 import { createAuthPauseGuard } from '../src/lib/remoteStreamGuard';
-import type { GlobalRemoteApproval, GlobalRemoteQuestion } from '../src/state/agentHubFsm';
+import {
+  recordAuthoritativeInterventionCursors,
+  shouldSkipStaleInterventionFrame,
+  type GlobalRemoteApproval,
+  type GlobalRemoteQuestion,
+} from '../src/state/agentHubFsm';
+import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteClient';
 import { startAgentHubStreamSync } from '../src/state/agentHubStreamSync';
 import { createTimerBag } from '../src/state/ephemeralStores';
 import { useAgentHubStore } from '../src/state/useAgentHubStore';
@@ -539,5 +545,240 @@ describe('SSE intervention sync before slim snapshot cursor gate', () => {
     } finally {
       stop();
     }
+  });
+
+  it('blocks stale <= authoritativeCursor SSE approval_requested, host_lost, and empty ready after authoritative full snapshots while allowing > cursor, cursorless, and post-generation-change frames', async () => {
+    setupBrowserGlobals();
+    const wireRunner = (
+      id: string,
+      hostGen: string,
+      full: boolean,
+      pendingApprovals: Array<Record<string, unknown>> = [],
+      pendingQuestions: Array<Record<string, unknown>> = [],
+    ) => ({
+      id, device_name: id.toUpperCase(), online: true, host_generation: hostGen,
+      hello: {
+        host_generation: hostGen, workspaces: ['ws-1'], workspace_labels: { 'ws-1': 'Repo' },
+        ...(full ? { discovery: { candidates: [] }, pending_approvals: pendingApprovals, pending_questions: pendingQuestions } : {}),
+      },
+    });
+    const approvalFrame = (cursor: number, runnerId: string, hubSid: string, approvalId: string, hostGen = 'gen-1') => ({
+      cursor, runner_id: runnerId,
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'approval_requested',
+          binding: { hub_session_id: hubSid, runner_id: runnerId, host_generation: hostGen, current_turn_id: 't1' },
+          approval: { approval_id: approvalId, hub_session_id: hubSid, host_generation: hostGen, turn_id: 't1', tool_name: 'Bash' },
+        },
+      },
+    });
+
+    let snapState = {
+      cursor: 50,
+      hostGen: 'gen-1',
+      pendingApprovals: [] as Array<Record<string, unknown>>,
+      pendingQuestions: [] as Array<Record<string, unknown>>,
+    };
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/v3/remote/runners/pc/hello')) {
+        return Response.json({
+          ok: true,
+          runner: wireRunner('pc', snapState.hostGen, true, snapState.pendingApprovals, snapState.pendingQuestions),
+        });
+      }
+      if (url.includes('/v3/remote/sessions/pc/hub-1')) {
+        return Response.json({ binding: null, cursor: snapState.cursor, events: [], commands: [] });
+      }
+      if (url.includes('/v3/remote/sessions')) {
+        return Response.json({
+          configured: true,
+          cursor: snapState.cursor,
+          runners: [wireRunner('pc', snapState.hostGen, true, snapState.pendingApprovals, snapState.pendingQuestions)],
+          sessions: [{
+            runner_id: 'pc', title: 'Live Session', agent: 'codex',
+            binding: {
+              hub_session_id: 'hub-1', workspace_path: 'ws-1', host_generation: snapState.hostGen,
+              execution_state: 'running', control_connected: true, current_turn_id: 't1',
+            },
+          }],
+        });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: 'https://hub.example.test',
+      hasAgentHubAuth: true,
+      initialTarget: { runnerId: 'pc', hubSessionId: 'hub-1' },
+      onToast: vi.fn(),
+    }));
+
+    await vi.waitFor(() => {
+      expect(streamSpy.onEvent).toBeTypeOf('function');
+      expect(mounted.get().runners).toHaveLength(1);
+    });
+
+    // 1. After authoritative full snapshot at cursor 50 (empty approvals), stale cursor 40 approval_requested must NOT resurrect resolved approval.
+    streamSpy.onEvent?.(approvalFrame(40, 'pc', 'hub-1', 'ap-resolved'));
+    await Promise.resolve();
+    expect(mounted.get().allPendingApprovals).toHaveLength(0);
+
+    // 2. Counterexample: cursor 51 (> 50) approval_requested applies normally.
+    streamSpy.onEvent?.(approvalFrame(51, 'pc', 'hub-1', 'ap-fresh'));
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-fresh']);
+    });
+
+    // 3. Authoritative full snapshot at cursor 60 confirms live approval & question; stale cursor 40 host_lost and cursor 42 empty ready must NOT wipe them.
+    snapState = {
+      cursor: 60,
+      hostGen: 'gen-1',
+      pendingApprovals: [{ approval_id: 'ap-live', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1', tool_name: 'Edit' }],
+      pendingQuestions: [{ question_id: 'q-live', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1', prompt: 'Continue?' }],
+    };
+    await mounted.get().refreshSnapshot({ silent: true });
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-live']);
+      expect(mounted.get().allPendingQuestions.map((q) => q.questionId)).toEqual(['q-live']);
+    });
+
+    streamSpy.onEvent?.({ cursor: 40, runner_id: 'pc', payload: { type: 'host_lost' } });
+    streamSpy.onEvent?.({ cursor: 42, runner_id: 'pc', payload: { type: 'ready', pending_approvals: [], pending_questions: [] } });
+    await Promise.resolve();
+    expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-live']);
+    expect(mounted.get().allPendingQuestions.map((q) => q.questionId)).toEqual(['q-live']);
+
+    // 4. Counterexample: frame without positive cursor is not skipped.
+    streamSpy.onEvent?.({
+      cursor: 0,
+      runner_id: 'pc',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'question_requested',
+          binding: { hub_session_id: 'hub-1', runner_id: 'pc', host_generation: 'gen-1', current_turn_id: 't1' },
+          question: { question_id: 'q-nocursor', hub_session_id: 'hub-1', host_generation: 'gen-1', turn_id: 't1', prompt: 'No cursor' },
+        },
+      },
+    });
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingQuestions.map((q) => q.questionId)).toEqual(['q-live', 'q-nocursor']);
+    });
+
+    // 5. hostGeneration change clears runner's authoritative cursor so cursor <= 60 frames for new generation apply.
+    snapState = { cursor: 60, hostGen: 'gen-2', pendingApprovals: [], pendingQuestions: [] };
+    await mounted.get().refreshSnapshot({ silent: true });
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals).toHaveLength(0);
+    });
+    streamSpy.onEvent?.(approvalFrame(45, 'pc', 'hub-1', 'ap-gen2', 'gen-2'));
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-gen2']);
+    });
+  });
+
+  it('isolates authoritative cursors per runner and clears them on endpoint switch', async () => {
+    setupBrowserGlobals();
+    let hubUrl = 'https://hub-a.example.test';
+    let runnerAFull = true;
+    const mkWireRunner = (id: string, full: boolean) => ({
+      id, device_name: id.toUpperCase(), online: true, host_generation: 'gen-1',
+      hello: {
+        host_generation: 'gen-1', workspaces: ['ws-1'], workspace_labels: {},
+        ...(full ? { discovery: { candidates: [] }, pending_approvals: [], pending_questions: [] } : {}),
+      },
+    });
+    const mkApproval = (cursor: number, runnerId: string, hubSid: string, approvalId: string) => ({
+      cursor, runner_id: runnerId,
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'approval_requested',
+          binding: { hub_session_id: hubSid, runner_id: runnerId, host_generation: 'gen-1', current_turn_id: 't1' },
+          approval: { approval_id: approvalId, hub_session_id: hubSid, host_generation: 'gen-1', turn_id: 't1', tool_name: 'Bash' },
+        },
+      },
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('/hello')) {
+        return Response.json({ ok: true, runner: mkWireRunner(url.includes('/pc-b/') ? 'pc-b' : 'pc-a', true) });
+      }
+      if (url.includes('/v3/remote/sessions')) {
+        return Response.json({
+          configured: true,
+          cursor: 50,
+          runners: [mkWireRunner('pc-a', runnerAFull), mkWireRunner('pc-b', false)],
+          sessions: [
+            { runner_id: 'pc-a', title: 'A', agent: 'codex', binding: { hub_session_id: 's-a', workspace_path: 'ws-1', host_generation: 'gen-1', execution_state: 'running', control_connected: true, current_turn_id: 't1' } },
+            { runner_id: 'pc-b', title: 'B', agent: 'codex', binding: { hub_session_id: 's-b', workspace_path: 'ws-1', host_generation: 'gen-1', execution_state: 'running', control_connected: true, current_turn_id: 't1' } },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    }));
+
+    const mounted = reactHarness.mount(() => useAgentHubStore({
+      agentHubBaseUrl: hubUrl,
+      hasAgentHubAuth: true,
+      onToast: vi.fn(),
+    }));
+
+    await vi.waitFor(() => {
+      expect(streamSpy.onEvent).toBeTypeOf('function');
+      expect(mounted.get().runners).toHaveLength(2);
+    });
+
+    // Runner A (authoritative cursor 50) blocks cursor 40; Runner B (compact snapshot) still allows cursor 40.
+    streamSpy.onEvent?.(mkApproval(40, 'pc-a', 's-a', 'ap-a-stale'));
+    streamSpy.onEvent?.(mkApproval(40, 'pc-b', 's-b', 'ap-b-live'));
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-b-live']);
+    });
+
+    // Switching endpoints clears the gate; compact snapshot on new endpoint lets cursor 40 through for pc-a.
+    runnerAFull = false;
+    hubUrl = 'https://hub-b.example.test';
+    mounted.rerender();
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals).toHaveLength(0);
+      expect(streamSpy.onEvent).toBeTypeOf('function');
+    });
+    streamSpy.onEvent?.(mkApproval(40, 'pc-a', 's-a', 'ap-a-new-ep'));
+    await vi.waitFor(() => {
+      expect(mounted.get().allPendingApprovals.map((a) => a.approvalId)).toEqual(['ap-a-new-ep']);
+    });
+  });
+
+  it('resets per-runner authoritative cursors on cursorReset and offline transitions and ignores stale or partial snapshots', () => {
+    const mkRunner = (id: string, extra?: Partial<RemoteRunnerInfo>): RemoteRunnerInfo => ({
+      id, deviceName: id, online: true, hostGeneration: 'gen-1', workspaces: [], workspaceLabels: {}, hasFullDiscovery: true, ...extra,
+    });
+    const rA = mkRunner('pc-a');
+    let map = recordAuthoritativeInterventionCursors(new Map(), [], [rA], [rA], 50, { snapshotStale: false, gatewayPartial: false });
+    expect(map.get('pc-a')).toBe(50);
+    expect(shouldSkipStaleInterventionFrame({ cursor: 50, runner_id: 'pc-a' }, map)).toBe(true);
+    expect(shouldSkipStaleInterventionFrame({ cursor: 51, runner_id: 'pc-a' }, map)).toBe(false);
+    expect(shouldSkipStaleInterventionFrame({ runner_id: 'pc-a' }, map)).toBe(false);
+
+    // Compact, stale, or gateway-partial snapshots must not advance cursor 50 -> 60.
+    const rACompact = mkRunner('pc-a', { hasFullDiscovery: false });
+    expect(recordAuthoritativeInterventionCursors(map, [rA], [rACompact], [rA], 60, { snapshotStale: false, gatewayPartial: false }).get('pc-a')).toBe(50);
+    expect(recordAuthoritativeInterventionCursors(map, [rA], [rA], [rA], 60, { snapshotStale: true, gatewayPartial: false }).get('pc-a')).toBe(50);
+    expect(recordAuthoritativeInterventionCursors(map, [rA], [rA], [rA], 60, { snapshotStale: false, gatewayPartial: true }).get('pc-a')).toBe(50);
+
+    // cursorReset clears old watermark so new compact snapshot at cursor 10 does not keep 50.
+    const afterReset = recordAuthoritativeInterventionCursors(map, [rA], [rACompact], [rACompact], 10, { snapshotStale: false, gatewayPartial: false, cursorReset: true });
+    expect(afterReset.size).toBe(0);
+    expect(shouldSkipStaleInterventionFrame({ cursor: 40, runner_id: 'pc-a' }, afterReset)).toBe(false);
+
+    // Runner going offline clears its authoritative cursor.
+    const rAOffline = mkRunner('pc-a', { online: false });
+    map = recordAuthoritativeInterventionCursors(map, [rA], [rAOffline], [rAOffline], 60, { snapshotStale: false, gatewayPartial: false });
+    expect(map.has('pc-a')).toBe(false);
   });
 });

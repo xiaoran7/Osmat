@@ -24,6 +24,7 @@ import {
   applyGlobalStreamFrameToInterventions,
   applyPromptReceipt,
   isRemoteFrameForSession,
+  shouldSkipStaleInterventionFrame,
   type GlobalRemoteApproval,
   type GlobalRemoteQuestion,
   type OptimisticRemotePrompt,
@@ -50,6 +51,7 @@ export interface AgentHubStreamSyncDeps {
   activeEndpointKeyRef?: MutableRefObject<string>;
   globalCursorRef: MutableRefObject<number>;
   snapshotCursorRef: MutableRefObject<number>;
+  authoritativeInterventionCursorsRef?: MutableRefObject<Map<string, number>>;
   cursorRegressionRef: MutableRefObject<GatewayCursorRegressionState>;
   activeTargetRef: MutableRefObject<ActiveRemoteTarget | null>;
   activeEventsRef: MutableRefObject<RemoteEventEnvelope[]>;
@@ -82,6 +84,7 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
     activeEndpointKeyRef,
     globalCursorRef,
     snapshotCursorRef,
+    authoritativeInterventionCursorsRef,
     cursorRegressionRef,
     activeTargetRef,
     activeEventsRef,
@@ -168,12 +171,17 @@ export function startAgentHubStreamSync(deps: AgentHubStreamSyncDeps): () => voi
           }
           setOptimisticPrompts((prev) => applyPromptReceipt(prev, frame.runner_id, receipt));
         }
-        applyGlobalStreamFrameToInterventions(
-          frame,
-          setGlobalApprovals,
-          setGlobalQuestions,
-          () => triggerTactileFeedback('warning'),
-        );
+        if (
+          !authoritativeInterventionCursorsRef ||
+          !shouldSkipStaleInterventionFrame(frame, authoritativeInterventionCursorsRef.current)
+        ) {
+          applyGlobalStreamFrameToInterventions(
+            frame,
+            setGlobalApprovals,
+            setGlobalQuestions,
+            () => triggerTactileFeedback('warning'),
+          );
+        }
         if (frame.cursor > 0 && frame.cursor <= snapshotCursorRef.current) return;
         const failure = terminalFailure(frame);
         if (failure) deps.onTurnFailed?.(failure);
