@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- Web 端远端高风险审批卡片（`AgentHubApprovalCard`）新增共享策略与行内二次确认守卫：抽离 `apps/web/src/lib/approvalReview.ts`（`resolveApprovalApproveClick` 与 `approvalRiskBadgeMeta`），高风险（`high`）首次点击"允许一次"时保持命令预览、路径与差异区无遮挡，行内切换为警示提示、描边"取消"与实心危险态"确认批准"（复用 `--remote-red` / `--cds-on-danger` 令牌），二次点击才派发 `resolveApproval`；低/中风险及未标注风险仍保持单次点击批准并统一渲染风险徽标（缺省回退"受控操作"），并在切换审批、点击取消、按 `Escape` 或会话断线时自动重置确认态并恢复键盘焦点。
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。
 - 修复 `AgentHubMainStage` 中 `AgentHubSwarmPanel` 与审批卡片（`.ah-interventions`）位于滚动容器外部导致流式输出时无法暂停自动跟随、展开协同面板引起阅读锚点下移，以及双面板同开时移动端时间线被压扁的问题：`useOsmatChatViewportStage` 新增可选外部容器监听（绑定 `.ah-stage-root`，仅响应 `.ah-swarm-panel` / `.ah-interventions` 内披露点击与纵向内层滚动，忽略输入栏与控制条控件），扩展 `DETAIL_SCROLL_SELECTOR` 覆盖 `.ah-swarm-body` / `.approval-details` / `.ah-output-pre` / `.ah-code-pre`，在 `host` 顶部发生纵向位移时按可见锚点边界补偿 `scrollTop`，并通过 CSS `:has(...)` 在双面板同时展开时互斥限高并保留 `.ah-stage-scroll` 最小可读高度（单面板高度与 `overscroll-behavior: contain` 保持不变）。

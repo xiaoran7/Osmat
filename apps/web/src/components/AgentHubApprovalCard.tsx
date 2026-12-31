@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { approvalRiskBadgeMeta, isHighRiskApproval, resolveApprovalApproveClick } from '../lib/approvalReview';
 import type { RemotePendingApproval, RemoteSessionInfo } from '../lib/agenthubRemoteClient';
 import { approvalAttemptKey } from '../state/agentHubFsm';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
-import { IconCheck, IconClose, IconShieldKey } from './Icons';
+import { IconAlertFence, IconCheck, IconClose, IconShieldKey } from './Icons';
 import { ScrollableCodeRegion } from './ScrollableCodeRegion';
 
 type Choice = 'allow' | 'decline' | 'cancel';
@@ -32,7 +33,11 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
   busy?: boolean;
 }) {
   const [feedback, setFeedback] = useState<Feedback | null>(null);
+  const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
   const submittingRef = useRef(false);
+  const approveBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancelConfirmBtnRef = useRef<HTMLButtonElement | null>(null);
+  const focusTargetRef = useRef<'cancel' | 'approve' | null>(null);
   const decision = approval.decision;
   const status = resolveApprovalCardStatus(feedback, decision);
   const supersededFailure = feedback?.status === 'pending' && status === 'failed';
@@ -46,14 +51,17 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
   const canCancelTurn = Boolean(session.controlConnected && session.executionState !== 'releasing_control');
   const cancelBlocked = cancel && !canCancelTurn;
   const risk = approval.riskLevel;
+  const highRisk = isHighRiskApproval(risk);
+  const confirmingHighRisk = confirmingKey === attemptKey && highRisk && !offline && !busy && status !== 'pending';
   const tool = approval.toolName === 'Bash' && session.agent === 'codex'
     ? (isEn ? 'Run command' : '运行命令') : approval.toolName;
   const preview = approval.commandPreview?.replaceAll('[local_path_redacted]', isEn ? '[local path hidden]' : '[本地路径已隐藏]');
-  const riskText = risk && (isEn ? { high: 'High risk', medium: 'Medium risk', low: 'Low risk' }
-    : { high: '高风险', medium: '中风险', low: '低风险' })[risk];
+  const riskBadge = approvalRiskBadgeMeta(risk, isEn);
+  const riskPillClass = riskBadge.tone === 'danger' ? 'pill-danger' : riskBadge.tone === 'warn' ? 'pill-warn' : 'pill-muted';
   const submit = async (next: Choice) => {
     if (busy || submittingRef.current || (next === 'cancel' && !canCancelTurn)) return;
     submittingRef.current = true;
+    setConfirmingKey(null);
     const baseDecision = approval.decision;
     setFeedback({ choice: next, status: 'submitting', baseDecision });
     try {
@@ -67,10 +75,44 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
       submittingRef.current = false;
     }
   };
+  const handleApproveClick = () => {
+    if (busy || submittingRef.current) return;
+    if (resolveApprovalApproveClick(risk, confirmingHighRisk) === 'enter_confirmation') {
+      focusTargetRef.current = 'cancel';
+      setConfirmingKey(attemptKey);
+      return;
+    }
+    void submit('allow');
+  };
+  const exitConfirmation = () => {
+    focusTargetRef.current = 'approve';
+    setConfirmingKey(null);
+  };
+  const handleCardKeyDown = (event: KeyboardEvent<HTMLElement>) => {
+    if (event.key === 'Escape' && confirmingHighRisk) {
+      event.preventDefault();
+      event.stopPropagation();
+      exitConfirmation();
+    }
+  };
 
   useEffect(() => {
     if (supersededFailure) setFeedback(null);
   }, [supersededFailure]);
+
+  useEffect(() => {
+    if (offline || status === 'pending' || !highRisk) {
+      setConfirmingKey((current) => (current === null ? current : null));
+    }
+  }, [attemptKey, highRisk, offline, status]);
+
+  useEffect(() => {
+    const target = focusTargetRef.current;
+    if (!target) return;
+    focusTargetRef.current = null;
+    const node = target === 'cancel' ? cancelConfirmBtnRef.current : approveBtnRef.current;
+    if (node && typeof node.focus === 'function') node.focus();
+  }, [confirmingHighRisk]);
 
   const { refreshSnapshot, refreshActiveHistory } = agentHub;
   useEffect(() => {
@@ -93,15 +135,17 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
       tabIndex={-1}
       data-osmat-intervention="approval"
       data-intervention-key={attemptKey}
+      data-confirming-high-risk={confirmingHighRisk ? 'true' : undefined}
       aria-label={isEn ? 'Action approval' : '远端操作审批'}
       aria-busy={status === 'submitting'}
+      onKeyDown={handleCardKeyDown}
     >
       <div className="ah-approval-head">
         <span className="ah-approval-title">
           <IconShieldKey size={16} />
           <span>{isEn ? 'Approval needed' : '需要确认'}{tool ? ` · ${tool}` : ''}</span>
         </span>
-        {riskText ? <span className={`pill ${risk === 'high' ? 'pill-danger' : 'pill-muted'}`}>{riskText}</span> : null}
+        <span className={`pill ${riskPillClass}`} data-risk-level={riskBadge.level}>{riskBadge.label}</span>
       </div>
       <ScrollableCodeRegion as="div" className="approval-details" aria-label={isEn ? 'Approval details' : '审批详情'}>
         {approval.description ? <p className="ah-approval-desc">{approval.description}</p> : null}
@@ -124,19 +168,48 @@ export function AgentHubApprovalCard({ approval, session, agentHub, isEn, busy: 
           {cancelBlocked ? <p role="status" className="ah-approval-desc">
             {isEn ? 'Control required to cancel this turn' : '需接管会话后才能取消本轮'}
           </p> : null}
-          <div className="ah-approval-actions">
-            <button type="button" className="btn btn-subtle ah-touch-btn" disabled={busy || cancelBlocked}
-              onClick={() => void submit(cancel ? 'cancel' : 'decline')}>
-              <IconClose size={14} />
-              {status === 'submitting' && choice !== 'allow' ? (isEn ? 'Submitting…' : '提交中…') : negative}
-            </button>
-            {approval.canApprove !== false ? (
-              <button type="button" className="btn btn-primary ah-touch-btn" disabled={busy} onClick={() => void submit('allow')}>
-                <IconCheck size={14} />
-                {status === 'submitting' && choice === 'allow' ? (isEn ? 'Submitting…' : '提交中…') : positive}
+          {confirmingHighRisk ? (
+            <div className="ah-approval-confirm-bar" role="group" aria-label={isEn ? 'Confirm high-risk approval' : '确认高风险批准'}>
+              <p className="ah-approval-confirm-warn">
+                <IconAlertFence size={15} />
+                <span>{isEn ? 'High-risk action. Confirm before running.' : '高风险操作，请再次确认后执行'}</span>
+              </p>
+              <div className="ah-approval-confirm-actions">
+                <button
+                  ref={cancelConfirmBtnRef}
+                  type="button"
+                  className="btn ah-touch-btn"
+                  disabled={busy}
+                  onClick={exitConfirmation}
+                >
+                  {isEn ? 'Cancel' : '取消'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-danger is-solid ah-touch-btn"
+                  disabled={busy}
+                  onClick={handleApproveClick}
+                >
+                  <IconCheck size={14} />
+                  {isEn ? 'Confirm approve' : '确认批准'}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="ah-approval-actions">
+              <button type="button" className="btn btn-subtle ah-touch-btn" disabled={busy || cancelBlocked}
+                onClick={() => void submit(cancel ? 'cancel' : 'decline')}>
+                <IconClose size={14} />
+                {status === 'submitting' && choice !== 'allow' ? (isEn ? 'Submitting…' : '提交中…') : negative}
               </button>
-            ) : null}
-          </div>
+              {approval.canApprove !== false ? (
+                <button ref={approveBtnRef} type="button" className="btn btn-primary ah-touch-btn" disabled={busy} onClick={handleApproveClick}>
+                  <IconCheck size={14} />
+                  {status === 'submitting' && choice === 'allow' ? (isEn ? 'Submitting…' : '提交中…') : positive}
+                </button>
+              ) : null}
+            </div>
+          )}
         </>
       )}
     </section>
