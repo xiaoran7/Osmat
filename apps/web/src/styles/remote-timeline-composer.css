@@ -13,9 +13,9 @@
 }
 
 /* Welcome View (`ui-design` Rules 4, 5, 7) */
-.remote-welcome { width: 100%; max-width: 640px; margin: auto; padding: 36px 16px; animation: osmat-fade-in 0.12s ease-out both; }
+.remote-welcome { width: 100%; max-width: 640px; margin: auto; padding: 36px 16px; animation: osmat-fade-in 0.12s ease-out; }
 @media (prefers-reduced-motion: no-preference) {
-  .remote-welcome { animation: message-fade-up 0.24s var(--ease-out) both; }
+  .remote-welcome { animation: message-fade-up 0.24s var(--ease-out); }
 }
 .remote-eyebrow { display: inline-flex; align-items: center; gap: 6px; font-size: 0.75rem; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--cds-clay-ink); }
 .remote-welcome :is(h1, h2) { margin: 12px 0 0; font-size: var(--ui-display-size); font-weight: 600; line-height: 1.4; color: var(--remote-ink); }
