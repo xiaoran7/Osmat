@@ -342,14 +342,20 @@ class ShizukuStepExecutor(
 
                     (arg.startsWith("\"") && arg.endsWith("\"") && arg.length >= 2) ||
                         (arg.startsWith("'") && arg.endsWith("'") && arg.length >= 2) -> {
+                        rejectIfObservedScreenDrifted(batchBaselineScreen, currentScreen, displayId, actionLine, allowSameActivityResize = true)?.let { return it }
                         val label = arg.substring(1, arg.length - 1)
                         val el = currentScreen.findByText(label) ?: run {
                             val refreshed = when (val verified = captureAndVerifyLiveScreen(displayId, modeLabel, "during text lookup")) {
                                 is LiveScreenVerification.Blocked -> return verified.error
                                 is LiveScreenVerification.Verified -> verified.screen
                             }
+                            rejectIfObservedScreenDrifted(batchBaselineScreen, refreshed, displayId, actionLine, allowSameActivityResize = true)?.let { return it }
                             refreshed.findByText(label)
                         } ?: return errorJson("NOT_FOUND", "Element matching \"$label\" not found.", recoverable = true)
+                        if (ShizukuActionGuards.hasElementPackageMismatch(batchBaselineScreen, el)) {
+                            cachedScreen = null
+                            return errorJson("STALE_ELEMENT", "Call observeScreen again before `$actionLine`.", recoverable = true)
+                        }
                         dispatchInput(displayId, listOf("tap", el.centerX.toString(), el.centerY.toString()), stepIndex, actionLine, stepLogs, onMutated, el.centerX, el.centerY)
                     }
 
@@ -418,8 +424,14 @@ class ShizukuStepExecutor(
         currentScreen: ShizukuUiTreeParser.ParsedUiScreen,
         displayId: Int,
         actionLine: String,
+        allowSameActivityResize: Boolean = false,
     ): JsonObject? {
-        if (!ShizukuActionGuards.hasScreenDrifted(baselineScreen, currentScreen, displayId)) return null
+        val drifted = if (allowSameActivityResize) {
+            ShizukuActionGuards.hasForegroundContextDrifted(baselineScreen, currentScreen, displayId)
+        } else {
+            ShizukuActionGuards.hasScreenDrifted(baselineScreen, currentScreen, displayId)
+        }
+        if (!drifted) return null
         cachedScreen = null
         return errorJson("STALE_ELEMENT", "Call observeScreen again before `$actionLine`.", recoverable = true)
     }
