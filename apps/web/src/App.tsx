@@ -192,12 +192,13 @@ export function App() {
   )), [prefs.locale, store.pushToast]);
 
   useEffect(() => {
+    if (inTauriHost) return;
     return scheduleIdlePreloads({
       magpieEnabled: pluginRegistry.isPluginEnabled('magpie'),
       includeMobilePanels: isMobilePlatformContext(store.hostCapabilities.platform, store.connectionMode, isMobile),
       onSettingsWarmed: () => setSettingsWarmed(true),
     });
-  }, [isMobile, pluginRegistry, store.connectionMode, store.hostCapabilities.platform]);
+  }, [inTauriHost, isMobile, pluginRegistry, store.connectionMode, store.hostCapabilities.platform]);
 
   useEffect(() => {
     if (store.settingsOpen && !settingsWarmed) setSettingsWarmed(true);
