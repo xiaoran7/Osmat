@@ -31,15 +31,28 @@ internal object ShizukuActionGuards {
         data class Invalid(val detail: String) : ParseResult<Nothing>
     }
 
-    internal fun hasScreenDrifted(
+    internal fun hasForegroundContextDrifted(
         observed: ShizukuUiTreeParser.ParsedUiScreen,
         currentScreen: ShizukuUiTreeParser.ParsedUiScreen,
         displayId: Int,
     ): Boolean = observed.displayId != displayId ||
-        observed.width != currentScreen.width ||
-        observed.height != currentScreen.height ||
         observed.packageName != currentScreen.packageName ||
         observed.activity != currentScreen.activity
+
+    internal fun hasScreenDrifted(
+        observed: ShizukuUiTreeParser.ParsedUiScreen,
+        currentScreen: ShizukuUiTreeParser.ParsedUiScreen,
+        displayId: Int,
+    ): Boolean = hasForegroundContextDrifted(observed, currentScreen, displayId) ||
+        observed.width != currentScreen.width ||
+        observed.height != currentScreen.height
+
+    internal fun hasElementPackageMismatch(
+        baselineScreen: ShizukuUiTreeParser.ParsedUiScreen,
+        element: ShizukuUiTreeParser.ParsedUiElement,
+    ): Boolean = baselineScreen.packageName.isNotBlank() &&
+        element.packageName.isNotBlank() &&
+        element.packageName != baselineScreen.packageName
 
     internal fun clampCoordinate(value: Int, displayExtent: Int): Int =
         value.coerceIn(0, (displayExtent - 1).coerceAtLeast(0))

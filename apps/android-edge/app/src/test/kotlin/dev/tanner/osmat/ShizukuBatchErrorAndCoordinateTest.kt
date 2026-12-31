@@ -662,4 +662,117 @@ class ShizukuBatchErrorAndCoordinateTest {
         }
         assertTrue("No input command should be dispatched for non-finite swipe coordinates", inputCalls.isEmpty())
     }
+
+    @Test
+    fun executeActions_returnsStaleElementOnForegroundDriftDuringTapByLabel() = runTest {
+        val controller = generateArmedController()
+        var topComponent = "com.example.reader/.ReaderActivity"
+        var currentXml = """<hierarchy><node text="确定" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+        val inputCalls = ArrayList<List<String>>()
+        var fallbackSwitchArmed = false
+        var dumpCount = 0
+        val backend = fakeBackend(
+            controller = controller,
+            xmlProvider = {
+                dumpCount++
+                ShizukuBinderManager.ShizukuXmlDumpResult(xml = currentXml)
+            },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    if (fallbackSwitchArmed && dumpCount >= 1) {
+                        fallbackSwitchArmed = false
+                        topComponent = "com.android.permissioncontroller/.GrantPermissionsActivity"
+                        currentXml = """<hierarchy><node text="允许" class="android.widget.Button" package="com.android.permissioncontroller" clickable="true" enabled="true" bounds="[640,1700][940,1820]" /></hierarchy>"""
+                    }
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "Display #0 (type BUILT_IN):\n  topResumedActivity=ActivityRecord{11a u0 $topComponent t10}")
+                } else {
+                    inputCalls.add(argv)
+                    topComponent = "com.example.other/.ExternalConfirmActivity"
+                    currentXml = """<hierarchy><node text="确定" class="android.widget.Button" package="com.example.other" clickable="true" enabled="true" bounds="[500,1500][800,1620]" /></hierarchy>"""
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        // 1. Pre-batch cross-app drift on tap "label": returns STALE_ELEMENT, clears cachedScreen, zero input tap.
+        assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
+        topComponent = "com.android.permissioncontroller/.GrantPermissionsActivity"
+        currentXml = """<hierarchy><node text="确定" class="android.widget.Button" package="com.android.permissioncontroller" clickable="true" enabled="true" bounds="[600,1800][900,1920]" /></hierarchy>"""
+        val preBatchDrift = executor.executeActions(listOf("""tap "确定""""))
+        assertEquals(false, preBatchDrift["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("STALE_ELEMENT", preBatchDrift["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(true, preBatchDrift["recoverable"]?.jsonPrimitive?.booleanOrNull)
+        assertTrue(inputCalls.isEmpty())
+        // Verify cachedScreen was cleared: returning to original activity and tapping #1 without observeScreen still fails closed.
+        topComponent = "com.example.reader/.ReaderActivity"
+        currentXml = """<hierarchy><node text="确定" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+        val staleById = executor.executeActions(listOf("tap #1"))
+        assertEquals("STALE_ELEMENT", staleById["code"]?.jsonPrimitive?.contentOrNull)
+        assertTrue(inputCalls.isEmpty())
+
+        // 2. Fallback-lookup cross-app drift during secondary live capture: returns STALE_ELEMENT, zero input tap.
+        assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
+        currentXml = """<hierarchy><node text="加载中" class="android.widget.TextView" package="com.example.reader" clickable="false" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+        dumpCount = 0
+        fallbackSwitchArmed = true
+        val fallbackDrift = executor.executeActions(listOf("""tap "允许""""))
+        assertEquals(false, fallbackDrift["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("STALE_ELEMENT", fallbackDrift["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(true, fallbackDrift["recoverable"]?.jsonPrimitive?.booleanOrNull)
+        assertTrue(inputCalls.isEmpty())
+
+        // 3. Mid-batch cross-app drift: step 1 succeeds and is preserved in steps, step 2 returns STALE_ELEMENT.
+        topComponent = "com.example.reader/.ReaderActivity"
+        currentXml = """<hierarchy><node text="继续" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+        assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
+        val midBatchDrift = executor.executeActions(listOf("""tap "继续"""", """tap "确定""""))
+        assertEquals(false, midBatchDrift["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("STALE_ELEMENT", midBatchDrift["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(true, midBatchDrift["recoverable"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(listOf(listOf("input", "tap", "200", "240")), inputCalls)
+        val steps = midBatchDrift["steps"]?.jsonArray
+        assertEquals(1, steps?.size)
+        assertEquals("""tap "继续"""", steps?.get(0)?.jsonObject?.get("action")?.jsonPrimitive?.contentOrNull)
+    }
+
+    @Test
+    fun executeActions_rejectsForeignOverlayNodeAndAllowsSameActivityRotationForTapByLabel() = runTest {
+        val controller = generateArmedController()
+        var currentSize = 1080 to 2400
+        var currentXml = """<hierarchy><node text="确定" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+        val inputCalls = ArrayList<List<String>>()
+        val backend = fakeBackend(
+            controller = controller,
+            displaySizeProvider = { currentSize },
+            xmlProvider = { ShizukuBinderManager.ShizukuXmlDumpResult(xml = currentXml) },
+            onExec = { argv ->
+                if (argv.firstOrNull() == "dumpsys") {
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "Display #0 (type BUILT_IN):\n  topResumedActivity=ActivityRecord{11a u0 com.example.reader/.ReaderActivity t10}")
+                } else {
+                    inputCalls.add(argv)
+                    ShizukuBinderManager.ShizukuExecResult(0, stdout = "ok")
+                }
+            },
+        )
+        val executor = ShizukuStepExecutor(context = null, backend = backend, controller = controller, settleDelayMs = 0L)
+
+        // 1. Foreign-package overlay node on same foreground activity is rejected with STALE_ELEMENT.
+        assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
+        currentXml = """<hierarchy><node text="确定" class="android.widget.Button" package="com.android.permissioncontroller" clickable="true" enabled="true" bounds="[600,1800][900,1920]" /></hierarchy>"""
+        val overlayRes = executor.executeActions(listOf("""tap "确定""""))
+        assertEquals(false, overlayRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals("STALE_ELEMENT", overlayRes["code"]?.jsonPrimitive?.contentOrNull)
+        assertEquals(true, overlayRes["recoverable"]?.jsonPrimitive?.booleanOrNull)
+        assertTrue(inputCalls.isEmpty())
+
+        // 2. Same-activity display rotation (1080x2400 -> 2400x1080) still succeeds for tap "label".
+        currentXml = """<hierarchy><node text="确定" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[100,200][300,280]" /></hierarchy>"""
+        assertEquals(true, executor.observeScreen()["ok"]?.jsonPrimitive?.booleanOrNull)
+        currentSize = 2400 to 1080
+        currentXml = """<hierarchy><node text="确定" class="android.widget.Button" package="com.example.reader" clickable="true" enabled="true" bounds="[1800,300][2200,420]" /></hierarchy>"""
+        val rotatedRes = executor.executeActions(listOf("""tap "确定""""))
+        assertEquals(true, rotatedRes["ok"]?.jsonPrimitive?.booleanOrNull)
+        assertEquals(listOf(listOf("input", "tap", "2000", "360")), inputCalls)
+    }
 }
