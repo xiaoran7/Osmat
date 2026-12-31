@@ -310,6 +310,16 @@ export function isActiveLinearTail(full: PersistentChatSession, meta: SessionSum
     (full.activeLeafId === undefined || full.activeLeafId === full.entries.at(-1)?.id);
 }
 
+export function prepareLinearSummary(full: PersistentChatSession, meta: SessionSummaryRow, index?: Map<string, number>) {
+  if (meta.entryCount <= DEFAULT_SESSION_PAGE_LIMIT || !isActiveLinearTail(full, meta)) return;
+  if ((index?.size ?? new Set(full.entries.map(entry => entry.id)).size) !== meta.entryCount) return;
+  try {
+    return computeActiveBranchContextSummary(full.entries);
+  } catch {
+    console.warn('[ProductStore] Skipped summary precomputation for malformed history');
+  }
+}
+
 export function buildSessionPageFromFull(
   full: PersistentChatSession,
   opts?: SessionPageOptions,
