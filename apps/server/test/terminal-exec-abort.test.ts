@@ -175,7 +175,7 @@ describe('@osmat/server POST /v1/terminal/exec abort propagation', () => {
     expect(createRes.status).toBe(200);
     const created = (await createRes.json()) as { ok: boolean; session: { sessionId: string } };
     const sid = created.session.sessionId;
-    const pwdCmd = process.platform === 'win32' ? 'cd' : 'pwd';
+    const pwdCmd = process.platform === 'win32' ? '(Get-Location).Path' : 'pwd';
 
     const execTerm = async (command: string): Promise<TerminalExecResult> => {
       const r = await fetch(`${url}/v1/terminal/exec`, {
@@ -205,7 +205,9 @@ describe('@osmat/server POST /v1/terminal/exec abort propagation', () => {
     expect(afterSwitch.cwd).toBe(parentDir);
 
     // 3) cd into nestedDir inside parentDir, then verify unrelated / same-workspace / rejected PATCHes preserve nestedDir
-    const moved = await execTerm(`cd "${nestedDir}" && ${pwdCmd}`);
+    const moved = await execTerm(process.platform === 'win32'
+      ? `Set-Location -LiteralPath '${nestedDir.replaceAll("'", "''")}'`
+      : `cd "${nestedDir}" && ${pwdCmd}`);
     expect(moved.ok).toBe(true);
     expect(moved.cwd).toBe(nestedDir);
 

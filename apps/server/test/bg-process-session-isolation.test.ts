@@ -31,10 +31,10 @@ function makeTempDir(prefix = 'osmat-bg-iso-'): string {
 }
 
 function echoStdinCommand(readyToken: string): string {
-  const script = `console.log(${JSON.stringify(readyToken)}); process.stdin.on('data', d => console.log('stdin:' + d.toString().trim())); setTimeout(() => process.exit(), 30000)`;
+  const script = `console.log(process.argv[1]); process.stdin.on('data', d => console.log('stdin:' + d.toString().trim())); setTimeout(() => process.exit(), 30000)`;
   return process.platform === 'win32'
-    ? `& '${process.execPath.replaceAll("'", "''")}' -e "${script.replaceAll('"', '\\"')}"`
-    : `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`;
+    ? `& '${process.execPath.replaceAll("'", "''")}' -e '${script.replaceAll("'", "''")}' '${readyToken.replaceAll("'", "''")}'`
+    : `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)} ${JSON.stringify(readyToken)}`;
 }
 
 afterEach(async () => {
@@ -79,6 +79,8 @@ describe('Background process session ownership and lease guards', () => {
       });
       expect(started.ok).toBe(true);
       const taskId = (started.task as { taskId: string }).taskId;
+      await expect.poll(() => mgr.getLogs(taskId), { timeout: 8000 })
+        .toMatchObject({ ok: true, logs: expect.stringContaining('READY_DOCS') });
 
       // 1. Stdin payload violating shellError is blocked
       const badStdin = await exec({ action: 'write_stdin', taskId, input: 'echo leak > docs/out.txt' });
@@ -321,6 +323,17 @@ describe('Background process session ownership and lease guards', () => {
     );
     const taskAId = (startRes.get('start_a')?.task as { taskId: string }).taskId;
     expect(taskAId).toBeTruthy();
+    let probeId = 8;
+    await expect.poll(async () => {
+      const id = probeId++;
+      const callId = `logs_a_${id}`;
+      const reply = await runPrompt(
+        id,
+        { sessionId: sessA, prompt: 'check logs', collabMode: 'scoped_shared', writeScope: { allowGlobs: ['src/**'] } },
+        [{ id: callId, name: 'bg_process', input: { action: 'logs', taskId: taskAId } }],
+      );
+      return reply.get(callId)?.logs;
+    }, { timeout: 8000 }).toContain('ACP_SECRET_A');
 
     const resB = await runPrompt(
       5,
