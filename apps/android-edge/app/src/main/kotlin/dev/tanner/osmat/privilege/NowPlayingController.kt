@@ -66,6 +66,9 @@ class NowPlayingController(private val context: Context) {
         if (normalized !in SUPPORTED_ACTIONS) {
             return buildActionErrorJson(normalized, "UNSUPPORTED_TRANSPORT_ACTION")
         }
+        if (normalized == "seek" && (seekPositionMs == null || seekPositionMs < 0)) {
+            return buildActionErrorJson(normalized, "INVALID_SEEK_POSITION")
+        }
 
         val (granted, records) = queryActiveSessions()
         if (!granted) {
@@ -76,21 +79,20 @@ class NowPlayingController(private val context: Context) {
             ?: return buildActionErrorJson(normalized, "NO_ACTIVE_MEDIA_SESSION")
 
         val controls: MediaController.TransportControls = target.controller.transportControls
-        val resolvedSeekMs = (seekPositionMs ?: 0L).coerceAtLeast(0L)
         return try {
-            when (normalized) {
+            when (resolveTransportAction(normalized, target.state)) {
                 "play" -> controls.play()
                 "pause" -> controls.pause()
                 "next" -> controls.skipToNext()
                 "previous" -> controls.skipToPrevious()
-                "seek" -> controls.seekTo(resolvedSeekMs)
+                "seek" -> controls.seekTo(requireNotNull(seekPositionMs))
             }
             buildString {
                 append("{\"ok\":true")
                 append(",\"action\":").append(jsonQuote(normalized))
                 append(",\"target_package\":").append(jsonQuote(target.packageName))
                 if (normalized == "seek") {
-                    append(",\"seek_position_ms\":").append(resolvedSeekMs)
+                    append(",\"seek_position_ms\":").append(seekPositionMs)
                 }
                 append('}')
             }
@@ -203,7 +205,13 @@ class NowPlayingController(private val context: Context) {
     companion object {
         private const val ENABLED_NOTIFICATION_LISTENERS_KEY = "enabled_notification_listeners"
         private const val MAX_FIELD_CHARS = 200
-        private val SUPPORTED_ACTIONS = setOf("play", "pause", "next", "previous", "seek")
+        private val SUPPORTED_ACTIONS = setOf("play", "pause", "play_pause", "next", "previous", "seek")
+
+        internal fun resolveTransportAction(action: String, state: String): String = when {
+            action != "play_pause" -> action
+            state == "playing" || state == "buffering" -> "pause"
+            else -> "play"
+        }
 
         internal fun jsonQuote(raw: String): String = buildString(raw.length + 4) {
             append('"')
