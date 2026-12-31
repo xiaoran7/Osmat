@@ -283,34 +283,22 @@ function mergeBackupSessionGroups(
   const existing = normalizeSessionGroups(current);
   const incoming = normalizeSessionGroups(incomingRaw);
   const incomingById = new Map(incoming.map((g) => [g.id, g]));
-  const preservedNames = new Set(
-    existing
-      .filter((g) => !incomingById.has(g.id))
-      .map((g) => normalizeSessionGroupName(g.name).toLowerCase()),
-  );
-
-  const merged: SessionGroup[] = [];
-  const seenIds = new Set<string>();
-  const seenNames = new Set<string>(preservedNames);
-
-  for (const prev of existing) {
-    const inc = incomingById.get(prev.id);
-    if (!inc) {
-      merged.push(prev);
-      seenIds.add(prev.id);
-    } else {
-      const incLower = normalizeSessionGroupName(inc.name).toLowerCase();
-      if (seenNames.has(incLower)) {
-        merged.push(prev);
-        seenIds.add(prev.id);
-        seenNames.add(normalizeSessionGroupName(prev.name).toLowerCase());
-      } else {
-        merged.push({ ...inc, order: merged.length });
-        seenIds.add(inc.id);
-        seenNames.add(incLower);
-      }
+  // A rejected rename reserves its old name too. Propagate only from retained
+  // groups so an uncontested swap (A -> B, B -> A) remains valid.
+  const retained = new Set(existing.filter(g => !incomingById.has(g.id)).map(g => g.name.toLowerCase()));
+  let previousSize: number;
+  do {
+    previousSize = retained.size;
+    for (const group of existing) {
+      const next = incomingById.get(group.id);
+      if (next && retained.has(next.name.toLowerCase())) retained.add(group.name.toLowerCase());
     }
-  }
+  } while (retained.size !== previousSize);
+
+  const merged = existing.map(group =>
+    retained.has(group.name.toLowerCase()) ? group : incomingById.get(group.id)!);
+  const seenIds = new Set(merged.map(g => g.id));
+  const seenNames = new Set(merged.map(g => g.name.toLowerCase()));
 
   for (const inc of incoming) {
     if (seenIds.has(inc.id)) continue;

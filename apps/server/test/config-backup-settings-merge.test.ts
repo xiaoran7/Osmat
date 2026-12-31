@@ -253,6 +253,21 @@ describe('config backup autoApprove merge and settings collections', () => {
     expect(dstStore.getSettings().promptSnippets).toEqual([]);
   });
 
+  it('keeps every local group when a rename conflicts indirectly and still permits swaps', async () => {
+    const dataDir = makeTempDir('osmat-backup-renames-');
+    const store = makeStore(dataDir);
+    const ctx = { productStore: store, serverVersion: '2.11.7', osmatHomeDir: dataDir };
+    const restore = (names: string[]) => previewOrApplyConfigRestore(ctx, makeMinimalBundle({
+      settings: { sessionGroups: names.map((name, i) => ({ id: 'grp_' + i, name })) },
+    }), { dryRun: false, mode: 'merge' });
+    const groups = () => store.getSettings().sessionGroups?.map(g => [g.id, g.name]);
+    expect((await restore(['A', 'B', 'C'])).ok).toBe(true);
+    expect((await restore(['B', 'c'])).ok).toBe(true);
+    expect(groups()).toEqual([['grp_0', 'A'], ['grp_1', 'B'], ['grp_2', 'C']]);
+    expect((await restore(['B', 'A'])).ok).toBe(true);
+    expect(groups()).toEqual([['grp_0', 'B'], ['grp_1', 'A'], ['grp_2', 'C']]);
+  });
+
   it('rejects merge plans that exceed SESSION_GROUPS_MAX_COUNT or MAX_PROMPT_SNIPPETS', async () => {
     const dataDir = makeTempDir('osmat-backup-limits-');
     const store = makeStore(dataDir);

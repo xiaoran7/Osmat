@@ -302,7 +302,7 @@
 - 修复 M1 实时运行路由（`POST /v1/runs/live` 与 `liveToolLoop: true` 的 `POST /v1/runs`）在 Magpie 未安装、已停用或目标端点跨源时仍无条件请求 `/v1/magpie/route` 的问题：`handleLiveRunBody` 改为先校验 `options.magpieLifecycle?.isEnabled()`、已安装适配器的 `originBound` 与 `hasSameUrlOrigin(endpointBase, effectiveConnection.baseUrl)`，未满足条件时跳过 `MagpieCloudClient` 实例化并保留 `loopRes` 路由元数据，补充全生命周期状态回归测试。
 - Magpie 停用后，要求复用主端点的探测请求即使同时传入草稿地址，也在调用适配器前统一返回 403。内置和官方适配器均不发起上游请求。
 - 统一 Magpie 服务端路由守卫至 `handleMagpiePluginRoute`：为 `MagpiePluginRouteContext` 增加可选的 `probeTransport` 与 `modelsTransport` 钩子，使官方 ACP 适配器直接复用单一错误映射、过期实例（404/409）、插件禁用（403）、源绑定（409 `MAGPIE_ORIGIN_CHANGED`）与探测同源凭据隔离逻辑；修复内置探测路由将 `readJsonBody` 置于 `try` 之外及 409 响应缺少 `heldKey`/`message` 的分叉，并补充双适配器一致性回归测试。
-
+- 合并配置备份时，因名称冲突保留的分组也会占用原名称，防止连续重命名导致已有分组丢失。合法的名称互换仍可生效。
 - 修复配置备份合并恢复（`merge`）覆盖本机 `autoApprove` 限制项并补齐 `sessionGroups` 与 `promptSnippets` 备份还原：`validateConfigBackupBundle` 返回显式提供的 `providedAutoApproveKeys` 并在合并模式下仅更新显式字段（保留其余本机 `false` 限制，替换模式保持默认回填）；将 `sessionGroups` 与 `promptSnippets` 纳入备份导出、单叶双语校验、按 `id` 合并/替换恢复（含分组名大小写不敏感去重与上限校验）及写盘失败回滚，并补充回归单测。
 - 修复 `mergeDedupedRemoteSessions` 在基线会话去重未替换胜出槽位时遗漏注册 `hubKey` 与 `provKey` 别名的问题：当匹配已有槽位但落选的重复行携带新的 `provider_session_id` 或备用 `hub_session_id` 时，仍无条件将双键索引到胜出槽位，避免后续仅凭该别名到达的会话行追加为重复条目，并补充双向回归测试。
 - 修复 `reconcileLocalLiveCatalogMismatch` 持续代次漂移重试分支按旧 `refreshed.hostGeneration` 过滤 `retryParsed.sessions` 导致新代次活跃会话被误丢弃并在 `mergeDedupedRemoteSessions` 中被降级为 `idle` 的问题：改为按 `retryParsed.hostGeneration` 过滤以与返回的 `hostGeneration` 对齐，保持漂移重试快照不入缓存且 `retryParsed` 为空时沿用原有回退过滤逻辑，并补充回归测试。
