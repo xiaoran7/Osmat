@@ -454,7 +454,10 @@ describe('CdsSelect id forwarding and SettingsModelConfigSubView label associati
     expect(withoutIdHtml).not.toMatch(/<button[^>]*\sid="/);
   });
 
-  it('matches Default Model label htmlFor with CdsSelect combobox id when dropdown renders', () => {
+  it.each([
+    ['gpt-4.1', 'GPT-4.1'],
+    ['private-alias', 'private-alias'],
+  ])('shows the saved default model %s on its labelled select', (defaultModelId, label) => {
     const { store } = createMockStore({
       models: [
         {
@@ -467,7 +470,7 @@ describe('CdsSelect id forwarding and SettingsModelConfigSubView label associati
       settings: {
         upstreamBaseUrl: 'https://api.example.com/v1',
         upstreamApiKey: '',
-        defaultModelId: 'gpt-4.1',
+        defaultModelId,
         hasUpstreamApiKey: false,
         agentHubBaseUrl: 'https://hub.example.com',
         hasAgentHubAuth: true,
@@ -479,7 +482,7 @@ describe('CdsSelect id forwarding and SettingsModelConfigSubView label associati
             name: 'OpenAI',
             presetId: 'openai',
             baseUrl: 'https://api.example.com/v1',
-            defaultModelId: 'gpt-4.1',
+            defaultModelId,
             hasApiKey: false,
           },
         ],
@@ -500,6 +503,7 @@ describe('CdsSelect id forwarding and SettingsModelConfigSubView label associati
       }),
     );
 
+    expect(html).toContain('title="Default Model：' + label + '"');
     expect(html).toContain('for="modelcfg-def-model"');
     expect(html).toMatch(/<button[^>]*id="modelcfg-def-model"[^>]*role="combobox"/);
   });

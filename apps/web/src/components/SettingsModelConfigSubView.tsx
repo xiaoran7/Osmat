@@ -510,6 +510,10 @@ export function SettingsModelConfigSubView({
   };
 
   const showDropdown = modelOptions.length > 0 && !manualModelEntry;
+  const modelId = defaultModelDraft.trim();
+  const dropdownOptions = showDropdown && !modelOptions.some((option) => option.value === modelId)
+    ? [{ value: modelId, label: modelId || (isEn ? 'Select a model' : '选择模型') }, ...modelOptions]
+    : modelOptions;
 
   return (
     <div className="settings-pane-stack">
@@ -613,8 +617,8 @@ export function SettingsModelConfigSubView({
                 id={`${baseId}-def-model`}
                 label={isEn ? 'Default Model' : '默认模型'}
                 variant="field"
-                value={defaultModelDraft}
-                options={modelOptions}
+                value={modelId}
+                options={dropdownOptions}
                 onChange={(val) => {
                   setDefaultModelDraft(val);
                   setDefaultModelDirty(true);
