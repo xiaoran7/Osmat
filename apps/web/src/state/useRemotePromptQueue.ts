@@ -6,6 +6,7 @@ import {
   type RemoteSessionDetail,
   type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
+import { resolveRemoteCommandRetryStatus } from '../lib/remoteCommandReconcile';
 import { remotePermissionSettings } from '../lib/composerPermissions';
 import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import type { SendRemotePromptOptions } from './useAgentHubActions';
@@ -183,6 +184,12 @@ function parseQueueSessionTarget(path: string): { detailPath: string; hubSession
   } catch {
     return null;
   }
+}
+
+function confirmQueueRemoval(detail: RemoteSessionDetail, clientCmdId: string, hubSessionId: string): boolean {
+  // An empty queue can also mean the runner picked up this prompt before the removal.
+  const { reason } = resolveRemoteCommandRetryStatus(detail, clientCmdId, hubSessionId);
+  return reason === 'not_found' || reason === 'terminal_failure';
 }
 
 export function hasAcceptedEnqueueReceipt(
@@ -421,10 +428,12 @@ export async function executeRemoteQueueRequest(
                       AbortSignal.timeout(18_000),
                       false,
                     );
-                    const accepted = body.action === 'steer'
-                      ? hasAcceptedSteerReceipt(detail, body.id, body.turn!, sessionTarget.hubSessionId)
-                      : hasAcceptedEnqueueReceipt(detail, body.id, sessionTarget.hubSessionId);
-                    if (isScopeValid() && (checkRemove ? !accepted : accepted)) {
+                    const confirmed = checkRemove
+                      ? confirmQueueRemoval(detail, body.id, sessionTarget.hubSessionId)
+                      : body.action === 'steer'
+                        ? hasAcceptedSteerReceipt(detail, body.id, body.turn!, sessionTarget.hubSessionId)
+                        : hasAcceptedEnqueueReceipt(detail, body.id, sessionTarget.hubSessionId);
+                    if (isScopeValid() && confirmed) {
                       reportOutcome('accepted');
                       return true;
                     }

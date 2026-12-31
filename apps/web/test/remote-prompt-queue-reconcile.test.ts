@@ -111,6 +111,7 @@ describe('Remote prompt queue indeterminate remove and steer reconciliation', ()
     let commitWrite = true;
 
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if ((init?.method ?? 'GET') === 'GET') return jsonResponse({ binding: null, cursor: 1, commands: [] });
       const payload = JSON.parse(String(init?.body ?? '{}')) as { action: string; id?: string };
       if (payload.action === 'list') {
         return jsonResponse({ revision: serverRev, items: serverItems });

@@ -365,7 +365,10 @@ describe('Remote prompt queue hardening (N=20 behavioral probes)', () => {
                 hub_session_id: 'hub',
                 command: { action: 'send_prompt', text: `already sent ${i}` },
               },
-              receipt: { status: i % 2 === 0 ? 'accepted' : 'succeeded', result: { turn: { id: `turn-${i}` } } },
+              receipt: i % 5 === 0 ? null : {
+                status: ['accepted', 'succeeded', 'running', 'indeterminate'][i % 5 - 1],
+                ...(i % 5 <= 2 ? { result: { turn: { id: `turn-${i}` } } } : {}),
+              },
             }],
           });
         }
@@ -407,12 +410,12 @@ describe('Remote prompt queue hardening (N=20 behavioral probes)', () => {
       expect(toasts).toHaveLength(1);
     }
 
-    // Detail fetch succeeding with no accepted receipt confirms remove succeeded
-    {
+    // Only an explicit empty command list confirms removal. Missing detail is inconclusive.
+    for (const commands of [undefined, []]) {
       const scope: RemoteQueueScope = { key, revision: '11', loading: false, writing: false };
       const toasts: string[] = [];
       vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
-        if ((init?.method ?? 'GET') === 'GET') return jsonResponse({ binding: null, cursor: 50, commands: [] });
+        if ((init?.method ?? 'GET') === 'GET') return jsonResponse({ binding: null, cursor: 50, commands });
         const payload = JSON.parse(String(init?.body ?? '{}')) as { action: string };
         if (payload.action === 'remove') throw new Error('network_timeout');
         return jsonResponse({ revision: '12', items: [] });
@@ -422,8 +425,8 @@ describe('Remote prompt queue hardening (N=20 behavioral probes)', () => {
         onSnapshot: () => {},
         toast: (msg) => { toasts.push(msg); },
       });
-      expect(ok).toBe(true);
-      expect(toasts).toEqual([]);
+      expect(ok).toBe(commands !== undefined);
+      expect(toasts).toHaveLength(commands ? 0 : 1);
     }
   });
 
