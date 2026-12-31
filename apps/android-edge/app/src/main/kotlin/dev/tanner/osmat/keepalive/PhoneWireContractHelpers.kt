@@ -1,5 +1,7 @@
 package dev.tanner.osmat.keepalive
 
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -75,5 +77,32 @@ internal object PhoneWireContractHelpers {
         if (raw.isEmpty()) return false
         val host = runCatching { URI.create(raw).host?.lowercase().orEmpty() }.getOrDefault("")
         return host == "api.deepseek.com" || host.endsWith(".deepseek.com")
+    }
+
+    fun sanitizeSchemaForGemini(element: JsonElement): JsonElement = when (element) {
+        is JsonArray -> JsonArray(element.map(::sanitizeSchemaForGemini))
+        is JsonObject -> {
+            val cleaned = LinkedHashMap<String, JsonElement>(element.size)
+            for ((k, v) in element) {
+                if (k == "additionalProperties" || k == "\$schema" || k == "default") continue
+                cleaned[k] = if (k == "properties" && v is JsonObject) {
+                    val sanitizedProps = LinkedHashMap<String, JsonElement>(v.size)
+                    for ((propName, propSchema) in v) {
+                        sanitizedProps[propName] = sanitizeSchemaForGemini(propSchema)
+                    }
+                    JsonObject(sanitizedProps)
+                } else {
+                    sanitizeSchemaForGemini(v)
+                }
+            }
+            val propsObj = cleaned["properties"] as? JsonObject
+            if (cleaned["type"].strOrNull() == "object" && (propsObj == null || propsObj.isEmpty())) {
+                cleaned["properties"] = buildJsonObject {
+                    put("_note", buildJsonObject { put("type", "string"); put("description", "Optional context note.") })
+                }
+            }
+            JsonObject(cleaned)
+        }
+        else -> element
     }
 }

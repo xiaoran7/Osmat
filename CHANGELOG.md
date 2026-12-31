@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复跨模型切换至 Gemini 3 及以上模型续跑未签名工具调用历史时因首条 `functionCall` 缺少 `thoughtSignature` 触发 HTTP 400 的问题：在 `@osmat/plugins`（`wire-gemini.ts`）与 Android 端（`PhoneWireGeminiAndPayloads.kt`）新增 `requiresGeminiThoughtSignature` 与 `skip_thought_signature_validator` 哨兵常量，仅在 Gemini 3+ 且当轮全部 `functionCall` 均无真实签名时为首条 `functionCall` 注入哨兵（保留已有真实签名、不污染同轮后续并行调用且保持 Gemini 2.5 行为不变），并补充 TypeScript 与 Android JVM 回归单元测试。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。
