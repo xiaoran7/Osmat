@@ -597,12 +597,16 @@ function extractDdgTargetUrl(rawHref: string): string {
 export function parseDuckDuckGoHtmlResults(html: string, maxResults: number): WebSearchHit[] {
   const results: WebSearchHit[] = [];
   const seen = new Set<string>();
-  const linkRe = /<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
-  const snippetRe = /<(?:a|div|span)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi;
+  const linkRe = /<a\s+([^>]*)>([\s\S]*?)<\/a>/gi;
+  const snippetRe = /<(?:a|div|span)\s[^>]*?\bclass\s*=\s*["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/gi;
   const anchors: Array<{ idx: number; href: string; title: string }> = [];
   let m: RegExpExecArray | null;
   while ((m = linkRe.exec(html)) !== null) {
-    anchors.push({ idx: m.index, href: m[1] ?? '', title: decodeHtmlEntitiesQuick(m[2] ?? '') });
+    const attrs = m[1]!;
+    const classes = /(?:^|\s)class\s*=\s*(["'])(.*?)\1/i.exec(attrs)?.[2];
+    if (!classes?.split(/\s+/).includes('result__a')) continue;
+    const href = /(?:^|\s)href\s*=\s*(["'])(.*?)\1/i.exec(attrs)?.[2];
+    if (href) anchors.push({ idx: m.index, href, title: decodeHtmlEntitiesQuick(m[2] ?? '') });
   }
   const snippets: Array<{ idx: number; text: string }> = [];
   while ((m = snippetRe.exec(html)) !== null) {

@@ -44,7 +44,7 @@ async function searchViaSearxng(
   const results: WebSearchHit[] = [];
   for (const item of raw) {
     if (results.length >= maxResults) break;
-    if (!isValidHttpUrl(item.url)) continue;
+    if (!isValidHttpUrl(item?.url)) continue;
     const title = cleanSnippet(item.title, 180);
     if (!title) continue;
     results.push({ title, url: item.url.trim(), snippet: cleanSnippet(item.content ?? item.snippet, 320) });
@@ -74,7 +74,7 @@ async function searchViaBrave(
   const results: WebSearchHit[] = [];
   for (const item of raw) {
     if (results.length >= maxResults) break;
-    if (!isValidHttpUrl(item.url)) continue;
+    if (!isValidHttpUrl(item?.url)) continue;
     const title = cleanSnippet(item.title, 180);
     if (!title) continue;
     results.push({ title, url: item.url.trim(), snippet: cleanSnippet(item.description, 320) });
@@ -102,7 +102,7 @@ async function searchViaTavily(
   const results: WebSearchHit[] = [];
   for (const item of raw) {
     if (results.length >= maxResults) break;
-    if (!isValidHttpUrl(item.url)) continue;
+    if (!isValidHttpUrl(item?.url)) continue;
     const title = cleanSnippet(item.title, 180);
     if (!title) continue;
     results.push({ title, url: item.url.trim(), snippet: cleanSnippet(item.content, 320) });
