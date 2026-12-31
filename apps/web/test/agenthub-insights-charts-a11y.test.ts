@@ -177,6 +177,15 @@ afterEach(() => {
 });
 
 describe('AgentHubInsightsCharts pure formatting & keyboard helpers', () => {
+  it.each([
+    [0, '05:00'],
+    [5, '05:05'],
+    [30, '05:30'],
+  ] as const)('formats a local trend bucket at minute %i', (minute, time) => {
+    const t = new Date(2026, 11, 29, 5, minute).getTime();
+    expect(formatTrendBucketTime(t, 0)).toBe(`12/29 ${time}`);
+  });
+
   it('formats trend bucket times and labels with error counts only when errors > 0', () => {
     const okPt = makeSeriesPoint({ calls: 3, tokens: 1500, cost: 0.25, errors: 0 });
     const errPt = makeSeriesPoint({ calls: 5, tokens: 2000, cost: 0.4, errors: 2 });
@@ -272,6 +281,16 @@ describe('AgentHubInsightsCharts pure formatting & keyboard helpers', () => {
 });
 
 describe('InsightsTrendChart accessibility & keyboard behavior', () => {
+  it('keeps local minutes in the peak summary, bar label, and accessible table', () => {
+    const series = [makeSeriesPoint({ t: new Date(2026, 11, 29, 5, 45).getTime() })];
+    const html = renderToStaticMarkup(
+      createElement(InsightsTrendChart, { series, metric: 'calls', seriesMaxVal: 4 }),
+    );
+    expect(html).toContain('峰值 12/29 05:45');
+    expect(html).toContain('aria-label="12/29 05:45: 4 次调用');
+    expect(html).toContain('<td>12/29 05:45</td>');
+  });
+
   it('renders semantic section, error pattern & legend, 28 bar buttons, and visually-hidden table', () => {
     const series = Array.from({ length: 32 }, (_, i) =>
       makeSeriesPoint({

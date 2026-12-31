@@ -57,7 +57,7 @@ export function formatTrendBucketTime(t: number | undefined | null, idx: number)
   if (typeof t === 'number' && Number.isFinite(t) && t > 0) {
     const d = new Date(t);
     if (!Number.isNaN(d.getTime())) {
-      return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:00`;
+      return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
     }
   }
   return `#${idx + 1}`;

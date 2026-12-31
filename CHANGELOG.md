@@ -399,6 +399,7 @@
 - 修复桌面与 Web 端提醒提示音与系统横幅静音协同：启动时即绑定首次交互解锁 `AudioContext` 以避免首条提醒丢音（同时保持挂起期间丢弃过期提示音不补播），在静音、免打扰或 Web Audio 已播音时向浏览器 `Notification` 传入 `silent: true` 并向 Windows 原生 Toast 写入 `<audio silent="true"/>`，消除静音漏响与未静音双响。
 - 修复 `parseAnthropicMessagesSse` 在 `message_delta` 携带 `0`（或非正）提示词/缓存 token 计数时覆盖 `message_start` 正数用量的问题：为 `message_delta` 的 `applyUsage` 启用正数保护，保留既有正数 `inputTokens`、`cacheReadTokens`、`cacheWriteTokens` 与 `totalInputTokens` / `cacheInputTokens`（避免纯零 `message_delta` 覆写或发出降级 `usage` 事件），同时继续应用正数更新、`output_tokens` 及省略 `message_start` 用量时的 `reported: true` 标记，并补充回归单元测试。
 - 本机和工作站输入栏都能通过提示词库的"管理"按钮打开已保存的提示词列表，修复了本机跳到技能库、网关跳到变更审查的问题。
+- 修复跨时区查看 AgentHub 工作站用量趋势时分钟被显示为整点的问题。图表标签、峰值摘要和无障碍明细表均保留本地时间的实际分钟数（#1645）。
 - Android 端保存、读取及公开序列化 AgentHub 网关地址（`/v1/config`、`/v1/agenthub/status` 与超时错误文案）时统一剥离 URL 内嵌凭据，防止回环接口暴露明文凭据并确保已存地址通过 `AgentHubGatewayClient` 校验。
 - 修复 Android 外链移交校验（`OverlayExternalLinkHandoff.isAllowedExternalUrl`）可被变体 IPv4/IPv6 回环与未指定地址字面量绕过的问题：复用 `DovetGuards.canonicalizeHost` 与 `DovetGuards.parseIpv6Words` 并补充纯 Kotlin 数值型 IPv4（1~4 段十进制/八进制/十六进制）解析，无 DNS 阻塞拦截 `127.0.0.0/8`、`0.0.0.0/8`、`::`/`::1` 及内嵌回环或未指定 IPv4 的 `::ffff:0:0/96`、`::/96`、SIIT `::ffff:0:0:0/96` 与畸形冒号/方括号主机，同时保持公网域名、公网 IP 与 `mailto:` 外链放行。
 - 右侧上下文侧栏（`OsmatContextSidebar`）与变更审查面板（`ContextReviewPanel`）复用 `diffAggregationCache.ts`（新增 `aggregateParsedDiffsCached` 与跳过非工具项的 `aggregateSessionDiffsCached`，并为 `extractNativeFallbackToolDiffs` 增加可选缓存参数），在流式文本/思考增量期间保持远端与原生差异数组及未变更文件 `lines` 引用稳定，避免重复克隆与审查面板及 `UnifiedDiffViewer` 无效重渲染。
