@@ -24,6 +24,7 @@
 - 修复 Android 独立模式侧栏跨会话搜索（`GET /v1/sessions/search`）忽略筛选条件与缺少多命中字段的问题：在 `SessionSearchSupport` 补齐 `role`、`updatedAfter`、`groupId`、`modelId`、`includeArchived`、`hitsPerSession`（`1..20`）及兼容透传 `workspacePath` 的请求校验（非法参数对齐桌面端返回 `400 invalid_search_param`），支持按分组、模型、更新时间与消息角色（`tool` 覆盖 `tool`/`tool_result`/`tool_call` 且设角色时抑制标题回退）过滤并在响应中输出 `role`、`matchCount` 与多命中 `matches`，同时保持默认单命中与跨账号脱敏行为不变。
 - 修复 `POST /v1/runs/compare` 绕过当前模型配置 API Key 池的问题：在 `routes-compare-runtime.ts` 中解析 `activeProfile` 并向 `resolveUpstreamApiKey` 传入 `storedApiKeys` 与 `profileId`，在非显式覆盖且同源场景下接入 `attachKeyPoolToStreamTurn`，使多模型并行对比支持健康密钥轮询、`401`/`429` 自动故障切换以及与 `POST /v1/runs/stream` 共享冷却期（保持显式 `apiKey` 覆盖、跨源隔离与单密钥配置回退不变），并补充 HTTP 集成回归测试。
 - 修复 `@osmat/harness` 在 `PreToolUse` 钩子中止时未结算已启动工具调用的问题：`runPreToolUseHook` 在执行前已中止、钩子返回后中止、记录警告期间中止及抛错中止分支统一通过 `settleAbortedToolCall` 补发配对 `tool_call` / `tool_result` / `tool_end`，并在 `runAdaptiveAgentLoop` 钩子出口区分 `'aborted'`、`'blocked'` 与 `'proceed'` 竞态中止，避免遗留未闭合工具调用或对已拦截调用重复结算。
+- 修复 `POST /v1/runs/stream` 将未包装的 `baseWorkspace` 传给 `createServerHostToolHandlers` 导致协作模式下 `termux_exec`（`builtin-shell`）绕过 `ArbiterWorkspaceOps.runGuardedShell` 路径锁、锁内预检与变更台账记录的问题，改为传入 `guardedWorkspace` 并移除未使用的 `effectiveWorkspace` 变量，补充 `scoped_shared` 回归测试。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。

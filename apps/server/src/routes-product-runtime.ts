@@ -442,7 +442,6 @@ export async function handleProductRuntimeRoute(
         return true;
       }
       releaseCollabLease = collabPrep?.release;
-      const effectiveWorkspace = baseWorkspace;
       const lead = leadRunLimits(options.teams, session.sessionId);
       const effectiveStartInstruction = resolveEffectiveSessionStartInstruction({
         options, sessionId: session.sessionId, session, settings,
@@ -571,7 +570,7 @@ export async function handleProductRuntimeRoute(
       let activeTurnId: string | undefined;
       let activeEntryId: string | undefined;
       const hostHandlers = createServerHostToolHandlers({
-        workspace: effectiveWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
+        workspace: guardedWorkspace, desktopBridge, sessionId: session.sessionId, sessionCwds: options.sessionCwds,
         skipAdbProbe: options.skipAdbProbe, adbBinPath: options.adbBinPath, adbRunner: options.adbRunner,
         signal: runCtrl.abortController.signal, fetchImpl: options.fetchImpl, webSearchConfig: settings.webSearch,
         shellError: collabPrep?.shellError,

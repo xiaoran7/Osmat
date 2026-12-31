@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { WireStreamFn } from '@osmat/protocol';
 import { DEFAULT_DIY_PROFILE } from '@osmat/plugins';
 import { resolveCanonicalRepoIdentity } from '../src/repo-arbiter.js';
@@ -337,4 +337,61 @@ it('blocks bg_process start and stop in readonly mode over HTTP and ACP without 
     await server.shutdown();
   }
   expect(manager.getLogs(taskId, 200, workspaceDir)).toMatchObject({ ok: true, task: { status: 'stopped' } });
+});
+
+it('acquires RepoArbiter path lock and records change ledger for mutating termux_exec on POST /v1/runs/stream', async () => {
+  const workspaceDir = tempDir();
+  mkdirSync(join(workspaceDir, 'src'), { recursive: true });
+  writeFileSync(join(workspaceDir, 'src', 'shared.ts'), 'export const v = 1;\n', 'utf8');
+
+  const results = new Map<string, string>();
+  const streamTurn: WireStreamFn = async (req) => {
+    for (const message of req.messages) {
+      if (message.role === 'tool_result') results.set(message.toolCallId, message.content);
+    }
+    const done = results.size > 0;
+    const input = { command: 'echo updated > src/shared.ts', engine: 'builtin-shell' };
+    return {
+      ok: true, protocolUsed: 'anthropic-messages', stopReason: done ? 'end_turn' : 'tool_use',
+      thinking: '', text: done ? 'done' : '', resolvedModel: req.model.id, resolvedProvider: 'anthropic',
+      ttftMs: 1, usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      toolCalls: done ? [] : [{ name: 'termux_exec', id: 'termux_write', input, inputJson: JSON.stringify(input) }],
+    };
+  };
+
+  const server = createOsmatServer({
+    port: 0, workspaceDir, dataDir: tempDir(), autoStartRunner: false, skipAdbProbe: true, streamTurnOverride: streamTurn,
+  });
+  const { url } = await server.start(0, '127.0.0.1');
+  const repoKey = resolveCanonicalRepoIdentity(workspaceDir).repoKey;
+  const lockSpy = vi.spyOn(server.collab.arbiter, 'withRepoPathLock');
+  try {
+    const response = await fetch(`${url}/v1/runs/stream`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt: 'Update src/shared.ts via termux_exec',
+        collabMode: 'scoped_shared',
+        writeScope: { allowGlobs: ['src/**'] },
+        modelId: 'anthropic/claude-opus-4-6',
+        executionPlane: 'phone-direct-api',
+        disableApprovals: true,
+        tieredTools: false,
+      }),
+    });
+    expect(response.ok).toBe(true);
+    await response.text();
+
+    const parsed = JSON.parse(results.get('termux_write') ?? '{}');
+    expect(parsed).toMatchObject({ ok: true, engine: 'builtin-shell', exitCode: 0 });
+    expect(readFileSync(join(workspaceDir, 'src', 'shared.ts'), 'utf8')).toContain('updated');
+    expect(lockSpy).toHaveBeenCalledWith(repoKey, 'src/shared.ts', expect.any(Function), expect.any(String));
+    const changes = server.collab.arbiter.listRecentChanges(repoKey, 'src/shared.ts', 5, workspaceDir);
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({ relPath: 'src/shared.ts' });
+    expect(server.collab.arbiter.listActiveLeases(repoKey)).toEqual([]);
+  } finally {
+    lockSpy.mockRestore();
+    await server.shutdown();
+  }
 });
