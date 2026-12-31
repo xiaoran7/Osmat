@@ -90,12 +90,8 @@ function compilePatternBody(pattern: string): { ok: true; regex: RegExp } | { ok
           i = j + 1;
           continue;
         }
-        if (prevIsStartOrSlash && nextIsEnd) {
-          rx += '.*';
-          i = j;
-          continue;
-        }
-        rx += '.*';
+        // Only a complete ** path segment can span directory boundaries.
+        rx += prevIsStartOrSlash && nextIsEnd ? '.*' : '[^/]*';
         i = j;
         continue;
       }

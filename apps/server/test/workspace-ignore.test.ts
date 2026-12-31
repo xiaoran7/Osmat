@@ -42,6 +42,8 @@ describe('workspace-ignore policy engine', () => {
       'secrets/**',
       '!secrets/public.txt',
       'logs/app-?.log',
+      'apps/**.json',
+      'packages/**/*.json',
       'tmp/[a-c]*.dat',
       'tmp/[!x]only.bin',
     ].join('\n'));
@@ -60,6 +62,10 @@ describe('workspace-ignore policy engine', () => {
     expect(isPathIgnoredByPolicy(policy, 'secrets/key.pem')).toBe(true);
     expect(isPathIgnoredByPolicy(policy, 'secrets/nested/a.key')).toBe(true);
     expect(isPathIgnoredByPolicy(policy, 'secrets/public.txt')).toBe(false);
+    expect(isPathIgnoredByPolicy(policy, 'apps/meta.json')).toBe(true);
+    expect(isPathIgnoredByPolicy(policy, 'apps/server/package.json')).toBe(false);
+    expect(isPathIgnoredByPolicy(policy, 'packages/meta.json')).toBe(true);
+    expect(isPathIgnoredByPolicy(policy, 'packages/core/package.json')).toBe(true);
     expect(isPathIgnoredByPolicy(policy, 'logs/app-1.log')).toBe(true);
     expect(isPathIgnoredByPolicy(policy, 'logs/app-12.log')).toBe(false);
     expect(isPathIgnoredByPolicy(policy, 'tmp/b123.dat')).toBe(true);
