@@ -9,6 +9,7 @@
  */
 import { LocalCommandReceiptBuffer } from './local-runner-readback.js';
 import { LocalReplyDeltaCache } from './local-runner-reply-assembler.js';
+import { LOCAL_SNAPSHOT_TTL_MS, toLocalLightSnapshot } from './local-runner-snapshot-helpers.js';
 import type {
   CachedSnapshotEntry,
   InFlightSnapshotEntry,
@@ -21,6 +22,8 @@ import type {
 export interface LocalRunnerStatusCacheState {
   forceRefresh: boolean;
 }
+
+type SnapshotKey = 'cachedLiveSnap' | 'cachedSessionSnap' | 'cachedLightSnap';
 
 export class LocalRunnerAccountEpoch {
   public readonly generation: number;
@@ -36,23 +39,51 @@ export class LocalRunnerAccountEpoch {
   public cachedLightSnap: CachedSnapshotEntry<LocalRunnerLightSnapshot> | null = null;
   public inFlightLightSnap: InFlightSnapshotEntry<LocalRunnerLightSnapshot> | null = null;
   public lastKnownCursor: { identity: LocalRunnerIdentity; cursor: number } | null = null;
+  public catalogLabels: Pick<LocalRunnerLiveSnapshot, keyof LocalRunnerIdentity | 'workspaceLabels'> | null = null;
+  private readonly expiry: Partial<Record<SnapshotKey, NodeJS.Timeout>> = {};
 
   constructor(generation: number) {
     this.generation = generation;
   }
 
+  private expireAfterTtl(key: SnapshotKey): void {
+    clearTimeout(this.expiry[key]);
+    this.expiry[key] = setTimeout(() => {
+      this[key] = null;
+      delete this.expiry[key];
+    }, LOCAL_SNAPSHOT_TTL_MS).unref();
+  }
+
+  public cacheLight(snap: LocalRunnerLightSnapshot): void {
+    this.cachedLightSnap = { at: Date.now(), snap };
+    this.expireAfterTtl('cachedLightSnap');
+  }
+
+  public cacheSession(snap: LocalRunnerSessionSnapshot): void {
+    this.cachedSessionSnap = { at: Date.now(), snap };
+    this.expireAfterTtl('cachedSessionSnap');
+    this.cacheLight(toLocalLightSnapshot(snap));
+  }
+
+  public cacheLive(snap: LocalRunnerLiveSnapshot): void {
+    this.cachedLiveSnap = { at: Date.now(), snap };
+    const { runnerId, hostGeneration, port, workspaceLabels } = snap;
+    this.catalogLabels = { runnerId, hostGeneration, port, workspaceLabels };
+    this.expireAfterTtl('cachedLiveSnap');
+  }
+
   public invalidateSnapshots(): void {
-    this.snapGeneration += 1;
+    this.invalidateLiveSnapshot();
+    clearTimeout(this.expiry.cachedLightSnap);
     this.cachedLightSnap = null;
-    this.cachedSessionSnap = null;
-    this.cachedLiveSnap = null;
-    this.inFlightLiveSnap = null;
-    this.inFlightSessionSnap = null;
     this.inFlightLightSnap = null;
   }
 
   public invalidateLiveSnapshot(): void {
     this.snapGeneration += 1;
+    clearTimeout(this.expiry.cachedLiveSnap);
+    clearTimeout(this.expiry.cachedSessionSnap);
+    this.catalogLabels = null;
     this.cachedSessionSnap = null;
     this.inFlightSessionSnap = null;
     this.cachedLiveSnap = null;

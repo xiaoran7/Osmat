@@ -5,12 +5,15 @@
 ## [Unreleased]
 
 - 修复 `user_version = 0` 的已有数据 SQLite 库（如历史未设版本号或 `sqlite3 .dump` 恢复库）在升级至 v14 时跳过 FTS5 全文索引重建与 `has_branches` 回填的问题：在 `initProductSqliteSchema` 事务内先建核心表并探测 `sessions` / `session_entries` 存量数据，按需清理陈旧映射表后重建 `session_fts` 并回填分支标记，同时保持空库新建与 v14 快速路径不变。
+- Windows 工作台最小化时隐藏 WebView2 渲染面并请求低内存模式，还原时恢复显示和正常内存目标。关窗到托盘仍销毁 WebView2，内置 Hub 和 Runner 保持在线。仅桌面托管的 Hub 启用 V8 省内存参数，嵌入式 Runner 在 Windows 构建时合入分段堆清单。桌面自检新增关窗后宿主私有内存 `postReleaseTrayPrivateMb`。
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。
 - 修复 `AgentHubMainStage` 中 `AgentHubSwarmPanel` 与审批卡片（`.ah-interventions`）位于滚动容器外部导致流式输出时无法暂停自动跟随、展开协同面板引起阅读锚点下移，以及双面板同开时移动端时间线被压扁的问题：`useOsmatChatViewportStage` 新增可选外部容器监听（绑定 `.ah-stage-root`，仅响应 `.ah-swarm-panel` / `.ah-interventions` 内披露点击与纵向内层滚动，忽略输入栏与控制条控件），扩展 `DETAIL_SCROLL_SELECTOR` 覆盖 `.ah-swarm-body` / `.approval-details` / `.ah-output-pre` / `.ah-code-pre`，在 `host` 顶部发生纵向位移时按可见锚点边界补偿 `scrollTop`，并通过 CSS `:has(...)` 在双面板同时展开时互斥限高并保留 `.ah-stage-scroll` 最小可读高度（单面板高度与 `overscroll-behavior: contain` 保持不变）。
 - 修复侧聊输入框（`Sidechat`）CJK 输入法选词误发、移动端回车行为与桌面端自动聚焦：接入共享 `useImeCompositionGuard` 拦截组合期及 `compositionend` 后的确认 `Enter`，补齐 `Alt+Enter` 与按住连发（`repeat`）防护，移动端（`isMobile`）普通回车改为换行且保留 `Ctrl+Enter`/`Meta+Enter` 发送；桌面端打开侧聊时经 `canAutoFocusInput()` 自动聚焦输入框，同时保护 `OsmatContextSidebar` 容器聚焦不抢夺内部输入焦点并维持关闭后焦点回退。
 - 未启用生命周期钩子的工作区继续并行预取只读工具与子代理，预取前读取会话最新授权；启用钩子后先通过内置审批再调用前置钩子。
 - 子代理预览保留长日志的阅读锚点和键盘焦点。返回时优先回到原行；原行消失后选择首个可用行，列表为空时回到返回按钮或列表容器。
+- 长直链会话整批写入或运行结束时保存上下文摘要，重开只读所需页。SQLite 热历史按容量和空闲时间回收，工具授权检查不再复制完整历史。Hub 主动释放过期的 Runner 快照，并限制运行中和结束后的回放缓存，游标缺口仍触发会话补读，超长报错仅在回放时截短。
+- 侧栏批量变高复用行位置，保留焦点与阅读锚点。Web 本地会话缓存和远端预加载将图片、文档或命令附件计入容量，保留当前对话与进行中的本地回复。
 - Android 凭据批量写入保留现有来源校验和失效密钥恢复流程，移除未使用的逐键更新辅助函数。冷启动测试同步批量存储接口，继续验证只淘汰损坏项。
 - 同步会话角色、权限策略和检索索引迁移。已标记为 v14 的数据库也会检查角色、指令、权限三列和全文映射表，保留已保存的设置；预览切换角色时不再沿用旧角色的指令。普通会话、对比运行和 Android 回环同时传递角色与生成参数。
 - 子代理右栏下钻预览时焦点移至返回键（无返回键时回退刷新键），按返回或 Escape 退出后回到原条目（条目消失时回退首项或返回键）；预览刷新改用 `aria-disabled` 保持焦点并拦截加载中重复点击，`.ctx-subagent-log` 支持键盘聚焦滚动并显示焦点框。
