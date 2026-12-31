@@ -186,8 +186,6 @@ export class TeamService {
 
   end(teamId: string): void {
     this.close(this.requireOpen(teamId));
-    const ended = this.teams.filter((item) => item.status === 'ended');
-    for (const old of ended.slice(0, Math.max(0, ended.length - MAX_ENDED_TEAMS))) this.teams.splice(this.teams.indexOf(old), 1);
     this.commit();
   }
 
@@ -199,6 +197,10 @@ export class TeamService {
     }
     this.live.delete(team.id);
     this.budgetGeneration.delete(team.id);
+    // Keep closing order without mutating the array a tick may still be iterating.
+    this.teams = [...this.teams.filter((item) => item !== team), team];
+    const ended = this.teams.filter((item) => item.status === 'ended');
+    for (const old of ended.slice(0, Math.max(0, ended.length - MAX_ENDED_TEAMS))) this.teams.splice(this.teams.indexOf(old), 1);
   }
 
   tick(): void {
@@ -206,7 +208,7 @@ export class TeamService {
     for (const team of this.teams) {
       if (team.status !== 'active') continue;
       for (const member of team.members) this.wake(team, member);
-      this.checkStall(team);
+      if (team.status === 'active') this.checkStall(team);
     }
   }
 
@@ -231,15 +233,19 @@ export class TeamService {
     team.runsLeft -= 1;
     const generation = this.budgetGeneration.get(team.id) ?? 0;
     const firstRun = member.role === 'worker' && !member.briefed;
-    const seenBefore = member.seenSeq;
+    const previous = { state: member.state, seenSeq: member.seenSeq, briefed: member.briefed };
     member.briefed = true;
     member.seenSeq = this.lastSeq(team);
     member.state = 'running';
+    if (!this.saveInBackground()) {
+      team.runsLeft += 1;
+      Object.assign(member, previous);
+      return;
+    }
     const run = { runId: `team_${randomUUID().replace(/-/g, '').slice(0, 12)}`, teamId: team.id };
     this.active.set(member.sessionId, run);
-    this.saveInBackground();
     void this.execute(team, member, run.runId, this.wakePrompt(team, member, unread, firstRun), () => {
-      member.seenSeq = seenBefore;
+      member.seenSeq = previous.seenSeq;
       if (firstRun) member.briefed = false;
       if ((this.budgetGeneration.get(team.id) ?? 0) === generation) {
         team.runsLeft = Math.min(RUN_BUDGET, team.runsLeft + 1);
@@ -398,11 +404,13 @@ export class TeamService {
   }
 
   /** Timer and run callbacks have no caller to report to; a full disk must not take the hub down. */
-  private saveInBackground(): void {
+  private saveInBackground(): boolean {
     try {
       this.save();
+      return true;
     } catch (err) {
       console.error('[osmat-hub] teams.json could not be saved', err);
+      return false;
     }
   }
 

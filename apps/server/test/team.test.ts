@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -43,6 +43,41 @@ function harness() {
 const MINUTE = 60_000;
 
 describe('TeamService', () => {
+  it('waits for a durable wake before spending budget or starting a member', async () => {
+    const h = harness();
+    const service = h.open();
+    h.busy.add('s-a');
+    const { id } = service.create('lead', { title: 'x' });
+    service.spawn(id, { name: 'a', task: '改接口' });
+    h.busy.clear();
+    const before = service.get(id);
+    const file = join(dir, 'teams.json');
+    await rename(file, file + '.bak');
+    await mkdir(file);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      service.tick();
+      expect(log).toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+    expect(h.started).toHaveLength(0);
+    expect(service.get(id)).toEqual(before);
+
+    await rm(file, { recursive: true });
+    await rename(file + '.bak', file);
+    service.tick();
+    expect(h.started).toHaveLength(1);
+    expect(service.get(id).runsLeft).toBe(59);
+    expect(service.get(id).members[1]).toMatchObject({ state: 'running', seenSeq: 1, briefed: true });
+    service.dispose();
+    const restarted = h.open();
+    h.running.clear();
+    restarted.tick();
+    expect(h.started.filter((run) => run.sessionId === 's-a')).toHaveLength(1);
+    restarted.dispose();
+  });
+
   it('delivers board messages again when a user message replaced the run', async () => {
     const h = harness();
     const service = h.open();
@@ -286,6 +321,32 @@ describe('TeamService', () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(service.get(team.id).status).toBe('ended');
     expect(h.running.size).toBe(0);
+    service.dispose();
+  });
+
+  it.each(['manual', 'deleted coordinator'])('retains the last 20 teams in closing order (%s)', (reason) => {
+    const h = harness();
+    const service = h.open();
+    const first = service.create('lead', { title: 'long-lived' });
+    const next = service.create('other', { title: 'other' });
+    for (let i = 0; i < 20; i++) service.end(service.create('temp', { title: String(i) }).id);
+    if (reason === 'manual') {
+      service.end(first.id);
+    } else {
+      h.busy.add('lead');
+      h.busy.add('other');
+      service.post(first.id, 'user', 'x');
+      service.post(next.id, 'user', 'y');
+      h.deleted.add('lead');
+      h.busy.clear();
+      service.tick();
+      expect(h.running.has('other')).toBe(true);
+    }
+    expect(service.get(first.id).status).toBe('ended');
+    const ended = service.list().filter((team) => team.status === 'ended');
+    expect(ended).toHaveLength(20);
+    expect(ended[0]!.id).toBe(first.id);
+    expect(ended.at(-1)!.title).toBe('1');
     service.dispose();
   });
 
