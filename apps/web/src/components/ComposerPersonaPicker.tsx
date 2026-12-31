@@ -38,6 +38,9 @@ export function useComposerPersonaControl(params: {
   const { store, isEn, disabled = false, onWillOpen } = params;
   const [open, setOpen] = useState(false);
   const saveSeqBySessionRef = useRef<Map<string, number>>(new Map());
+  const confirmedBaselineBySessionRef = useRef<
+    Map<string, { seq: number; assistantId?: string; assistantInstruction?: string }>
+  >(new Map());
   const personas = store.settings?.assistantPersonas ?? [];
   const activeSession = store.activeSession;
   const rawActivePersonaId = activeSession ? activeSession.assistantId : store.selectedAssistantId;
@@ -67,6 +70,13 @@ export function useComposerPersonaControl(params: {
     const prevAssistantInstruction = activeSession.assistantInstruction;
     const seq = (saveSeqBySessionRef.current.get(sid) ?? 0) + 1;
     saveSeqBySessionRef.current.set(sid, seq);
+    if (!confirmedBaselineBySessionRef.current.has(sid)) {
+      confirmedBaselineBySessionRef.current.set(sid, {
+        seq: 0,
+        assistantId: prevAssistantId,
+        assistantInstruction: prevAssistantInstruction,
+      });
+    }
     const patch = nextPersona
       ? { assistantId: nextPersona.id, assistantInstruction: nextPersona.systemInstruction }
       : { assistantId: '', assistantInstruction: '' };
@@ -76,9 +86,11 @@ export function useComposerPersonaControl(params: {
     });
     const rollback = () => {
       if (saveSeqBySessionRef.current.get(sid) !== seq) return;
+      const baseline = confirmedBaselineBySessionRef.current.get(sid);
+      confirmedBaselineBySessionRef.current.delete(sid);
       store.applySessionPatch?.(sid, activeSession, {
-        assistantId: prevAssistantId,
-        assistantInstruction: prevAssistantInstruction,
+        assistantId: baseline ? baseline.assistantId : prevAssistantId,
+        assistantInstruction: baseline ? baseline.assistantInstruction : prevAssistantInstruction,
       });
       store.pushToast?.(
         isEn
@@ -87,11 +99,24 @@ export function useComposerPersonaControl(params: {
       );
     };
     void updateProductSession(sid, patch).then((updated) => {
-      if (saveSeqBySessionRef.current.get(sid) !== seq) return;
+      if (saveSeqBySessionRef.current.get(sid) !== seq) {
+        if (updated) {
+          const baseline = confirmedBaselineBySessionRef.current.get(sid);
+          if (baseline && seq > baseline.seq) {
+            confirmedBaselineBySessionRef.current.set(sid, {
+              seq,
+              assistantId: updated.assistantId,
+              assistantInstruction: updated.assistantInstruction,
+            });
+          }
+        }
+        return;
+      }
       if (!updated) {
         rollback();
         return;
       }
+      confirmedBaselineBySessionRef.current.delete(sid);
       store.applySessionPatch?.(sid, updated);
     }).catch(rollback);
   }, [activeSession, isEn, personas, store]);
