@@ -10,6 +10,7 @@ import {
   prepareCheckpoint,
 } from '../src/agent-context.js';
 import {
+  extractAgedCheckpointSignals,
   normalizeCompactionDoneItems,
   selectBoundedDoneItems,
 } from '../src/checkpoint-extractor.js';
@@ -121,6 +122,50 @@ function makeCall(id: string, name: string, input: Record<string, unknown>): Wir
 }
 
 describe('structured deterministic checkpoint extractor & line-bounded carryover', () => {
+  it('keeps tools skipped by a live steer blocked after /compact and reload', async () => {
+    const diy = makeDiy({ compactionThresholdPct: 0 });
+    const prompt = 'Review and test our changes';
+    const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt(prompt, 'desktop'), diy, 'pi-sovereign');
+    const { workspace } = createMemoryWorkspace({ 'notes.txt': 'data '.repeat(1200) });
+    const steers: string[] = [];
+    const { streamTurn } = createScriptedStream([
+      () => {
+        steers.push('Stop testing');
+        return { toolCalls: [
+          makeCall('read', 'read_file', { path: 'notes.txt' }),
+          makeCall('test', 'exec_shell', { command: 'npm test' }),
+          makeCall('review', 'delegate_subagent', { role: 'Reviewer', task: 'Review changes' }),
+        ] };
+      },
+      () => ({ text: 'Stopped.' }),
+      () => ({ text: 'Ready.' }),
+    ]);
+    const options = {
+      sessionId: 'steer-checkpoint', model: FRONTIER_MODEL, decision, diy, workspace, streamTurn,
+      contextPolicy: { thresholdPct: 0, keepRecentTurns: 1 },
+      drainSteerMessages: () => steers.splice(0).map((content) => ({ role: 'user' as const, content })),
+    };
+    const first = await runAdaptiveAgentLoop({ ...options, prompt });
+    const next = await runAdaptiveAgentLoop({ ...options, prompt: 'New task', priorEntries: first.entries });
+    const compact = await runAdaptiveAgentLoop({ ...options, prompt: '/compact', priorEntries: next.entries });
+    expect(compact.compactionsTriggered).toBe(1);
+    const summary = seedPriorMessages(compact.entries)[0]!.content;
+    const reason = '[Skipped due to live user steer instruction (never started)]';
+    expect(summary).toContain(`verify(exec_shell, blocked): npm test -> ${reason}`);
+    expect(summary).toContain(`subagent(Specialist, blocked): ${reason}`);
+  });
+
+  it('retains partial work from a blocked subagent without reporting success', () => {
+    const entry: SessionTreeEntry = {
+      id: 'sub', parentId: null, timestamp: '2026-12-23T00:00:00Z', harnessMode: 'pi-sovereign',
+      kind: 'tool_result', toolName: 'delegate_subagent', toolStatus: 'blocked',
+      content: JSON.stringify({ role: 'Writer', report: 'Waiting for approval', filesModified: ['src/a.ts'] }),
+    };
+    const signals = extractAgedCheckpointSignals({ oldEntries: [entry], branch: [entry] });
+    expect(signals.pinnedDone).toEqual(['subagent(Writer, blocked): Waiting for approval | files: src/a.ts']);
+    expect(signals.modifiedFiles).toEqual(['src/a.ts']);
+  });
+
   it('preserves subagent findings, modifiedFiles, verification receipts, mode_handoff decisions, and in_progress todos across double /compact and cold-start reload', async () => {
     const diy = makeDiy({ compactionThresholdPct: 0 });
     const decision = routeTaskAndModel(FRONTIER_MODEL, analyzeTaskPrompt('Audit auth refresh flow', 'desktop'), diy, 'pi-sovereign');

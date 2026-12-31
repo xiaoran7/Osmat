@@ -71,14 +71,9 @@ function indexToolCommands(entries: SessionTreeEntry[]): Map<string, string> {
 
 function extractSubagentDigest(entry: SessionTreeEntry): { digest: string; filesModified: string[] } {
   const raw = entry.content?.trim() ?? '';
-  const fallbackOk = !entry.isError && entry.toolStatus !== 'failed';
-  if (!raw) {
-    return { digest: `subagent(Specialist, ${fallbackOk ? 'ok' : 'failed'}): empty result`, filesModified: [] };
-  }
-
   let parsed: Record<string, unknown> | null = null;
   try {
-    const value: unknown = JSON.parse(raw);
+    const value: unknown = raw && JSON.parse(raw);
     if (value && typeof value === 'object' && !Array.isArray(value)) {
       parsed = value as Record<string, unknown>;
     }
@@ -86,15 +81,16 @@ function extractSubagentDigest(entry: SessionTreeEntry): { digest: string; files
     parsed = null;
   }
 
+  const ok = typeof parsed?.ok === 'boolean' ? parsed.ok : !entry.isError && entry.toolStatus !== 'failed';
+  const status = entry.toolStatus === 'blocked' ? 'blocked' : ok ? 'ok' : 'failed';
   if (!parsed) {
     return {
-      digest: `subagent(Specialist, ${fallbackOk ? 'ok' : 'failed'}): ${compactSingleLine(raw, 220)}`,
+      digest: `subagent(Specialist, ${status}): ${compactSingleLine(raw, 220) || 'empty result'}`,
       filesModified: [],
     };
   }
 
   const role = typeof parsed.role === 'string' && parsed.role.trim() ? compactSingleLine(parsed.role, 40) : 'Specialist';
-  const ok = typeof parsed.ok === 'boolean' ? parsed.ok : fallbackOk;
   const filesModified = Array.isArray(parsed.filesModified)
     ? [...new Set(parsed.filesModified.filter((f): f is string => typeof f === 'string' && f.trim().length > 0).map((f) => f.trim()))]
     : [];
@@ -118,10 +114,10 @@ function extractSubagentDigest(entry: SessionTreeEntry): { digest: string; files
   if (filesModified.length > 0) segments.push(`files: ${filesModified.slice(0, 6).join(', ')}`);
   if (verifyRaw) segments.push(`verify: ${compactSingleLine(verifyRaw, 120)}`);
   if (errorRaw) segments.push(`error: ${compactSingleLine(errorRaw, 120)}`);
-  if (segments.length === 0) segments.push(ok ? 'completed' : 'failed');
+  if (segments.length === 0) segments.push(status === 'ok' ? 'completed' : status);
 
   return {
-    digest: `subagent(${role}, ${ok ? 'ok' : 'failed'}): ${segments.join(' | ')}`,
+    digest: `subagent(${role}, ${status}): ${segments.join(' | ')}`,
     filesModified,
   };
 }
@@ -146,7 +142,8 @@ function extractVerificationOrErrorDigest(
   const command = entry.toolCallId ? commands.get(entry.toolCallId) : undefined;
   const exitMatch = raw.match(/\bexitCode=(-?\d+)/);
   const exitCode = exitMatch ? Number(exitMatch[1]) : null;
-  const status = isFailed || (exitCode !== null && exitCode !== 0) ? 'fail' : 'pass';
+  const status = entry.toolStatus === 'blocked' ? 'blocked'
+    : isFailed || (exitCode !== null && exitCode !== 0) ? 'fail' : 'pass';
 
   const informativeLines = raw
     .split(/\r?\n/)
