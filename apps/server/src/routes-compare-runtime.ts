@@ -48,6 +48,7 @@ import { resolveEnabledProjectRulesAsync } from './rules-sync-async.js';
 import { resolveEffectiveSessionStartInstruction } from './assistant-persona-runtime.js';
 import {
   attachGatewayAdapterToStreamTurn,
+  attachKeyPoolToStreamTurn,
   isFallbackMagpieAllowed,
   resolveFallbackMagpieUrl,
   resolveGatewayAdapter,
@@ -362,10 +363,22 @@ export async function handleCompareRuntimeRoute(
     : typeof body.apiKey === 'string' && body.apiKey.trim()
       ? body.apiKey
       : '';
-  const { apiKey } = resolveUpstreamApiKey({
+  const activeProfile =
+    (settings.modelProfiles ?? []).find((p) => p.id === settings.activeModelProfileId) ??
+    settings.modelProfiles?.[0];
+  const {
+    apiKey,
+    apiKeyPool,
+    enabledPoolKeys,
+    poolScopeKey,
+    hasExplicitKey: hasExplicitRunKey,
+    allowStoredKey,
+  } = resolveUpstreamApiKey({
     endpointBase,
     storedBaseUrl: configuredStoredBase,
     storedApiKey: settings.upstreamApiKey,
+    storedApiKeys: activeProfile?.apiKeys,
+    profileId: activeProfile?.id,
     requestedBaseOverride,
     rawExplicitKey: rawRunKey,
   });
@@ -469,7 +482,14 @@ export async function handleCompareRuntimeRoute(
   const effectiveWorkspace = getOrCreateWorkspaceOps(effectiveWsRoot, workspace, productStore.dataDir);
   const gatewayAdapter = resolveGatewayAdapter(options.magpiePlugin, endpointBase, options.magpieLifecycle);
   const baseStreamTurn = createMultiProtocolWireStreamer(options.streamTurnOverride, options.fetchImpl);
-  const streamTurnWithAdapter = attachGatewayAdapterToStreamTurn(baseStreamTurn, gatewayAdapter, endpointBase);
+  const streamTurnWithPool = !hasExplicitRunKey && allowStoredKey && enabledPoolKeys.length > 0
+    ? attachKeyPoolToStreamTurn(baseStreamTurn, {
+        poolScopeKey,
+        enabledPoolKeys,
+        initialCandidates: apiKeyPool,
+      })
+    : baseStreamTurn;
+  const streamTurnWithAdapter = attachGatewayAdapterToStreamTurn(streamTurnWithPool, gatewayAdapter, endpointBase);
   const maxTurns = typeof body.maxTurns === 'number' && Number.isFinite(body.maxTurns)
     ? Math.max(1, Math.min(MAX_COMPARE_TURNS, Math.floor(body.maxTurns)))
     : MAX_COMPARE_TURNS;

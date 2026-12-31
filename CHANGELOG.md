@@ -22,6 +22,7 @@
 - 修复 `user_version = 0` 的已有数据 SQLite 库（如历史未设版本号或 `sqlite3 .dump` 恢复库）在升级至 v14 时跳过 FTS5 全文索引重建与 `has_branches` 回填的问题：在 `initProductSqliteSchema` 事务内先建核心表并探测 `sessions` / `session_entries` 存量数据，按需清理陈旧映射表后重建 `session_fts` 并回填分支标记，同时保持空库新建与 v14 快速路径不变。
 - 优化 SQLite v14 中文短语全文检索热路径：未筛选查询在 `offset + limit <= 200` 窗口内先经 `stSearchFts` 拉取候选并在 JS 中核验短语（保留孤立行号回退），遇双字碰撞或超窗自动回退精确 SQL；带工作区、角色等条件筛选的 FTS 查询改用 `AS MATERIALIZED` 物化 CTE 并先应用会话与角色过滤再执行 JSON 短语核验，保持 schema v14 不变。
 - 修复 Android 独立模式侧栏跨会话搜索（`GET /v1/sessions/search`）忽略筛选条件与缺少多命中字段的问题：在 `SessionSearchSupport` 补齐 `role`、`updatedAfter`、`groupId`、`modelId`、`includeArchived`、`hitsPerSession`（`1..20`）及兼容透传 `workspacePath` 的请求校验（非法参数对齐桌面端返回 `400 invalid_search_param`），支持按分组、模型、更新时间与消息角色（`tool` 覆盖 `tool`/`tool_result`/`tool_call` 且设角色时抑制标题回退）过滤并在响应中输出 `role`、`matchCount` 与多命中 `matches`，同时保持默认单命中与跨账号脱敏行为不变。
+- 修复 `POST /v1/runs/compare` 绕过当前模型配置 API Key 池的问题：在 `routes-compare-runtime.ts` 中解析 `activeProfile` 并向 `resolveUpstreamApiKey` 传入 `storedApiKeys` 与 `profileId`，在非显式覆盖且同源场景下接入 `attachKeyPoolToStreamTurn`，使多模型并行对比支持健康密钥轮询、`401`/`429` 自动故障切换以及与 `POST /v1/runs/stream` 共享冷却期（保持显式 `apiKey` 覆盖、跨源隔离与单密钥配置回退不变），并补充 HTTP 集成回归测试。
 - 同步 AgentHub `597d4011` 的 Runner、Remote Core 和协议变更，保留 Osmat 本地控制及 CLI 探测。全量发现复用只读索引，压缩目录缓存，按行转移候选，目录空闲后释放派生表。兼容无会话 ID 的回执。
 - Windows 桌面 Hub 调整堆增长策略，减少单次目录读取的开销。WebView2 首次渲染前标识桌面环境，去掉主面板、欢迎页和提示条的叠加动效。侧栏同一工作站内复用候选目录的显示路径、规范键和短名。
 - 本机预览立即显示会话，正式快照在 100 毫秒内到达时只拉一次 `/hello` 大目录。网关较慢时仍独立加载本机目录。
