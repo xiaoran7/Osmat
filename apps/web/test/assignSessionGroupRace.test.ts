@@ -46,6 +46,7 @@ vi.mock('../src/state/productApiClient', async (importOriginal) => {
 });
 
 import { useProductSessionActions } from '../src/state/useProductSessionActions';
+import { mergeBootstrapSessionsPreservingEntries } from '../src/state/sessionPatchMerge';
 
 function makeSession(id: string, groupId?: string): PersistentChatSession {
   return {
@@ -132,6 +133,28 @@ afterEach(() => {
 });
 
 describe('assignSessionGroup per-session serialization & generation guard', () => {
+  it.each(['new', null])('reapplies the confirmed group %s after a stale bootstrap during the move', async (target) => {
+    const req = deferred<PersistentChatSession | null>();
+    updateProductSessionMock.mockReturnValueOnce(req.promise);
+    const { actions, sessionsRef } = setupActions([makeSession('s1', 'old')]);
+    const move = actions.assignSessionGroup('s1', target);
+    sessionsRef.current = mergeBootstrapSessionsPreservingEntries(sessionsRef.current, [makeSession('s1', 'old')]);
+    req.resolve({ ...makeSession('s1', target ?? undefined), updatedAt: '2026-12-26T00:00:04Z' });
+    expect(await move).toBe(true);
+    expect(sessionsRef.current[0]?.groupId).toBe(target ?? undefined);
+  });
+
+  it('keeps a newer server group when a delayed move response arrives', async () => {
+    const req = deferred<PersistentChatSession | null>();
+    updateProductSessionMock.mockReturnValueOnce(req.promise);
+    const { actions, sessionsRef } = setupActions([makeSession('s1', 'old')]);
+    const move = actions.assignSessionGroup('s1', 'new');
+    sessionsRef.current = [{ ...makeSession('s1', 'latest'), updatedAt: '2026-12-26T00:00:05Z' }];
+    req.resolve({ ...makeSession('s1', 'new'), updatedAt: '2026-12-26T00:00:04Z' });
+    expect(await move).toBe(true);
+    expect(sessionsRef.current[0]?.groupId).toBe('latest');
+  });
+
   it('serializes X -> A (fails) -> B (succeeds) without rolling UI back to X or emitting failure toast', async () => {
     const reqA = deferred<PersistentChatSession | null>();
     const reqB = deferred<PersistentChatSession | null>();
