@@ -22,6 +22,12 @@ Windows 交互桌面（`WinSta0\Default`）共享单一硬件光标与 Raw Input
 
 所有派生的本地服务（内嵌 `node.exe`、`osmat-runner.exe`）与外部命令统一绑定无 `BREAKAWAY_OK` 的 Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象并强制 `CREATE_NO_WINDOW` / `windowsHide: true`（启动即在锁内纳管，关闭句柄后同步等待内核 APC 整树回收），死守 `15.3G RAM` 零进程泄漏。
 
+### 最小化、关窗与后台内存
+
+- 最小化时隐藏 WebView2 控制器，并在支持 `ICoreWebView2_19` 的运行时请求低内存目标；还原时重新显示并恢复正常目标。不挂起脚本。关窗到托盘仍先刷新状态再销毁窗口，保留 Hub、Runner 和正在执行的任务。
+- 仅桌面宿主启动的 Node Hub 使用 `--optimize-for-size`，大批量解析可能多花 CPU。Windows `stage:runner` 需要 Windows SDK 的 `mt.exe`，在计算 SHA-256 前合并上游应用清单与 `runner-heap.manifest`。分段堆用于降低空闲占用，不保证目录扫描峰值下降。独立部署的 Hub、外接 Runner 和锁定的上游源码不变。
+- `--self-test-out` 的 `postReleaseTrayPrivateMb` 是宿主自己的私有内存（MiB），`remainingWebviewChildrenAfterClose` 只计 WebView2 后代进程。验收整机时按宿主 PID 递归采样子进程，分别记录开窗、最小化、还原、关窗后 5 秒及 65 秒的 Private Bytes 和工作集，核对后台服务响应与重开。工作集包含共享页；下降不能等同于释放私有提交量。
+
 ---
 
 ## 3. `Kibitzer` 只读旁路记忆与定界存储门禁
