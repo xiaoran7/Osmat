@@ -1,7 +1,9 @@
 package dev.tanner.osmat.keepalive
 
 import dev.tanner.osmat.magpie.MagpieCloudGatewayClient
+import dev.tanner.osmat.magpie.MagpieModelProbeSupport
 import dev.tanner.osmat.magpie.MagpiePayloadNormalizer
+import dev.tanner.osmat.security.MagpieOriginChangedException
 import dev.tanner.osmat.security.SecureConfigStore
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -76,33 +78,43 @@ internal class LoopbackMagpieRoutes(
             val patchEnabled = body["enabled"].boolOrNull()
             val patchReuse = body["reusePrimaryEndpoint"].boolOrNull()
             val patchBaseUrl = body["baseUrl"].strOrNull()
+            val patchApiKey = body["apiKey"].strOrNull()
+            val clearApiKey = body["clearApiKey"].boolOrNull() == true
             val patchCfId = body["cfClientId"].strOrNull()
             val patchCfSecret = body["cfClientSecret"].strOrNull()
             val clearCfSecret = body["clearCfSecret"].boolOrNull() == true
-            val (normalizedBaseUrl, validationErrorBody) = validateConfigPatch(
+            val patchPinnedAccount = body["pinnedAccount"].strOrNull()
+            val validation = validateConfigPatch(
                 patchEnabled = patchEnabled,
                 patchReuse = patchReuse,
                 patchBaseUrl = patchBaseUrl,
+                patchApiKey = patchApiKey,
+                clearApiKey = clearApiKey,
                 patchCfId = patchCfId,
                 patchCfSecret = patchCfSecret,
                 clearCfSecret = clearCfSecret,
+                patchPinnedAccount = patchPinnedAccount,
             )
-            if (validationErrorBody != null) {
-                return reply(400, validationErrorBody)
+            if (validation.errorBody != null) {
+                return reply(validation.errorStatus, validation.errorBody)
             }
-            configStore.saveMagpiePluginConfig(
-                enabled = patchEnabled,
-                reusePrimaryEndpoint = patchReuse,
-                baseUrl = normalizedBaseUrl,
-                apiKey = body["apiKey"].strOrNull(),
-                clearApiKey = body["clearApiKey"].boolOrNull() == true,
-                cfClientId = patchCfId,
-                cfClientSecret = patchCfSecret,
-                clearCfSecret = clearCfSecret,
-                pinnedAccount = body["pinnedAccount"].strOrNull(),
-                enabledMcpServers = mcpList,
-                pinnedAccountExplicit = body["pinnedAccountExplicit"].boolOrNull() == true,
-            )
+            try {
+                configStore.saveMagpiePluginConfig(
+                    enabled = patchEnabled,
+                    reusePrimaryEndpoint = patchReuse,
+                    baseUrl = validation.normalizedBaseUrl,
+                    apiKey = patchApiKey,
+                    clearApiKey = clearApiKey,
+                    cfClientId = patchCfId,
+                    cfClientSecret = patchCfSecret,
+                    clearCfSecret = clearCfSecret,
+                    pinnedAccount = patchPinnedAccount,
+                    enabledMcpServers = mcpList,
+                    pinnedAccountExplicit = body["pinnedAccountExplicit"].boolOrNull() == true,
+                )
+            } catch (err: MagpieOriginChangedException) {
+                return reply(409, MagpieModelProbeSupport.originChangedBody(err.message ?: MagpieModelProbeSupport.ORIGIN_CHANGED_MESSAGE))
+            }
             magpieClient.clearDashboardCache()
             val payload = buildJsonObject {
                 put("ok", true)
@@ -134,10 +146,14 @@ internal class LoopbackMagpieRoutes(
             return reply(res.status, res.bodyJson)
         }
 
-        // Enforce `enabled` on all proxy routes (except `/config` and `/probe` above)
+        // Enforce `enabled` and origin binding on all proxy routes (except `/config` and `/probe` above)
         val pluginCfg = configStore.getMagpiePluginConfig()
         if (!pluginCfg.enabled) {
             return reply(403, MagpieCloudGatewayClient.DISABLED_PLUGIN_BODY)
+        }
+        val activeConnection = magpieClient.resolveEffectiveConnection()
+        if (activeConnection.baseUrl.isNotBlank() && !activeConnection.originBound) {
+            return reply(409, MagpieModelProbeSupport.ORIGIN_CHANGED_BODY)
         }
 
         if (req.method == "GET" && req.path == "/v1/plugins/magpie/dashboard") {
@@ -323,27 +339,40 @@ internal class LoopbackMagpieRoutes(
         return false
     }
 
+    private data class ConfigPatchValidation(
+        val normalizedBaseUrl: String? = null,
+        val errorStatus: Int = 400,
+        val errorBody: String? = null,
+    )
+
     private fun validateConfigPatch(
         patchEnabled: Boolean?,
         patchReuse: Boolean?,
         patchBaseUrl: String?,
+        patchApiKey: String?,
+        clearApiKey: Boolean,
         patchCfId: String?,
         patchCfSecret: String?,
         clearCfSecret: Boolean,
-    ): Pair<String?, String?> {
+        patchPinnedAccount: String?,
+    ): ConfigPatchValidation {
         val prevCfg = configStore.getMagpiePluginConfig()
         val primaryBaseUrl = configStore.getGatewayConfig().apiBaseUrl.trim()
         val prevTargetUrl = if (prevCfg.reusePrimaryEndpoint) primaryBaseUrl else prevCfg.baseUrl.trim()
         val prevOrigin = HttpOriginGuard.extractNormalizedOrigin(prevTargetUrl)
 
+        val nextEnabled = patchEnabled ?: prevCfg.enabled
         val nextReuse = patchReuse ?: prevCfg.reusePrimaryEndpoint
+        val hasEndpointPatch = patchReuse != null || patchBaseUrl != null
         val rawNextBaseUrl = patchBaseUrl?.trim() ?: prevCfg.baseUrl.trim()
         val candidateTargetUrl = if (nextReuse) primaryBaseUrl else rawNextBaseUrl
         val nextOrigin = HttpOriginGuard.extractNormalizedOrigin(candidateTargetUrl)
+        val rebindOrigin = !nextReuse || (nextEnabled && (hasEndpointPatch || prevCfg.boundOrigin.isEmpty()))
         val originChanged = prevOrigin != nextOrigin
         val credOriginChanged = prevCfg.credentialOrigin.isNotEmpty() && prevCfg.credentialOrigin != nextOrigin
-        val clearStaleCreds = originChanged || credOriginChanged
+        val clearStaleCreds = rebindOrigin && (originChanged || credOriginChanged)
 
+        val cleanApiKey = patchApiKey?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }?.trim()
         val cleanCfSecret = patchCfSecret?.takeUnless { LoopbackHttpSupport.isMaskedSecretPlaceholder(it) }?.trim()
         val nextCfClientId = when {
             clearStaleCreds -> patchCfId?.trim().orEmpty()
@@ -357,24 +386,41 @@ internal class LoopbackMagpieRoutes(
             else -> prevCfg.cfClientSecret.trim()
         }
         val hasEffectiveCfHeaders = nextCfClientId.isNotBlank() || nextCfClientSecret.isNotBlank()
+        val hasCredentialPatch = !cleanApiKey.isNullOrBlank() ||
+            clearApiKey ||
+            patchCfId != null ||
+            !cleanCfSecret.isNullOrBlank() ||
+            clearCfSecret ||
+            patchPinnedAccount != null
 
         var nextBaseUrlArg = patchBaseUrl
         if (patchBaseUrl != null && rawNextBaseUrl.isNotEmpty()) {
             val cfForBase = !nextReuse && hasEffectiveCfHeaders
             val validated = MagpieCloudGatewayClient.validateEndpoint(rawNextBaseUrl, hasCfAccess = cfForBase)
-                ?: return null to endpointValidationErrorBody(rawNextBaseUrl, cfForBase)
+                ?: return ConfigPatchValidation(errorStatus = 400, errorBody = endpointValidationErrorBody(rawNextBaseUrl, cfForBase))
             nextBaseUrlArg = validated.baseUrl
         }
 
         val effectiveTargetUrl = if (nextReuse) primaryBaseUrl else (nextBaseUrlArg?.trim() ?: prevCfg.baseUrl.trim())
+        val effectiveOrigin = HttpOriginGuard.extractNormalizedOrigin(effectiveTargetUrl)
+        val originMatchesTarget = rebindOrigin || prevCfg.boundOrigin == effectiveOrigin
+        if (hasCredentialPatch && !originMatchesTarget) {
+            return ConfigPatchValidation(
+                errorStatus = 409,
+                errorBody = MagpieModelProbeSupport.originChangedBody(
+                    "Primary endpoint origin changed; confirm the Magpie endpoint before updating credentials.",
+                ),
+            )
+        }
         val effectiveTargetChanged = prevTargetUrl != effectiveTargetUrl
         val enablingPlugin = patchEnabled == true && !prevCfg.enabled
-        if (effectiveTargetUrl.isNotEmpty() && (hasEffectiveCfHeaders || effectiveTargetChanged || enablingPlugin)) {
-            if (MagpieCloudGatewayClient.validateEndpoint(effectiveTargetUrl, hasCfAccess = hasEffectiveCfHeaders) == null) {
-                return null to endpointValidationErrorBody(effectiveTargetUrl, hasEffectiveCfHeaders)
+        val validateCfForTarget = originMatchesTarget && hasEffectiveCfHeaders
+        if (effectiveTargetUrl.isNotEmpty() && (validateCfForTarget || effectiveTargetChanged || enablingPlugin)) {
+            if (MagpieCloudGatewayClient.validateEndpoint(effectiveTargetUrl, hasCfAccess = validateCfForTarget) == null) {
+                return ConfigPatchValidation(errorStatus = 400, errorBody = endpointValidationErrorBody(effectiveTargetUrl, validateCfForTarget))
             }
         }
-        return nextBaseUrlArg to null
+        return ConfigPatchValidation(normalizedBaseUrl = nextBaseUrlArg)
     }
 
     private fun endpointValidationErrorBody(rawUrl: String, hasCfAccess: Boolean): String {

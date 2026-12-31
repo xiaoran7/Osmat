@@ -208,7 +208,8 @@ internal object OnDeviceAgentEventSupport {
         val client = magpieClient ?: return emptyList()
         if (!mpCfg.enabled) return emptyList()
         val effMp = client.resolveEffectiveConnection()
-        if (effMp.baseUrl.isNotBlank() && HttpOriginGuard.isSameOrigin(resolvedBaseUrl, effMp.baseUrl)) {
+        if (!effMp.originBound || effMp.baseUrl.isBlank()) return emptyList()
+        if (HttpOriginGuard.isSameOrigin(resolvedBaseUrl, effMp.baseUrl)) {
             if (!sessionId.isNullOrBlank()) targetHeaders["X-Magpie-Session"] = sessionId.trim()
             if (effMp.pinnedAccount.isNotBlank()) targetHeaders["X-Magpie-Account"] = effMp.pinnedAccount
             if (resolvedBaseUrl.startsWith("https://", ignoreCase = true) && effMp.cfClientId.isNotBlank() && effMp.cfClientSecret.isNotBlank()) {

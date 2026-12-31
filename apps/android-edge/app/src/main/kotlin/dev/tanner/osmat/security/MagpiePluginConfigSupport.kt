@@ -9,6 +9,10 @@ import dev.tanner.osmat.keepalive.HttpOriginGuard
  *
  * Author: Tanner
  */
+class MagpieOriginChangedException(
+    message: String = "Primary endpoint origin changed; confirm the Magpie endpoint before updating credentials.",
+) : IllegalStateException(message)
+
 internal object MagpiePluginConfigSupport {
     data class SecretKeys(
         val primaryBaseUrl: String,
@@ -21,10 +25,11 @@ internal object MagpiePluginConfigSupport {
         val pinnedAccount: String,
         val mcpServers: String,
         val credentialOrigin: String,
+        val boundOrigin: String,
     ) {
         fun allKeys(): Array<String> = arrayOf(
             primaryBaseUrl, enabled, reusePrimary, baseUrl, apiKey,
-            cfId, cfSecret, pinnedAccount, mcpServers, credentialOrigin,
+            cfId, cfSecret, pinnedAccount, mcpServers, credentialOrigin, boundOrigin,
         )
     }
 
@@ -48,6 +53,7 @@ internal object MagpiePluginConfigSupport {
         getSecret: (String) -> String?,
         keys: SecretKeys,
     ): SecureConfigStore.MagpiePluginConfig {
+        val enabled = getSecret(keys.enabled) == "true"
         val reusePrimary = getSecret(keys.reusePrimary) != "false"
         val baseUrl = HttpOriginGuard.stripEmbeddedUrlCredentials(getSecret(keys.baseUrl).orEmpty())
         val apiKey = getSecret(keys.apiKey)?.trim().orEmpty()
@@ -56,16 +62,22 @@ internal object MagpiePluginConfigSupport {
         val pinnedAccount = getSecret(keys.pinnedAccount)?.trim().orEmpty()
         val rawCredOrigin = getSecret(keys.credentialOrigin)
         val hasStoredCreds = apiKey.isNotEmpty() || cfClientId.isNotEmpty() || cfClientSecret.isNotEmpty() || pinnedAccount.isNotEmpty()
+        var cachedPrimaryBase: String? = null
+        fun readPrimaryBase(): String = cachedPrimaryBase ?: getSecret(keys.primaryBaseUrl)?.trim().orEmpty().also { cachedPrimaryBase = it }
         val credOrigin = when {
             rawCredOrigin != null -> HttpOriginGuard.extractNormalizedOrigin(rawCredOrigin)
-            hasStoredCreds -> {
-                val primaryBase = getSecret(keys.primaryBaseUrl)?.trim().orEmpty()
-                HttpOriginGuard.extractNormalizedOrigin(resolveEffectiveMagpieUrl(reusePrimary, baseUrl, primaryBase))
-            }
+            hasStoredCreds -> HttpOriginGuard.extractNormalizedOrigin(resolveEffectiveMagpieUrl(reusePrimary, baseUrl, readPrimaryBase()))
+            else -> ""
+        }
+        val rawBoundOrigin = getSecret(keys.boundOrigin)
+        val boundOrigin = when {
+            rawBoundOrigin != null -> HttpOriginGuard.extractNormalizedOrigin(rawBoundOrigin)
+            credOrigin.isNotEmpty() -> credOrigin
+            enabled -> HttpOriginGuard.extractNormalizedOrigin(resolveEffectiveMagpieUrl(reusePrimary, baseUrl, readPrimaryBase()))
             else -> ""
         }
         return SecureConfigStore.MagpiePluginConfig(
-            enabled = getSecret(keys.enabled) == "true",
+            enabled = enabled,
             reusePrimaryEndpoint = reusePrimary,
             baseUrl = baseUrl,
             apiKey = apiKey,
@@ -79,6 +91,7 @@ internal object MagpiePluginConfigSupport {
                 .filter { it.isNotEmpty() }
                 .distinct(),
             credentialOrigin = credOrigin,
+            boundOrigin = boundOrigin,
         )
     }
 
@@ -90,19 +103,32 @@ internal object MagpiePluginConfigSupport {
         prevPrimaryBase: String,
         nextBase: String,
     ): Boolean {
-        val changed = prevPrimaryBase.isNotEmpty() && !HttpOriginGuard.isSameOrigin(prevPrimaryBase, nextBase)
+        val prevOrigin = HttpOriginGuard.extractNormalizedOrigin(prevPrimaryBase)
+        val nextOrigin = HttpOriginGuard.extractNormalizedOrigin(nextBase)
+        if (prevPrimaryBase.isEmpty()) {
+            if (nextOrigin.isNotEmpty()) {
+                val current = readConfig(getSecret, keys)
+                if (current.reusePrimaryEndpoint && getSecret(keys.boundOrigin) == null) {
+                    putSecret(keys.boundOrigin, "")
+                }
+            }
+            return false
+        }
+        val changed = !HttpOriginGuard.isSameOrigin(prevPrimaryBase, nextBase)
         if (!changed) return false
         val current = readConfig(getSecret, keys)
         if (current.reusePrimaryEndpoint) {
+            if (getSecret(keys.boundOrigin) == null) {
+                val priorBound = current.boundOrigin.ifEmpty {
+                    if (current.enabled && prevOrigin.isNotEmpty()) prevOrigin else ""
+                }
+                putSecret(keys.boundOrigin, priorBound)
+            }
             removeSecret(keys.apiKey)
             removeSecret(keys.cfId)
             removeSecret(keys.cfSecret)
             removeSecret(keys.pinnedAccount)
             removeSecret(keys.credentialOrigin)
-            putSecret(keys.reusePrimary, "false")
-            if (current.baseUrl.isBlank()) {
-                putSecret(keys.baseUrl, HttpOriginGuard.stripEmbeddedUrlCredentials(prevPrimaryBase))
-            }
         }
         return true
     }
@@ -130,18 +156,32 @@ internal object MagpiePluginConfigSupport {
         val prevOrigin = HttpOriginGuard.extractNormalizedOrigin(
             resolveEffectiveMagpieUrl(prevCfg.reusePrimaryEndpoint, prevCfg.baseUrl, primaryBaseUrl),
         )
+        val nextEnabled = enabled ?: prevCfg.enabled
         val nextReuse = reusePrimaryEndpoint ?: prevCfg.reusePrimaryEndpoint
+        val hasEndpointPatch = reusePrimaryEndpoint != null || baseUrl != null
         val nextBaseUrl = baseUrl?.trim() ?: prevCfg.baseUrl
         val nextOrigin = HttpOriginGuard.extractNormalizedOrigin(
             resolveEffectiveMagpieUrl(nextReuse, nextBaseUrl, primaryBaseUrl),
         )
+        val rebindOrigin = !nextReuse || (nextEnabled && (hasEndpointPatch || prevCfg.boundOrigin.isEmpty()))
         val originChanged = prevOrigin != nextOrigin
         val credOriginChanged = prevCfg.credentialOrigin.isNotEmpty() && prevCfg.credentialOrigin != nextOrigin
-        val clearStaleCreds = originChanged || credOriginChanged
+        val clearStaleCreds = rebindOrigin && (originChanged || credOriginChanged)
         val enablingReusePrimary = nextReuse && !prevCfg.reusePrimaryEndpoint
 
         val effKey = unmaskedSecret(apiKey)
         val effCf = unmaskedSecret(cfClientSecret)
+        val cleanPinned = pinnedAccount?.replace("\r", "")?.replace("\n", "")?.trim()?.take(120)
+        val hasCredentialPatch = !effKey.isNullOrBlank() ||
+            clearApiKey ||
+            cfClientId != null ||
+            !effCf.isNullOrBlank() ||
+            clearCfSecret ||
+            cleanPinned != null
+        val originMatchesTarget = rebindOrigin || prevCfg.boundOrigin == nextOrigin
+        if (hasCredentialPatch && !originMatchesTarget) {
+            throw MagpieOriginChangedException()
+        }
 
         // Wipe credentials BEFORE persisting the new URL whenever the effective origin changes.
         if (clearStaleCreds) {
@@ -167,7 +207,6 @@ internal object MagpiePluginConfigSupport {
             updateSecretField(putSecret, removeSecret, keys.cfSecret, effCf, clearCfSecret)
         }
 
-        val cleanPinned = pinnedAccount?.replace("\r", "")?.replace("\n", "")?.trim()?.take(120)
         if (clearStaleCreds) {
             if (cleanPinned != null && cleanPinned.isNotEmpty() &&
                 (pinnedAccountExplicit || cleanPinned != prevCfg.pinnedAccount.trim())
@@ -186,10 +225,15 @@ internal object MagpiePluginConfigSupport {
             !getSecret(keys.cfId).isNullOrBlank() ||
             !getSecret(keys.cfSecret).isNullOrBlank() ||
             !getSecret(keys.pinnedAccount).isNullOrBlank()
-        if (hasStoredCreds && nextOrigin.isNotEmpty()) {
-            putSecret(keys.credentialOrigin, nextOrigin)
-        } else {
-            removeSecret(keys.credentialOrigin)
+        if (originMatchesTarget) {
+            if (hasStoredCreds && nextOrigin.isNotEmpty()) {
+                putSecret(keys.credentialOrigin, nextOrigin)
+            } else {
+                removeSecret(keys.credentialOrigin)
+            }
+        }
+        if (rebindOrigin) {
+            putSecret(keys.boundOrigin, nextOrigin)
         }
 
         enabledMcpServers?.let { list ->

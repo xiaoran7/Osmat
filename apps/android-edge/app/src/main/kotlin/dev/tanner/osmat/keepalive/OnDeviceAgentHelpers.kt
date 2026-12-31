@@ -677,26 +677,13 @@ internal object OnDeviceAgentHelpers {
             onTodoUpdated(sanitized)
             true to buildJsonObject { put("ok", true); put("count", sanitized.size); put("todos", sanitized) }.toString()
         }
-        "magpie_mcp" -> {
-            val client = deps.magpieClient
-            val cfg = deps.configStore.getMagpiePluginConfig()
-            val server = args["server"].strOrNull()?.trim().orEmpty()
-            val action = args["action"].strOrNull()?.trim().orEmpty().ifEmpty { "call_tool" }
-            if (client == null || !cfg.enabled || server !in cfg.enabledMcpServers) {
-                false to buildJsonObject { put("ok", false); put("error", "magpie_mcp_server_not_enabled:$server") }.toString()
-            } else if (action == "list_tools") {
-                client.listMcpTools(server, isCancelled = isCancelled, onAbortableConnection = onAbortableConnection)
-                    .let { it.ok to it.bodyJson.take(12_000) }
-            } else {
-                client.callMcpTool(
-                    server,
-                    args["tool"].strOrNull()?.trim().orEmpty(),
-                    args["arguments"] ?: buildJsonObject {},
-                    isCancelled = isCancelled,
-                    onAbortableConnection = onAbortableConnection,
-                ).let { it.ok to it.bodyJson.take(16_000) }
-            }
-        }
+        "magpie_mcp" -> OnDevicePluginToolDispatch.executeMagpieMcpTool(
+            deps.configStore,
+            deps.magpieClient,
+            args,
+            isCancelled = isCancelled,
+            onAbortableConnection = onAbortableConnection,
+        )
         "dovet_deliver", "dovet_inbox", "dovet_list_inbox", "dovet_pull", "dovet_pull_file", "dovet_rooms" ->
             OnDevicePluginToolDispatch.executeDovetTool(
                 deps.dovetClient,

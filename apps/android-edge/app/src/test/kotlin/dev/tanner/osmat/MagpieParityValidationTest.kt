@@ -447,7 +447,7 @@ class MagpieParityValidationTest {
         assertEquals("cf-standalone-secret", afterStandalone.cfClientSecret)
         assertEquals("https://gateway-a.example.com", afterStandalone.credentialOrigin)
 
-        // Switching to reusePrimaryEndpoint == true and changing primary origin must wipe bound Magpie secrets and detach reusePrimaryEndpoint
+        // Switching to reusePrimaryEndpoint == true and changing primary origin must wipe bound Magpie secrets while preserving boundOrigin
         store.saveMagpiePluginConfig(
             reusePrimaryEndpoint = true,
             apiKey = "mp-reused-secret",
@@ -457,8 +457,9 @@ class MagpieParityValidationTest {
         )
         store.saveGatewayConfig(apiBaseUrl = "https://gateway-c.example.com", apiKey = "sk-primary-c")
         val afterReused = store.getMagpiePluginConfig()
-        assertFalse(afterReused.reusePrimaryEndpoint)
+        assertTrue(afterReused.reusePrimaryEndpoint)
         assertEquals("https://gateway-a.example.com", afterReused.baseUrl)
+        assertEquals("https://gateway-b.example.com", afterReused.boundOrigin)
         assertEquals("", afterReused.apiKey)
         assertEquals("", afterReused.cfClientId)
         assertEquals("", afterReused.cfClientSecret)
