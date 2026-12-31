@@ -25,6 +25,7 @@
 - 切换模型只清旧上下文，保留累计费用和已上报轮数；删除会话时仍彻底清理。
 - 沿用主线的超时和禁用状态去重键，保留同源别名，跨源按规范超时去重；补齐 Codex 表头解析测试。
 - 保留极小预算和长标题回归断言，合并协议类型导入使测试文件符合单文件行数门禁。
+- 保留工具角色筛选与逐会话命中数，统一查询和内容的空白处理，只对助手正文过滤思考片段。
 
 - 发送被接受时只清理原会话的同一份草稿；手动将排队消息加入当前轮次遇到 HTTP 413 时保留原消息和附件，暂停自动重试，允许修改后重发。
 - 修复原生对话组合图片与 PDF 附件超 32 MiB 请求体上限时未拦截、提前清空草稿并误报上下文超限的问题：将 `MAX_RUN_BODY_BYTES` 迁至 `@osmat/protocol` 并新增零依赖同构预算模块 `run-payload-budget.ts`，在原生图片/PDF 录入、发送前预检及服务端 `enqueueSteer`（计入 `documents`）统一按合并后的 JSON/base64 字节校验 32 MiB 上限；将清空草稿改为 HTTP 2xx 受理后执行（`onResponseAccepted`），HTTP 413 引导失败不再回退入队，并将 413 负载错误归类为 `payload_too_large` 与中英文诊断提示。
@@ -475,7 +476,7 @@
 - Windows 文件操作回调显式持有路径，解决 Rust 闭包类型推断失败；文件下的子路径与真实缺失目录分别返回 400 和 404。ACP 工具配对测试在清理前关闭 SQLite。
 - Windows 跨屏窗口最大化后移动到另一台同缩放显示器时，重开会保留目标屏和原窗口尺寸。
 - 离线归档迁移到账号待同步队列时，目标写入失败会保留原队列，存储恢复后可继续同步。
-
+- 工作站消息检索保留用户写入的思考标签文本，查询词与消息使用相同的空白处理规则。
 - Windows 桌面宿主启动内嵌 Node Hub 时无条件注入 `OSMAT_RUNNER_SUPERVISED_BY_HOST=1` 与 `OSMAT_AUTO_START_RUNNER=0`（即使启动时 `osmat-runner.exe` 缺失也由 Tauri 单一托管，防止 Node 在 `FloorJobCage` 外拉起重复 Runner）；交互式停止 `stop_osmat_runner_interactive` 在获取 `runner_op_lock` 前递增 `RUNNER_LIFECYCLE_GEN` 并唤醒看门狗，旧版 Runner 接管在启动前复检 `op_gen`，显著缩短启动/接管期停止延迟并保持 `409 EXTERNAL_RUNNER_PROTECTED` 外部 Runner 保护不变。
 - 修复桌面宿主托管（`tauri-host`）执行器启动中（`runnerStarting`）被自动绑定预检误判为 `409 RUNNER_NOT_RUNNING` 的问题，并在登录后自动绑定改用实时状态探测（`getStatus(true)`）；同时在服务端与 Web 端（含 Tauri 桌面模式）暴露 `accountBindingConfirmed` / `accountBindingMismatch`，同网关切换账号后在执行器卡片展示账号不一致提示与主操作重新绑定按钮（`forceRebind: true`）。
 - 打包预检和客户端拒绝含空查询或片段的更新目录。更新检查校验版本标识，比较长预发布序号时保留全部精度。

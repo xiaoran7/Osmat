@@ -72,7 +72,8 @@ function extractSyncedItemText(item: {
       .join(' ')
       .replace(/\s+/g, ' ');
   }
-  return splitThinkingContent(item.text, true).cleanText.replace(/\s+/g, ' ');
+  const visible = item.kind === 'user' ? item.text : splitThinkingContent(item.text, true).cleanText;
+  return visible.replace(/\s+/g, ' ');
 }
 
 function inSearchWindow(session: RemoteSessionInfo, after?: number) {
@@ -142,7 +143,7 @@ export async function readSyncedTranscript(hub: AgentHubGlobalStore, session: Re
 }
 
 function messageMatcher(query: string, signal: AbortSignal, options?: SyncedMessageSearchOptions) {
-  const needle = query.trim().toLowerCase();
+  const needle = query.trim().replace(/\s+/g, ' ').toLowerCase();
   const hitsPerSession = Math.max(1, Math.min(20, Math.trunc(options?.hitsPerSession ?? 1)));
   let deadline = performance.now() + 6;
   return async (session: RemoteSessionInfo, items: readonly RemoteTranscriptItem[]) => {
