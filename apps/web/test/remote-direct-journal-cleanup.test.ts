@@ -321,7 +321,7 @@ describe('Direct prompt journal cleanup on settled outcomes', () => {
     expect(hasDirectPromptCmdId(prompt.runnerId, prompt.hubSessionId)).toBe(false);
   });
 
-  it('clears old rejected clientCmdId on terminal_failure even if fresh resend returns indeterminate', async () => {
+  it('replaces old rejected clientCmdId with rotated activeClientCmdId on terminal_failure when fresh resend returns indeterminate', async () => {
     const prompt = makeDirectRetryPrompt({ clientCmdId: 'cmd-rejected-old' });
     acquireDirectPromptCmdId(prompt.runnerId, prompt.hubSessionId, prompt.retryCommand!.command, () => 'cmd-rejected-old');
     expect(hasDirectPromptCmdId(prompt.runnerId, prompt.hubSessionId)).toBe(true);
@@ -361,7 +361,10 @@ describe('Direct prompt journal cleanup on settled outcomes', () => {
     });
 
     expect(outcome).toBe('resent_failed');
-    expect(hasDirectPromptCmdId(prompt.runnerId, prompt.hubSessionId)).toBe(false);
+    expect(hasDirectPromptCmdId(prompt.runnerId, prompt.hubSessionId)).toBe(true);
+    expect(
+      acquireDirectPromptCmdId(prompt.runnerId, prompt.hubSessionId, prompt.retryCommand!.command, () => 'cmd-unexpected-3'),
+    ).toBe('cmd-fresh-2');
     // Retry card retains the newly minted activeClientCmdId for follow-up reconciliation
     expect(prompts[0]?.clientCmdId).toBe('cmd-fresh-2');
     expect(prompts[0]?.errorCode).toBe('command_outcome_unknown');
