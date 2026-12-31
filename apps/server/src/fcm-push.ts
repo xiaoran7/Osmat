@@ -70,6 +70,18 @@ function makeDeviceId(token: string): string {
   return `fcm_${createHash('sha256').update(token).digest('hex').slice(0, 12)}`;
 }
 
+function isInvalidFcmRegistration(status: number, body: string): boolean {
+  if (status === 400) return /(?:not a valid|invalid) (?:FCM )?registration token|registration token is invalid/i.test(body);
+  if (status !== 404) return false;
+  // A 404 can also refer to the project or an upstream route.
+  try {
+    const details = JSON.parse(body)?.error?.details;
+    return Array.isArray(details) && details.some((detail) => detail?.errorCode === 'UNREGISTERED');
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedGoogleOAuthTokenUri(rawUri: string): boolean {
   try {
     const u = new URL(rawUri);
@@ -631,11 +643,7 @@ export class FcmPushService {
             }
             failed += 1;
             const errText = await res.text().catch(() => '');
-            const isUnregistered =
-              res.status === 404 ||
-              errText.includes('UNREGISTERED') ||
-              (res.status === 400 && errText.includes('registration token'));
-            if (isUnregistered) {
+            if (isInvalidFcmRegistration(res.status, errText)) {
               this.devices.delete(dev.id);
               pruned += 1;
             }

@@ -5,6 +5,7 @@
  * 2. Preserved broadcast deduplication when deviceId is omitted
  * 3. Single-device and multi-device HTTP 401 token eviction, one-shot OAuth2 refresh, and retry
  * 4. Persistent HTTP 401 fail-fast without retry loops and failed OAuth2 refresh after HTTP 401
+ * 5. Retain registrations on project/proxy failures and prune invalid device tokens
  * Author: Tanner
  */
 import { generateKeyPairSync } from 'node:crypto';
@@ -14,7 +15,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FcmPushService } from '../src/fcm-push.js';
 
-describe('FcmPushService device-scoped dedup and HTTP 401 recovery', () => {
+describe('FcmPushService delivery reliability', () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
@@ -47,6 +48,44 @@ describe('FcmPushService device-scoped dedup and HTTP 401 recovery', () => {
     );
     return saPath;
   }
+
+  it('keeps registered devices across a restart after project and proxy 404s', async () => {
+    const dataDir = makeTemp('osmat-fcm-404-');
+    const serviceAccountPath = writeMockServiceAccount(dataDir);
+    const errors = [
+      JSON.stringify({ error: { status: 'NOT_FOUND', message: 'Project not found' } }),
+      '<html>Route not found: UNREGISTERED</html>',
+    ];
+    const fetchImpl: typeof fetch = async (input) => {
+      if (String(input).endsWith('/token')) return Response.json({ access_token: 'test' });
+      const error = errors.shift();
+      return error ? new Response(error, { status: 404 }) : Response.json({ name: 'sent' });
+    };
+    const options = { dataDir, serviceAccountPath, fetchImpl };
+    const svc = new FcmPushService(options);
+    svc.registerDevice({ token: 'a'.repeat(32) });
+    svc.registerDevice({ token: 'b'.repeat(32) });
+    const payload = { body: 'Reminder' };
+    expect(await svc.sendNotification(payload)).toMatchObject({ ok: false, failed: 2, pruned: 0 });
+    expect(svc.getPublicStatus().deviceCount).toBe(2);
+    expect(await new FcmPushService(options).sendNotification(payload)).toMatchObject({ sent: 2, failed: 0 });
+  });
+
+  it('prunes only the device with an explicitly invalid registration token on HTTP 400', async () => {
+    const serviceAccountPath = writeMockServiceAccount(makeTemp('osmat-fcm-400-'));
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (String(input).endsWith('/token')) return Response.json({ access_token: 'test' });
+      const message = JSON.parse(String(init?.body)).message.token === 'a'.repeat(32)
+        ? 'The registration token is not a valid FCM registration token'
+        : 'Provide either a topic or a registration token';
+      return Response.json({ error: { message } }, { status: 400 });
+    };
+    const svc = new FcmPushService({ serviceAccountPath, fetchImpl });
+    svc.registerDevice({ token: 'a'.repeat(32) });
+    const keep = svc.registerDevice({ token: 'b'.repeat(32) }).device!;
+    expect(await svc.sendNotification({ body: 'Reminder' })).toMatchObject({ failed: 2, pruned: 1 });
+    expect(svc.getPublicStatus().devices).toEqual([keep]);
+  });
 
   it('delivers sequential targeted pushes to distinct devices while deduplicating repeats to the same device or broadcast', async () => {
     const secDir = makeTemp('osmat-fcm-dedup-seq-');
