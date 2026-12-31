@@ -90,7 +90,7 @@ function browserDictation(host: VoiceHost, language: string, notify: Notify): Di
     if (text.trim()) preview = text;
     if (parts.every(result => result.isFinal)) {
       finish();
-      notify({ phase: 'final', text: stopping && preview && !text.trim() ? preview : text });
+      notify({ phase: 'final', text: preview || text });
       return;
     }
     notify({ phase: 'partial', text });
@@ -156,8 +156,8 @@ export function startDictation(language: string, notify: Notify): DictationSessi
     if (detail.phase === 'final' || detail.phase === 'error') {
       detach();
       const interrupted = detail.phase === 'error' && (detail.text === 'audio-capture' || detail.text === 'aborted');
-      const emptyAfterStop = stopping && (detail.phase === 'final' ? !detail.text.trim() : detail.text === 'no-speech');
-      if (preview && (interrupted || emptyAfterStop)) {
+      const emptyResult = detail.phase === 'final' ? !detail.text.trim() : detail.text === 'no-speech';
+      if (preview && (interrupted || emptyResult)) {
         notify({ phase: 'final', text: preview });
         return;
       }

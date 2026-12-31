@@ -328,7 +328,7 @@ describe('composer dictation', () => {
       : { phase: 'final', text: outcome === 'normal' ? '修正后的草稿' : '语音草稿' });
   });
 
-  it.each(['audio-capture', 'aborted'] as const)(
+  it.each(['audio-capture', 'aborted', 'no-speech'] as const)(
     'rescues non-empty preview once on native %s interruption and emits error when preview is empty',
     code => {
       const android = { startDictation: vi.fn(), finishDictation: vi.fn() };
@@ -354,6 +354,28 @@ describe('composer dictation', () => {
     },
   );
 
+  it.each([
+    ['final', '   ', 'final', 'last words'],
+    ['final', 'corrected', 'final', 'corrected'],
+    ['error', 'not-allowed', 'error', 'not-allowed'],
+    ['error', 'network', 'error', 'network'],
+  ])('handles natural native %s "%s" after a preview', (phase, text, expectedPhase, expectedText) => {
+    const android = { startDictation: vi.fn(), finishDictation: vi.fn() };
+    const host = Object.assign(new EventTarget(), { OsmatAndroidBridge: android });
+    vi.stubGlobal('window', host);
+    const notify = vi.fn();
+    startDictation('en-US', notify);
+    const [id] = android.startDictation.mock.calls[0]!;
+    const send = (phase: string, text: string) =>
+      host.dispatchEvent(new CustomEvent('osmat-dictation', { detail: { id, phase, text } }));
+    send('partial', 'last words');
+    send('processing', '');
+    send(phase, text);
+    send('final', 'late');
+    expect(notify).toHaveBeenCalledTimes(3);
+    expect(notify.mock.lastCall?.[0]).toMatchObject({ phase: expectedPhase, text: expectedText });
+  });
+
   it.each(['audio-capture', 'aborted'] as const)(
     'rescues non-empty preview once on browser %s interruption',
     code => {
@@ -377,6 +399,18 @@ describe('composer dictation', () => {
     expect(visibilityDictationAction(true, 'listening', '', true)).toBe('finish');
     expect(visibilityDictationAction(true, 'listening', '已说内容', false)).toBe('finish');
     expect(visibilityDictationAction(true, 'listening', '   ', false)).toBe('cancel');
+  });
+
+  it.each([false, true])('preserves the latest preview on empty browser final (manual stop=%s)', manual => {
+    const { session, recognizer, notify } = browserVoice();
+    recognizer.result('第一句', false);
+    recognizer.result('第一句和第二句', false);
+    recognizer.onspeechend();
+    if (manual) session.stop();
+    recognizer.result('  ', true);
+    recognizer.onend();
+    expect(notify).toHaveBeenCalledTimes(4);
+    expect(notify.mock.lastCall?.[0]).toEqual({ phase: 'final', text: '第一句和第二句' });
   });
 
   it('commits non-empty interim preview once on natural onspeechend -> onend without emitting no-speech', () => {
