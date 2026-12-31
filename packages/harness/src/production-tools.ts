@@ -518,7 +518,7 @@ export async function dispatchExtendedProductionTool(params: {
       if (signal?.aborted) return abortedToolOutcome('symbol_search');
       if (!readRes.ok) continue;
       if (!matchesSymbolQueryPrefilter(readRes.content, queryTokens)) continue;
-      for (const sym of extractRegexCodeOutline(f.path, readRes.content).symbols) {
+      for (const sym of extractRegexCodeOutline(f.path, readRes.content, Infinity).symbols) {
         if (sym.name.toLowerCase().includes(lowerQ)) {
           hits.push({ path: f.path, name: sym.name, kind: sym.kind, line: sym.line, exported: sym.exported, signature: sym.signature });
           if (hits.length >= maxResults) {

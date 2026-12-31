@@ -286,7 +286,9 @@ export function checkPostEditSyntaxAndLines(
   return out;
 }
 
-export function extractCodeOutlineFromText(relPath: string, rawContent: string): {
+const OUTLINE_SYMBOL_LIMIT = 250;
+
+export function extractCodeOutlineFromText(relPath: string, rawContent: string, maxSymbols = OUTLINE_SYMBOL_LIMIT): {
   language: string;
   totalLines: number;
   symbols: CodeOutlineSymbol[];
@@ -315,7 +317,7 @@ export function extractCodeOutlineFromText(relPath: string, rawContent: string):
         node: import('typescript').Node,
         exported: boolean,
       ): void => {
-        if (!name || symbols.length >= 250) return;
+        if (!name || symbols.length >= maxSymbols) return;
         const startPos = sf.getLineAndCharacterOfPosition(node.getStart(sf));
         const endPos = sf.getLineAndCharacterOfPosition(node.getEnd());
         const sig = (lines[startPos.line] ?? '').trim().slice(0, 140);
@@ -363,7 +365,7 @@ export function extractCodeOutlineFromText(relPath: string, rawContent: string):
     }
   }
 
-  return extractRegexCodeOutline(relPath, rawContent);
+  return extractRegexCodeOutline(relPath, rawContent, maxSymbols);
 }
 
 interface SymbolOutlineFileStamp {
@@ -490,8 +492,9 @@ export async function searchWorkspaceSymbols(params: {
       if (item.symbols) {
         symbols = item.symbols;
       } else {
-        symbols = extractCodeOutlineFromText(item.relPath, item.raw).symbols;
-        if (item.cacheStamp) {
+        // Search all declarations in the bounded file, but cache only complete outlines that fit.
+        symbols = extractCodeOutlineFromText(item.relPath, item.raw, Infinity).symbols;
+        if (item.cacheStamp && symbols.length <= OUTLINE_SYMBOL_LIMIT) {
           setCachedOutlineSymbols(item.full, item.cacheStamp, symbols);
         }
       }

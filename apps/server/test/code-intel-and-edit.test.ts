@@ -87,6 +87,13 @@ describe('code-intel-and-edit outline extraction & symbol search', () => {
     }
   });
 
+  it('finds a Kotlin extension function by its name in CrossDeviceUrlSanitizer.kt', async () => {
+    const path = 'apps/android-edge/app/src/main/kotlin/dev/tanner/osmat/agenthub/CrossDeviceUrlSanitizer.kt';
+    const query = 'asJsonObjectOrNull';
+    const result = await searchWorkspaceSymbols({ rootDir: REPO_ROOT, relPaths: [path], query });
+    expect(result.hits).toMatchObject([{ path, name: query, kind: 'function', exported: false }]);
+  });
+
   it('extracts all 5 data classes and all 8 modified fun declarations from AndroidRunRegistry.kt', async () => {
     const relKt = 'apps/android-edge/app/src/main/kotlin/dev/tanner/osmat/keepalive/AndroidRunRegistry.kt';
     const rawKt = readFileSync(join(REPO_ROOT, relKt), 'utf8');
@@ -272,6 +279,26 @@ describe('searchWorkspaceSymbols outline LRU cache', () => {
   beforeEach(() => {
     readFileCalls.length = 0;
     onBeforeReadFile = null;
+  });
+
+  it.each(['ts', 'py'])('searches past the 250-symbol outline preview in .%s files', async (ext) => {
+    const rootDir = mkdtempSync(join(tmpdir(), 'osmat-sym-long-'));
+    try {
+      const file = `many.${ext}`;
+      const names = [...Array.from({ length: 250 }, (_, i) => `k${i}`), 'finalPayment', 'finalReceipt'];
+      const source = names.map((name) => ext === 'ts' ? `export const ${name} = 1;` : `def ${name}(): pass`).join('\n');
+      writeFileSync(join(rootDir, file), source, 'utf8');
+      expect(extractCodeOutlineFromText(file, source).symbols).toHaveLength(250);
+      const search = (query: string, maxResults = 10) => searchWorkspaceSymbols({ rootDir, relPaths: [file], query, maxResults });
+      const first = await search('finalPayment');
+      expect(first).toMatchObject({ hits: [{ name: 'finalPayment', line: 251 }], truncated: false });
+      expect((await search('k249')).hits).toMatchObject([{ name: 'k249', line: 250 }]);
+      expect((await search('finalReceipt')).hits).toMatchObject([{ name: 'finalReceipt', line: 252 }]);
+      expect(await search('finalPayment')).toEqual(first);
+      expect(await search('final', 1)).toMatchObject({ hits: [{ name: 'finalPayment' }], truncated: true });
+    } finally {
+      rmSync(rootDir, { recursive: true, force: true });
+    }
   });
 
   it('reuses cached outlines across repeated searches without re-reading unchanged files', async () => {

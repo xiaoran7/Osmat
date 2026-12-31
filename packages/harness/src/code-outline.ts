@@ -22,7 +22,7 @@ const GO_FUNC_RE = /^\s*func\s+(\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)/;
 const GO_DECL_RE = /^\s*(type|const)\s+([A-Za-z_][A-Za-z0-9_]*)/;
 
 const KT_JAVA_LINE_RE =
-  /^\s*((?:(?:public|private|protected|internal|override|open|abstract|final|static|sealed|data|inner|inline|operator|infix|tailrec|suspend|companion|annotation)\s+)*)(fun|enum\s+class|class|interface|enum|object)\s+(?:<[^>]*>\s+)?([A-Za-z_][A-Za-z0-9_]*)/;
+  /^\s*((?:(?:public|private|protected|internal|override|open|abstract|final|static|sealed|data|inner|inline|operator|infix|tailrec|suspend|companion|annotation)\s+)*)(fun|enum\s+class|class|interface|enum|object)\s+(?:<[^>]*>\s+)?([A-Za-z_][A-Za-z0-9_]*)(?:\??\.([A-Za-z_][A-Za-z0-9_]*)(?=\s*\())?/;
 
 const TS_JS_LINE_RE =
   /^\s*(export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)/;
@@ -131,7 +131,7 @@ function resolveLineExtractor(ext: string): LineExtractor | null {
               ? 'enum'
               : (rawKind as CodeOutlineSymbol['kind']);
       return {
-        name: m[3]!,
+        name: ext === '.kt' && rawKind === 'fun' && m[4] ? m[4] : m[3]!,
         kind,
         exported: !/\b(?:private|internal)\b/.test(mods),
       };

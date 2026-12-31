@@ -155,6 +155,37 @@ describe('isomorphic code-outline & token prefilter', () => {
     }
   });
 
+  it('extracts Kotlin extension function names without their receivers and preserves ordinary declarations', () => {
+    const source = [
+      'internal fun JsonElement?.asJsonObjectOrNull() = this as? JsonObject',
+      'fun State.activeTopics() = topics',
+      'data class State(val topics: List<String>)',
+      'private fun reset() {}',
+    ].join('\n');
+    expect(extractRegexCodeOutline('State.kt', source).symbols).toMatchObject([
+      { name: 'asJsonObjectOrNull', kind: 'function', line: 1, exported: false },
+      { name: 'activeTopics', kind: 'function', line: 2, exported: true, signature: 'fun State.activeTopics() = topics' },
+      { name: 'State', kind: 'class', line: 3, exported: true },
+      { name: 'reset', kind: 'function', line: 4, exported: false },
+    ]);
+    expect(extractRegexCodeOutline('State.java', 'public final class State {}').symbols).toMatchObject([
+      { name: 'State', kind: 'class', exported: true },
+    ]);
+  });
+
+  it('finds declarations beyond the outline preview in fallback symbol_search', async () => {
+    const source = [...Array.from({ length: 250 }, (_, i) => `def k${i}(): pass`), 'def finalPayment(): pass'].join('\n');
+    expect(extractRegexCodeOutline('payments.py', source).symbols).toHaveLength(250);
+    const result = await dispatchExtendedProductionTool({
+      call: makeToolCall('tc_late', 'symbol_search', { query: 'payment', maxResults: 10 }),
+      decision: MOCK_DECISION,
+      workspace: createMemWorkspace({ 'payments.py': source }),
+      memoryStore: new DeclarativeMemoryStore(),
+      skillsRegistry: new SkillsRegistry(),
+    });
+    expect(JSON.parse(result!.content)).toMatchObject({ hits: [{ name: 'finalPayment', line: 251 }], truncated: false });
+  });
+
   it('supports Go, Kotlin, Rust, and Python in harness fallback code_outline and symbol_search', async () => {
     const files: Record<string, string> = {
       'server.go': [
