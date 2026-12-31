@@ -49,6 +49,7 @@ import {
   upsertCandidateSession,
   type PendingCandidateConnect,
 } from '../lib/remoteCandidateConnect';
+import { clearDirectPromptFromList } from '../lib/remoteInFlightJournal';
 import { dispatchRemotePrompt, settleRemotePromptDispatch } from './agentHubSendPrompt';
 import { createPromptCancelRegistry } from './remotePromptCancel';
 import { resolveWireWorkspaceId } from '../lib/agenthubSessionTree';
@@ -567,7 +568,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
 
   const dismissOptimisticPrompt = useCallback(
     (optimisticId: string) => {
-      setOptimisticPrompts((prev) => prev.filter((it) => it.id !== optimisticId));
+      setOptimisticPrompts((prev) => clearDirectPromptFromList(prev, optimisticId));
     },
     [setOptimisticPrompts],
   );

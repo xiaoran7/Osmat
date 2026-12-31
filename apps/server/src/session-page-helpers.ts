@@ -5,12 +5,14 @@
  *   preserve branch switcher indicators without downloading inactive branches.
  * Author: Tanner
  */
+import { computeActiveBranchContextSummary } from '@osmat/harness';
 import {
   indexSiblingBranches,
   projectActiveBranchEntries,
   type BranchSiblingInfo,
   type BranchSiblingTarget,
   type PersistentChatSession,
+  type SessionContextSummary,
   type SessionTreeEntry,
 } from '@osmat/protocol';
 import type { SessionSummaryRow, SqliteDatabaseLike } from './product-sqlite-schema.js';
@@ -36,12 +38,13 @@ export interface SessionPageResult {
   limit: number;
   hasMore: boolean;
   siblingBranches?: Record<string, SessionBranchSiblingInfo>;
+  contextSummary?: SessionContextSummary;
 }
 
 export interface ColdSessionPageReader {
   getSessionEntries(sessionId: string, opts?: { offset?: number; limit?: number; tail?: boolean }): SessionTreeEntry[];
   getLatestSessionEntryId(sessionId: string): string | undefined;
-  getBranchPage(meta: SessionSummaryRow, opts: SessionPageOptions): SessionPageResult | undefined;
+  getBranchPage(meta: SessionSummaryRow, opts: SessionPageOptions, summary?: SessionContextSummary): SessionPageResult | undefined;
 }
 
 export const BRANCH_NODE_SQL = `CASE WHEN json_valid(payload_json) THEN json_object(
@@ -54,6 +57,7 @@ export function readColdBranchPage(
   db: SqliteDatabaseLike,
   meta: SessionSummaryRow,
   opts: SessionPageOptions,
+  summary?: SessionContextSummary,
 ): SessionPageResult | undefined {
   const row = db.prepare(`SELECT group_concat(node) AS nodes FROM (
     SELECT ${BRANCH_NODE_SQL} AS node FROM session_entries INDEXED BY idx_entries_branch_nodes
@@ -63,7 +67,7 @@ export function readColdBranchPage(
   if (nodes.length !== meta.entryCount) return undefined;
   const branch = projectActiveBranchEntries(nodes, meta.activeLeafId);
   const { slice, ...page } = computeSessionPageSlice(branch, opts);
-  const ids = new Set(slice.map((node) => node.id));
+  const ids = new Set((summary ? slice : branch).map((node) => node.id));
   const payloads = db.prepare(`SELECT payload_json FROM session_entries
     WHERE session_id = ? AND entry_id IN (SELECT value FROM json_each(?))`).all(meta.sessionId, JSON.stringify([...ids]));
   const byId = new Map(parseSessionEntryRows(meta.sessionId, payloads).map((entry) => [entry.id, entry]));
@@ -74,6 +78,7 @@ export function readColdBranchPage(
     ...page,
     session: { ...session, entryCount: meta.entryCount },
     siblingBranches: computeSiblingBranchDescriptors(nodes, entries),
+    contextSummary: summary ?? computeActiveBranchContextSummary(branch.map((node) => byId.get(node.id)!)),
   };
 }
 
@@ -212,12 +217,20 @@ export function tryBuildColdSessionPage(
   sqlite: ColdSessionPageReader,
   meta: SessionSummaryRow,
   opts?: SessionPageOptions,
+  summary?: SessionContextSummary,
 ): SessionPageResult | undefined {
   if (!opts || (opts.limit === undefined && !opts.tail)) return undefined;
 
-  if (opts.activeBranchOnly && (meta.hasBranches !== false || meta.activeLeafId === null ||
+  if (opts.activeBranchOnly && meta.activeLeafId === null) {
+    const { slice, ...page } = computeSessionPageSlice([], opts);
+    return {
+      ...page, session: { ...summaryRowToSession(meta, slice), entryCount: meta.entryCount },
+      siblingBranches: {}, contextSummary: computeActiveBranchContextSummary([]),
+    };
+  }
+  if (opts.activeBranchOnly && (meta.hasBranches !== false ||
       (meta.activeLeafId !== undefined && sqlite.getLatestSessionEntryId(meta.sessionId) !== meta.activeLeafId))) {
-    return sqlite.getBranchPage(meta, opts);
+    return sqlite.getBranchPage(meta, opts, summary);
   }
 
   const totalEntries = meta.entryCount;
@@ -253,6 +266,21 @@ export function tryBuildColdSessionPage(
     if (pageEntries.length !== expectedCount) return undefined;
   }
 
+  let contextSummary = summary;
+  if (totalEntries === 0 || meta.activeLeafId === null) {
+    contextSummary = computeActiveBranchContextSummary([]);
+  } else if (!contextSummary) {
+    const allEntries = offset === 0 && !hasMore && pageEntries.length === totalEntries
+      ? pageEntries
+      : sqlite.getSessionEntries(meta.sessionId);
+    if (allEntries.length !== totalEntries) return undefined;
+    const atTip = meta.activeLeafId === undefined || meta.activeLeafId === allEntries.at(-1)?.id;
+    const activeEntries = meta.hasBranches === false && atTip
+      ? allEntries
+      : projectActiveBranchEntries(allEntries, meta.activeLeafId);
+    contextSummary = computeActiveBranchContextSummary(activeEntries);
+  }
+
   return {
     session: { ...summaryRowToSession(meta, pageEntries, false), entryCount: totalEntries },
     totalEntries,
@@ -260,6 +288,7 @@ export function tryBuildColdSessionPage(
     limit,
     hasMore,
     ...(opts.activeBranchOnly ? { siblingBranches: {} } : {}),
+    contextSummary,
   };
 }
 
@@ -276,17 +305,22 @@ export function computeSiblingBranchDescriptors(
   return Object.fromEntries(indexSiblingBranches(fullEntries, loadedIds));
 }
 
+export function isActiveLinearTail(full: PersistentChatSession, meta: SessionSummaryRow): boolean {
+  return meta.hasBranches === false && meta.entryCount === full.entries.length &&
+    (full.activeLeafId === undefined || full.activeLeafId === full.entries.at(-1)?.id);
+}
+
 export function buildSessionPageFromFull(
   full: PersistentChatSession,
   opts?: SessionPageOptions,
+  meta?: SessionSummaryRow,
+  summary?: SessionContextSummary,
 ): SessionPageResult {
-  const sourceEntries = opts?.activeBranchOnly
+  const linear = meta && isActiveLinearTail(full, meta);
+  const activeEntries = !linear && (opts?.activeBranchOnly || !summary)
     ? projectActiveBranchEntries(full.entries, full.activeLeafId)
     : full.entries;
-  const page = computeSessionPageSlice(sourceEntries, opts);
-  const siblingBranches = opts?.activeBranchOnly
-    ? computeSiblingBranchDescriptors(full.entries, page.slice)
-    : undefined;
+  const page = computeSessionPageSlice(opts?.activeBranchOnly ? activeEntries : full.entries, opts);
   return {
     session: {
       ...full,
@@ -298,6 +332,9 @@ export function buildSessionPageFromFull(
     offset: page.offset,
     limit: page.limit,
     hasMore: page.hasMore,
-    ...(siblingBranches ? { siblingBranches } : {}),
+    contextSummary: summary ?? computeActiveBranchContextSummary(activeEntries),
+    ...(opts?.activeBranchOnly
+      ? { siblingBranches: linear ? {} : computeSiblingBranchDescriptors(full.entries, page.slice) }
+      : {}),
   };
 }

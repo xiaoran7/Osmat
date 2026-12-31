@@ -24,6 +24,7 @@ import {
 } from './gateway-adapter-resolver.js';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 import { createServerHostToolHandlers } from './production-executors.js';
+import { createServerHookRunner } from './hooks-runner.js';
 import { executeQuickJsWasiCodemode } from './quickjs-runner.js';
 import { discoverMagpieModelsReadOnly, hasSameUrlOrigin, readJsonBody, sendJson } from './routes-v2.js';
 import { normalizeCreateRunInput, type OsmatHubStore } from './store.js';
@@ -175,6 +176,7 @@ export async function handleLiveRunBody(
         streamTurn: options.streamTurnOverride ?? streamWireModelTurn,
         workspace: options.workspace,
         hostHandlers,
+        hookRunner: createServerHookRunner({ workspaceRoot: options.workspace.rootDir }),
         codemodeRunner: (code, cmOpts) =>
           executeQuickJsWasiCodemode(code, {
             ...cmOpts,

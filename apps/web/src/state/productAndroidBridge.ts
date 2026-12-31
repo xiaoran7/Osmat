@@ -4,12 +4,12 @@
  * `android-standalone` feature parity without affecting desktop `server-hub` or `browser-local` flows.
  * Author: Tanner
  */
-import { parseDiscoveredModelsPayload } from '@osmat/plugins';
-import { isHarnessMode, isModelStrengthProfile, isReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
+import { parseDiscoveredModelsPayload } from '@osmat/plugins/model-discovery-pipeline';
+import { isHarnessMode, isModelStrengthProfile, isPermissionPolicy, isReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane, FileCheckpointRecord,
   GatewayModelAdapter, HarnessMode, ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus,
-  NativeTermuxLiveStatus, PersistentChatSession, ProductHostCapabilities, ResolvedHarnessMode,
+  NativeTermuxLiveStatus, PermissionPolicy, PersistentChatSession, ProductHostCapabilities, ResolvedHarnessMode,
   SessionEntryKind, SessionTreeEntry, SkillDocument, TerminalEngineKind, TerminalExecResult,
   TodoChecklistItem, TodoChecklistStatus, WireImageAttachment, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
@@ -95,8 +95,11 @@ export interface AndroidSessionOverlay {
   archived?: boolean;
   groupId?: string | null;
   agentId?: string;
+  assistantId?: string | null;
+  assistantInstruction?: string | null;
   modelId?: string;
   harnessMode?: HarnessMode;
+  permissionPolicy?: PermissionPolicy | null;
   executionPlane?: ExecutionPlane;
   strengthProfile?: ModelStrengthProfile;
   workspacePath?: string;
@@ -538,6 +541,8 @@ export function mapAndroidRecordToSession(
   const metaModelId = typeof meta.modelId === 'string' ? meta.modelId.trim() : '';
   const modelId = rawModelId || metaModelId;
   const rawHarness = isHarnessMode(raw.harnessMode) ? raw.harnessMode : undefined;
+  const rawPerm = isPermissionPolicy(raw.permissionPolicy) ? raw.permissionPolicy : undefined;
+  const permissionPolicy = raw.permissionPolicy === null ? undefined : (rawPerm ?? (isPermissionPolicy(meta.permissionPolicy) ? meta.permissionPolicy : undefined));
   const rawPlane = typeof raw.executionPlane === 'string' && VALID_EXEC_PLANES.has(raw.executionPlane as ExecutionPlane)
     ? (raw.executionPlane as ExecutionPlane) : undefined;
   const rawProfile = isModelStrengthProfile(raw.strengthProfile) ? raw.strengthProfile : undefined;
@@ -572,6 +577,8 @@ export function mapAndroidRecordToSession(
     workspaceLabel: (typeof raw.workspaceLabel === 'string' && raw.workspaceLabel) || (meta.workspaceLabel ?? ''),
     ...(workspacePath ? { workspacePath } : {}),
     ...(agentId ? { agentId } : {}),
+    ...(typeof raw.assistantId === 'string' && raw.assistantId.trim() ? { assistantId: raw.assistantId.trim() } : typeof meta.assistantId === 'string' && meta.assistantId.trim() ? { assistantId: meta.assistantId.trim() } : {}),
+    ...(typeof raw.assistantInstruction === 'string' && raw.assistantInstruction.trim() ? { assistantInstruction: raw.assistantInstruction } : typeof meta.assistantInstruction === 'string' && meta.assistantInstruction.trim() ? { assistantInstruction: meta.assistantInstruction } : {}),
     ...(strengthProfile ? { strengthProfile } : {}),
     ...(activeLeafId !== undefined ? { activeLeafId } : {}),
     ...(typeof raw.parentSessionId === 'string' && raw.parentSessionId ? { parentSessionId: raw.parentSessionId } : {}),
@@ -579,6 +586,7 @@ export function mapAndroidRecordToSession(
     ...(allowedTools && allowedTools.length > 0 ? { allowedTools } : {}),
     modelId,
     harnessMode: rawHarness ?? meta.harnessMode ?? 'auto',
+    ...(permissionPolicy ? { permissionPolicy } : {}),
     effort: isReasoningEffort(raw.effort) ? raw.effort : '',
     executionPlane: rawPlane ?? meta.executionPlane ?? 'phone-direct-api',
     createdAt: toIsoTimestamp(raw.createdAt, createdMs),
@@ -603,6 +611,7 @@ export function syncAndroidSessionOverlay(session: PersistentChatSession): void 
     ...(session.agentId ? { agentId: session.agentId } : {}),
     ...(session.modelId ? { modelId: session.modelId } : {}),
     harnessMode: session.harnessMode,
+    permissionPolicy: session.permissionPolicy ?? null,
     executionPlane: session.executionPlane,
     ...(session.strengthProfile ? { strengthProfile: session.strengthProfile } : {}),
     ...(session.workspacePath !== undefined ? { workspacePath: session.workspacePath } : {}),
@@ -677,6 +686,7 @@ export function buildAndroidConfigUpdatePayload(
     ...(Array.isArray(restPatch.modelProfiles) ? { modelProfiles: restPatch.modelProfiles } : {}),
     ...(typeof restPatch.activeModelProfileId === 'string' ? { activeModelProfileId: restPatch.activeModelProfileId } : {}),
     ...(Array.isArray(restPatch.promptSnippets) ? { promptSnippets: nextLocal.promptSnippets ?? [] } : {}),
+    ...(Array.isArray(restPatch.assistantPersonas) ? { assistantPersonas: nextLocal.assistantPersonas ?? [] } : {}),
   };
   if (clearUpstreamApiKey) {
     payload.clearApiKey = true;

@@ -10,7 +10,7 @@
  */
 import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { deriveBranchPreview, type FileCheckpointRecord, type PersistentChatSession, type SessionTreeEntry, type TodoChecklistItem } from '@osmat/protocol';
+import { deriveBranchPreview, type FileCheckpointRecord, type PersistentChatSession, type SessionContextSummary, type SessionTreeEntry, type TodoChecklistItem } from '@osmat/protocol';
 import { encodeGenerationParamsJson } from './generation-params-helpers.js';
 import {
   isPoisonPillSqliteError,
@@ -43,18 +43,14 @@ import {
 import {
   buildSearchSessionsFtsLikeSql,
   buildSearchSessionsLikeSql,
-  buildSessionSearchPlan,
   createSessionFtsIndexWriter,
-  getFtsPhrases,
-  hasJsonEscapedChars,
-  requiresUnicodeLower,
-  rowToFtsSearchHit,
-  rowToLikeSearchHit,
   SQL_SEARCH_SESSIONS_FTS,
   SQL_SEARCH_SESSIONS_FTS_PHRASES,
   type SessionFtsIndexWriter,
   type SessionSearchHit,
+  type SessionSearchOptions,
 } from './product-sqlite-search.js';
+import { executeSqliteSessionSearch } from './product-sqlite-search-filtered.js';
 import { hasSessionBranches, parseSessionEntryRows, readColdBranchPage, type SessionPageOptions } from './session-page-helpers.js';
 import { clearCleanSqliteClose, closeSqliteWithWalTruncate, runStartupQuickCheckIfNeeded } from './sqlite-quick-check.js';
 
@@ -66,6 +62,7 @@ export {
   SqlitePermanentFlushError,
   tryLoadNodeSqlite,
   type SessionSearchHit,
+  type SessionSearchOptions,
   type SessionSummaryRow,
 };
 
@@ -120,6 +117,7 @@ export class ProductSqliteEngine {
   private stPruneCheckpoints!: SqliteStatementLike;
   private stGetKv!: SqliteStatementLike;
   private stSetKv!: SqliteStatementLike;
+  private stDropPageSummary!: SqliteStatementLike;
 
   // Coalesced async batcher for write-behind durability
   private readonly pendingOps: PendingSqliteOp[] = [];
@@ -182,18 +180,19 @@ export class ProductSqliteEngine {
     this.stUpsertSession = this.db.prepare(`
       INSERT INTO sessions (
         session_id, title, pinned, archived, group_id, workspace_label, workspace_path,
-        agent_id, strength_profile, effort, generation_params_json, model_id, harness_mode, execution_plane,
+        agent_id, assistant_id, assistant_instruction, strength_profile, effort, generation_params_json, model_id, harness_mode, permission_policy, execution_plane,
         created_at, updated_at, parent_session_id, branched_from_entry_id,
         active_leaf_id, allowed_tools_json,
         todos_json, entry_count, last_preview, has_branches
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(session_id) DO UPDATE SET
         title=excluded.title, pinned=excluded.pinned, archived=excluded.archived,
         group_id=excluded.group_id,
         workspace_label=excluded.workspace_label, workspace_path=excluded.workspace_path,
-        agent_id=excluded.agent_id, strength_profile=excluded.strength_profile, effort=excluded.effort,
+        agent_id=excluded.agent_id, assistant_id=excluded.assistant_id, assistant_instruction=excluded.assistant_instruction,
+        strength_profile=excluded.strength_profile, effort=excluded.effort,
         generation_params_json=excluded.generation_params_json,
-        model_id=excluded.model_id, harness_mode=excluded.harness_mode,
+        model_id=excluded.model_id, harness_mode=excluded.harness_mode, permission_policy=excluded.permission_policy,
         execution_plane=excluded.execution_plane, updated_at=excluded.updated_at,
         active_leaf_id=excluded.active_leaf_id, allowed_tools_json=excluded.allowed_tools_json,
         todos_json=excluded.todos_json, entry_count=excluded.entry_count, last_preview=excluded.last_preview,
@@ -262,6 +261,7 @@ export class ProductSqliteEngine {
     `);
     this.stGetKv = this.db.prepare(`SELECT v FROM kv_store WHERE k = ?`);
     this.stSetKv = this.db.prepare(`INSERT OR REPLACE INTO kv_store (k, v) VALUES (?, ?)`);
+    this.stDropPageSummary = this.db.prepare(`DELETE FROM kv_store WHERE k = 'page_context_v1:' || ?`);
   }
 
   private migrateLegacyJsonIfNeeded(maxCheckpoints: number, skipLegacyMigration = false): void {
@@ -353,6 +353,8 @@ export class ProductSqliteEngine {
     this.armFlushTimer(this.debounceMs);
   }
 
+  get hasPendingWrites(): boolean { return this.pendingOps.length > 0; }
+
   flushSync(): void {
     this.clearFlushTimer();
     if (this.closed || this.pendingOps.length === 0) return;
@@ -434,11 +436,14 @@ export class ProductSqliteEngine {
       s.workspaceLabel ?? '.osmat-workspace',
       s.workspacePath ?? null,
       s.agentId ?? 'osmat',
+      typeof s.assistantId === 'string' && s.assistantId.trim() ? s.assistantId.trim() : null,
+      typeof s.assistantInstruction === 'string' && s.assistantInstruction.trim() ? s.assistantInstruction : null,
       s.strengthProfile ?? 'auto',
       s.effort ?? '',
       encodeGenerationParamsJson(s.generationParams),
       s.modelId ?? '',
       s.harnessMode ?? 'auto',
+      s.permissionPolicy ?? null,
       s.executionPlane ?? 'hybrid-auto',
       s.createdAt ?? '',
       s.updatedAt ?? '',
@@ -462,6 +467,7 @@ export class ProductSqliteEngine {
     const preview = deriveBranchPreview(entries, s.activeLeafId);
     if (this.ftsMode !== 'none') this.clearSessionFtsByRowIds(s.sessionId);
     const title = this.runUpsertSession({ ...s, hasBranches: hasSessionBranches(entries) }, todos, entries.length, preview);
+    this.stDropPageSummary.run(s.sessionId);
     this.stDeleteSessionEntries.run(s.sessionId);
     if (this.ftsMode !== 'none') this.upsertSessionTitleFts(s.sessionId, title);
     for (let i = 0; i < entries.length; i += 1) {
@@ -554,9 +560,22 @@ export class ProductSqliteEngine {
     return parseSessionEntryRows(sessionId, rows);
   }
 
-  getBranchPage(meta: SessionSummaryRow, opts: SessionPageOptions) {
+  loadPageSummary(meta: SessionSummaryRow): SessionContextSummary | undefined {
+    const cached = this.getKvJson<{
+      updatedAt: string; entryCount: number; activeLeafId?: string | null; summary: SessionContextSummary;
+    }>(`page_context_v1:${meta.sessionId}`);
+    if (cached?.updatedAt === meta.updatedAt && cached.entryCount === meta.entryCount && cached.activeLeafId === meta.activeLeafId) {
+      return cached.summary;
+    }
+  }
+
+  savePageSummary({ sessionId, updatedAt, entryCount, activeLeafId }: SessionSummaryRow, summary: SessionContextSummary): void {
+    this.setKvJson(`page_context_v1:${sessionId}`, { updatedAt, entryCount, activeLeafId, summary });
+  }
+
+  getBranchPage(meta: SessionSummaryRow, opts: SessionPageOptions, summary?: SessionContextSummary) {
     this.flushBeforeRead();
-    if (!this.closed) return readColdBranchPage(this.db, meta, opts);
+    if (!this.closed) return readColdBranchPage(this.db, meta, opts, summary);
   }
 
   getLatestSessionEntryId(sessionId: string): string | undefined {
@@ -615,6 +634,7 @@ export class ProductSqliteEngine {
     const encodedActiveLeafId = encodeActiveLeafId(stats.activeLeafId);
     const hasBranchesFlag = stats.hasBranches === false ? 0 : 1;
     this.enqueue('appendEntries', () => {
+      this.stDropPageSummary.run(sessionId);
       for (let i = 0; i < rows.length; i += 1) {
         const r = rows[i]!;
         const existingRow = this.ftsMode !== 'none' ? this.stSelectEntryRowId.get(sessionId, r.id) : undefined;
@@ -648,54 +668,38 @@ export class ProductSqliteEngine {
 
   scheduleDeleteSession(sessionId: string): void {
     this.enqueue('deleteSession', () => {
+      this.stDropPageSummary.run(sessionId);
       this.clearSessionFtsByRowIds(sessionId);
       this.stDeleteCheckpointsBySession.run(sessionId);
       this.stDeleteSession.run(sessionId);
     });
   }
 
-  searchSessions(query: string, limit = 20, offset = 0): SessionSearchHit[] {
+  searchSessions(query: string, limit = 20, offset = 0, options?: SessionSearchOptions): SessionSearchHit[] {
     this.flushBeforeRead();
     if (this.closed) return [];
     const clean = query.trim();
     if (!clean) return [];
     const capped = Math.max(1, Math.min(100, Math.trunc(Number.isFinite(limit) ? limit : 20)));
     const safeOffset = Math.max(0, Math.trunc(Number.isFinite(offset) ? offset : 0));
-
-    const plan = buildSessionSearchPlan(clean, this.ftsMode !== 'none');
-    const needsUnicodeLower = this.hasUnicodeLower && requiresUnicodeLower(clean);
-
-    if (plan.mode === 'fts') {
-      try {
-        const phrases = getFtsPhrases(clean);
-        const rows = phrases.length
-          ? this.stSearchFtsPhrases.all(plan.ftsQuery, JSON.stringify(phrases), capped, safeOffset)
-          : this.stSearchFts.all(plan.ftsQuery, capped, safeOffset);
-        return rows.map(row => rowToFtsSearchHit(row, clean));
-      } catch { /* fallback to LIKE */ }
-    } else if (plan.mode === 'fts-like') {
-      try {
-        const ftsLikeStmt = needsUnicodeLower
-          ? this.stSearchFtsLikeUnicode
-          : hasJsonEscapedChars(clean)
-            ? this.stSearchFtsLikeExact
-            : this.stSearchFtsLike;
-        const rows = ftsLikeStmt.all(
-          plan.ftsQuery,
-          plan.likePattern,
-          plan.likePattern,
-          plan.likePattern,
-          capped,
-          safeOffset,
-        );
-        return rows.map((r) => rowToLikeSearchHit(r, clean));
-      } catch { /* fallback to LIKE */ }
-    }
-
-    const likeStmt = needsUnicodeLower ? this.stSearchLikeUnicode : this.stSearchLike;
-    return likeStmt
-      .all(plan.likePattern, plan.likePattern, plan.likePattern, capped, safeOffset)
-      .map((r) => rowToLikeSearchHit(r, clean));
+    return executeSqliteSessionSearch(
+      {
+        db: this.db,
+        ftsEnabled: this.ftsMode !== 'none',
+        hasUnicodeLower: this.hasUnicodeLower,
+        stSearchFts: this.stSearchFts,
+        stSearchFtsPhrases: this.stSearchFtsPhrases,
+        stSearchFtsLike: this.stSearchFtsLike,
+        stSearchFtsLikeExact: this.stSearchFtsLikeExact,
+        stSearchFtsLikeUnicode: this.stSearchFtsLikeUnicode,
+        stSearchLike: this.stSearchLike,
+        stSearchLikeUnicode: this.stSearchLikeUnicode,
+      },
+      clean,
+      capped,
+      safeOffset,
+      options,
+    );
   }
 
   scheduleAddCheckpoint(cp: FileCheckpointRecord, maxCheckpoints: number): void {

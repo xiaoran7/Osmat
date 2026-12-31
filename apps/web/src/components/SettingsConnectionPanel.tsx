@@ -515,7 +515,7 @@ export function SettingsConnectionPanel({
   const gatewayHost = formatHostSummary(store.gatewayBaseUrl);
 
   return (
-    <div ref={containerRef} className="settings-pane-stack">
+    <div ref={containerRef} tabIndex={-1} className="settings-pane-stack">
       <SettingsSection title={isEn ? 'Connection Health' : '服务连接状态'}>
         <div className="settings-inline-pad">
           <div className="settings-status-banner">

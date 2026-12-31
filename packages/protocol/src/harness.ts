@@ -1,6 +1,6 @@
 import type { ExecutionPlane, ModelCapabilityTier, ReasoningEffort } from './model.js';
 import type { RunErrorCode } from './run-error.js';
-import type { WireDocumentAttachment, WireImageAttachment, WireThinkingBlock, WireToolCall } from './m1.js';
+import type { WireDocumentAttachment, WireImageAttachment, WireThinkingBlock, WireTokenUsage, WireToolCall } from './m1.js';
 
 /**
  * Adaptive Harness modes uniting Pi's Sovereign Minimalism with OMO's Heavy Guardrails & DAG.
@@ -174,4 +174,8 @@ export interface SessionTreeEntry {
   dagSnapshot?: DagNodeState[];
   receiptCheck?: ClaimReceiptCheck;
   tokenEstimate?: number;
+  /** Optional provider-reported token usage persisted on assistant entries (e.g. compare cards). */
+  usage?: WireTokenUsage;
+  /** Optional time-to-first-token in milliseconds persisted on assistant entries. */
+  ttftMs?: number;
 }

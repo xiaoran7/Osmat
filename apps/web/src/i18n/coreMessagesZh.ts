@@ -76,6 +76,7 @@ export const CORE_MESSAGES_ZH = {
     rate_limit: { label: '频率或额度受限', hint: '当前模型触发限流或额度不足，请稍后重试或切换模型。' },
     timeout_network: { label: '网络或请求超时', hint: '连接上游服务失败或响应中断，请检查网络后重试。' },
     context_limit: { label: '上下文长度超限', hint: '当前对话内容过长，请精简输入或开启新对话后重试。' },
+    payload_too_large: { label: '请求体过大', hint: '当前消息与附件合计超过 32 MiB 上限，请移除部分附件或精简内容后重试。' },
     unknown: { label: '执行失败', hint: '本次执行未能完成，可直接重试。' },
   },
   cardFilesTitle: '项目文件',

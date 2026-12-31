@@ -221,6 +221,37 @@ describe('GET /v1/sessions/:id paginated bounds, ETag/304, gzip & DELETE evictio
     expect(getPageSpy).toHaveBeenCalledTimes(4);
   });
 
+  it('serves oversized histories without caching them or evicting small pages', () => {
+    const cache = new JsonResponseCache(16, 128);
+    const req = { headers: {} } as IncomingMessage;
+    const end = vi.fn();
+    const res = { getHeader: () => undefined, writeHead: () => res, end } as unknown as ServerResponse;
+    const small = vi.fn(() => ({ id: 'page' }));
+    const large = vi.fn(() => ({ content: '文'.repeat(100) }));
+    for (let pass = 0; pass < 2; pass += 1) {
+      cache.send(req, res, 'page', 'v1', small);
+      cache.send(req, res, 'full', 'v1', large);
+    }
+    expect(small).toHaveBeenCalledTimes(1);
+    expect(large).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(end.mock.lastCall![0].toString())).toEqual({ content: '文'.repeat(100) });
+  });
+
+  it('serves gzip even when only the raw response fits in the cache', () => {
+    const payload = { content: 'x'.repeat(3000) };
+    const budget = Buffer.byteLength(JSON.stringify(payload));
+    const cache = new JsonResponseCache(4, budget);
+    const req = { headers: { 'accept-encoding': 'gzip' } } as IncomingMessage;
+    const end = vi.fn();
+    const res = { getHeader: () => undefined, writeHead: () => res, end } as unknown as ServerResponse;
+    const build = vi.fn(() => payload);
+    cache.send(req, res, 'full', 'v1', build);
+    cache.send(req, res, 'full', 'v1', build);
+    expect(build).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(gunzipSync(end.mock.lastCall![0]).toString())).toEqual(payload);
+    expect((cache as unknown as { totalBytes: number }).totalBytes).toBe(budget);
+  });
+
   it('JsonResponseCache.deletePrefix removes only matching keys', () => {
     const cache = new JsonResponseCache(16);
     const sendOnce = (key: string, etag: string, build: () => unknown) => {

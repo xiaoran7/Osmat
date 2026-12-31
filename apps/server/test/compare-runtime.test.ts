@@ -402,6 +402,49 @@ describe('POST /v1/runs/compare multiplexed SSE & persistence', () => {
     }
   });
 
+  it('persists optional usage and ttftMs on completed compare assistant entries', async () => {
+    const { hubUrl, srv } = await startTempHubServer();
+    const { baseUrl } = await startMockWireServer((model, _req, res) => {
+      if (model === 'model-with-usage') {
+        writeOpenAiSse(res, model, ['Hello ', 'from usage model'], { prompt_tokens: 120, completion_tokens: 45 });
+        return;
+      }
+      writeOpenAiSse(res, model, ['Hello from unreported model']);
+    });
+
+    srv.productStore.updateSettings({
+      upstreamBaseUrl: baseUrl,
+      upstreamApiKey: 'test-key',
+    });
+
+    const session = srv.productStore.createSession({ title: 'Compare Persisted Telemetry' });
+    const res = await fetch(`${hubUrl}/v1/runs/compare`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        sessionId: session.sessionId,
+        prompt: 'Persist usage and ttft',
+        modelIds: ['model-with-usage', 'model-no-usage'],
+      }),
+    });
+
+    expect(res.status).toBe(200);
+    const events = parseSseEvents(await res.text());
+    const withUsageDone = events.find((e) => e.type === 'compare_target_done' && e.modelId === 'model-with-usage');
+    expect(withUsageDone?.ok).toBe(true);
+
+    const updated = srv.productStore.getSession(session.sessionId)!;
+    const assistants = updated.entries.filter((e) => e.kind === 'assistant');
+    const withUsageEntry = assistants.find((e) => e.modelId === 'model-with-usage');
+    const noUsageEntry = assistants.find((e) => e.modelId === 'model-no-usage');
+
+    expect(withUsageEntry?.usage).toMatchObject({ inputTokens: 120, outputTokens: 45 });
+    expect(typeof withUsageEntry?.ttftMs).toBe('number');
+    expect((withUsageEntry?.ttftMs ?? 0) > 0).toBe(true);
+    expect(noUsageEntry?.usage).toBeUndefined();
+    expect(typeof noUsageEntry?.ttftMs).toBe('number');
+  });
+
   it('isolates concurrent compare targets in ephemeral prompt caches without polluting productStore.promptCache or follow-up previews', async () => {
     const capturedTurns: WireTurnRequest[] = [];
     const { hubUrl, srv } = await startTempHubServer({

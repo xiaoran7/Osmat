@@ -15,9 +15,7 @@ import '../styles/sidechat.css';
 
 type Message = { role: 'user' | 'assistant'; content: string };
 
-export function supportsSidechat(mode: OsmatProductStore['connectionMode']) {
-  return mode === 'server-hub' || mode === 'android-standalone';
-}
+export { supportsSidechat } from './LazyStageSlot';
 
 function recentText(store: OsmatProductStore, remote?: AgentHubGlobalStore) {
   const entries = remote?.activeSession
@@ -29,8 +27,8 @@ function recentText(store: OsmatProductStore, remote?: AgentHubGlobalStore) {
   }).join('\n');
 }
 
-export function Sidechat({ host, store, remote, isEn }: {
-  host: HTMLDivElement | null; store: OsmatProductStore; remote?: AgentHubGlobalStore; isEn: boolean;
+export function Sidechat({ host, store, remote, isEn, isMobile = false }: {
+  host: HTMLDivElement | null; store: OsmatProductStore; remote?: AgentHubGlobalStore; isEn: boolean; isMobile?: boolean;
 }) {
   const log = useRef<HTMLDivElement>(null);
   const request = useRef<AbortController | null>(null);
@@ -39,7 +37,8 @@ export function Sidechat({ host, store, remote, isEn }: {
   const [quote, setQuote] = useState('');
   const [pending, setPending] = useState('');
   const [error, setError] = useState('');
-  const imeGuard = useImeCompositionGuard({ scopeKey: Boolean(host) });
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const imeGuard = useImeCompositionGuard({ scopeKey: host ? 'open' : 'closed' });
   useEffect(() => () => request.current?.abort(), []);
   const { showScrollToBottom, scrollToBottom } = useSidechatScrollStage({
     logRef: log,
@@ -47,9 +46,13 @@ export function Sidechat({ host, store, remote, isEn }: {
     hasContent: history.length > 0 || Boolean(pending) || Boolean(error),
     contentVersion: `${history.length}:${pending}:${error}`,
   });
+  useEffect(() => {
+    if (host && canAutoFocusInput()) textareaRef.current?.focus({ preventScroll: true });
+  }, [host]);
   if (!host) return null;
 
   const send = async () => {
+    imeGuard.reset();
     const question = draft.trim();
     if (!question || request.current) return;
     const controller = new AbortController();
@@ -113,14 +116,14 @@ export function Sidechat({ host, store, remote, isEn }: {
             onClick={() => { setHistory([]); setQuote(''); setError(''); }}><IconTrash size={17} /></button>}
         </div>
         <form onSubmit={event => { event.preventDefault(); void send(); }}>
-          <textarea rows={2} maxLength={4000} value={draft} readOnly={Boolean(pending)}
+          <textarea ref={textareaRef} rows={2} maxLength={4000} value={draft} readOnly={Boolean(pending)}
             aria-label={isEn ? 'Side question' : '侧聊问题'} placeholder={isEn ? 'Ask here…' : '输入问题…'}
             {...imeGuard.inputProps}
             onChange={event => setDraft(event.target.value)}
             onKeyDown={event => {
               if (imeGuard.isComposingKeyEvent(event)) return;
               const modKey = event.ctrlKey || event.metaKey;
-              if (!canAutoFocusInput() && !modKey) return;
+              if ((isMobile || !canAutoFocusInput()) && !modKey) return;
               if (event.key === 'Enter' && !event.shiftKey && !event.altKey) {
                 event.preventDefault();
                 if (event.repeat) return;

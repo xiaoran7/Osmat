@@ -526,7 +526,7 @@ export function SettingsNotificationsPanel({
     : (isEn ? 'Notify when a reply finishes while the window is in the background' : '窗口切至后台期间，任务完成时立即提醒');
 
   return (
-    <div ref={containerRef} className="settings-pane-stack">
+    <div ref={containerRef} tabIndex={-1} className="settings-pane-stack">
       <SettingsSection title={inTauriDesktop ? (isEn ? 'Desktop Alerts' : '桌面提醒') : t.secNotifications}>
         <SettingsSwitchRow
           icon={<IconBell size={15} />}

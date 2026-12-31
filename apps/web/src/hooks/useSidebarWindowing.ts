@@ -38,21 +38,27 @@ export interface ComputeSidebarWindowParams {
   pinnedIndex?: number;
 }
 
-export function computeSidebarWindowRange(params: ComputeSidebarWindowParams): SidebarWindowRange {
-  const {
-    itemKeys,
-    heights,
-    scrollTop,
-    viewportHeight,
-    threshold = SIDEBAR_WINDOW_THRESHOLD,
-    overscan = SIDEBAR_WINDOW_OVERSCAN,
-    defaultRowHeight = SIDEBAR_DEFAULT_ROW_HEIGHT,
-    gap = SIDEBAR_ROW_GAP,
-    pinnedIndex = -1,
-  } = params;
-
+function buildRowOffsets({
+  itemKeys, heights, threshold = SIDEBAR_WINDOW_THRESHOLD,
+  defaultRowHeight = SIDEBAR_DEFAULT_ROW_HEIGHT, gap = SIDEBAR_ROW_GAP,
+}: Omit<ComputeSidebarWindowParams, 'scrollTop' | 'viewportHeight'>) {
   const count = itemKeys.length;
-  if (count <= threshold) {
+  if (count <= threshold) return null;
+  const offsets = new Float64Array(count + 1);
+  for (let index = 0; index < count; index += 1) {
+    const height = heights.get(itemKeys[index]!) ?? defaultRowHeight;
+    offsets[index + 1] = offsets[index]! + height + (index < count - 1 ? gap : 0);
+  }
+  return offsets;
+}
+
+export function computeSidebarWindowRange(
+  params: ComputeSidebarWindowParams,
+  offsets = buildRowOffsets(params),
+): SidebarWindowRange {
+  const { itemKeys, scrollTop, viewportHeight, overscan = SIDEBAR_WINDOW_OVERSCAN, pinnedIndex = -1 } = params;
+  const count = itemKeys.length;
+  if (!offsets) {
     return {
       windowed: false,
       startIndex: 0,
@@ -71,11 +77,6 @@ export function computeSidebarWindowRange(params: ComputeSidebarWindowParams): S
   const clampedScrollTop = Math.max(0, scrollTop);
   const viewportBottom = clampedScrollTop + effectiveViewport;
 
-  const offsets = new Float64Array(count + 1);
-  for (let i = 0; i < count; i += 1) {
-    const h = heights.get(itemKeys[i]!) ?? defaultRowHeight;
-    offsets[i + 1] = offsets[i]! + h + (i < count - 1 ? gap : 0);
-  }
   const totalHeight = offsets[count]!;
 
   // Binary search for first row whose bottom >= clampedScrollTop
@@ -338,22 +339,13 @@ export function useSidebarWindowing(params: UseSidebarWindowingParams): UseSideb
     }
   }, [defaultRowHeight, gap, scheduleMeasureBump, scrollContainerRef]);
 
-  const range = useMemo(
-    () =>
-      computeSidebarWindowRange({
-        itemKeys,
-        heights: heightCacheRef.current,
-        scrollTop,
-        viewportHeight,
-        threshold,
-        overscan,
-        defaultRowHeight,
-        gap,
-        pinnedIndex,
-      }),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [itemKeys, scrollTop, viewportHeight, threshold, overscan, defaultRowHeight, gap, pinnedIndex, measureVersion],
+  const offsets = useMemo(
+    () => buildRowOffsets({ itemKeys, heights: heightCacheRef.current, threshold, defaultRowHeight, gap }),
+    [itemKeys, threshold, defaultRowHeight, gap, measureVersion],
   );
+  const range = computeSidebarWindowRange({
+    itemKeys, heights: heightCacheRef.current, scrollTop, viewportHeight, overscan, pinnedIndex,
+  }, offsets);
 
   return { ...range, measureRowRef };
 }

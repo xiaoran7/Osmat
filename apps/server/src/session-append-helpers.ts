@@ -158,12 +158,18 @@ export function applyIncomingEntriesToSession(
 export function applySessionAppendMutation(
   existing: PersistentChatSession,
   meta: SessionSummaryRow,
-  indexById: Map<string, number>,
+  indexes: Map<string, Map<string, number>>,
   incomingEntries: readonly SessionTreeEntry[],
   todos: readonly TodoChecklistItem[] | undefined,
   preserveActiveLeaf: boolean,
   now: string,
 ): Array<{ seq: number; entry: SessionTreeEntry }> {
+  let indexById = indexes.get(existing.sessionId);
+  if (!indexById) {
+    indexById = new Map();
+    for (let index = 0; index < existing.entries.length; index += 1) indexById.set(existing.entries[index]!.id, index);
+    indexes.set(existing.sessionId, indexById);
+  }
   const useFastPath = canUseActiveLeafAppendFastPath({
     existingEntries: existing.entries,
     existingActiveLeafId: existing.activeLeafId,

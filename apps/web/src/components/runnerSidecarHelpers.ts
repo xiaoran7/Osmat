@@ -252,7 +252,7 @@ export interface AutoBindRunnerDeps {
   pushToast: (message: string) => void;
 }
 
-export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<void> {
+export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<boolean> {
   const {
     inTauri,
     currentStatus,
@@ -272,16 +272,16 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
       if (started.data.status) setStatus(started.data.status);
       if (!started.data.ok || !started.data.status.running) {
         pushToast(started.data.message || started.data.error || m.ahRunnerStartFailed);
-        return;
+        return false;
       }
     } else if (started && !started.ok && !('status' in started)) {
       pushToast(m.ahRunnerStartErrToast(started.error || m.ahRunnerDesktopCallErr));
-      return;
+      return false;
     } else {
       if (started?.status) setStatus(started.status);
       if (!started || !started.ok || !started.status.running) {
         pushToast(started?.message || started?.error || m.ahRunnerStartFailed);
-        return;
+        return false;
       }
     }
   }
@@ -302,4 +302,5 @@ export async function executeAutoBindRunner(deps: AutoBindRunnerDeps): Promise<v
           : m.ahRunnerBoundToast
         : m.ahRunnerBindHttpFailed(data.statusCode)),
   );
+  return data.ok;
 }

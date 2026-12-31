@@ -98,10 +98,8 @@ import {
   MESSAGES,
   type OsmatLocale,
 } from '../src/i18n/messages';
-import {
-  STORE_TOAST_MESSAGES_EN,
-  STORE_TOAST_MESSAGES_ZH,
-} from '../src/i18n/storeToastMessages';
+import { STORE_TOAST_MESSAGES_EN } from '../src/i18n/storeToastMessagesEn';
+import { STORE_TOAST_MESSAGES_ZH } from '../src/i18n/storeToastMessagesZh';
 import type { RemoteRunnerInfo, RemoteUsageDigest } from '../src/lib/agenthubRemoteClient';
 import { formatMagpieMcpTestOutput } from '../src/lib/magpieStageHelpers';
 import type { DovetPluginStore } from '../src/state/useDovetPluginStore';

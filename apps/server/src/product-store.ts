@@ -2,7 +2,7 @@
  * Osmat v2.5.0 High-Performance Persistent Product State Store (`ProductStore`).
  * - Backed by embedded native `node:sqlite` (WAL + mmap + FTS5 + Prepared Statements) when `dataDir` is set
  *   with transparent fallback to debounced atomic JSON persistence for memory-only / legacy runtimes
- * - Hot-session LRU cache (16 active sessions) + lazy on-demand entry loading & separated checkpoint blobs
+ * - Hot-session LRU cache (32 active sessions) + lazy on-demand entry loading & separated checkpoint blobs
  * - O(1) incremental entry appends (`appendSessionEntriesFast`) & zero-copy summary projections (`listSessionSummaries`)
  * - Monotonic `revision` counter powering zero-serialization ETag/304 & response caching
  * Author: Tanner
@@ -14,7 +14,7 @@ import { deriveBranchPreview, hasTodoWriteEntries, resolveBranchTodos, truncateS
 import type {
   DeclarativeMemoryState, FileCheckpointRecord,
   MemoryMutationResult, MemoryTargetFile, PersistentChatSession, RunStreamSseEvent,
-  SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
+  SessionContextSummary, SessionTreeEntry, SkillCategory, SkillDocument, TodoChecklistItem, ToolApprovalDecision, WireUserMessage,
 } from '@osmat/protocol';
 import { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
 import {
@@ -31,13 +31,13 @@ import { ProductRunRegistry } from './product-run-registry.js';
 import type { SteerRunConfig } from './steer-config.js';
 import {
   ProductSqliteEngine, tryLoadNodeSqlite,
-  type SessionSearchHit, type SessionSummaryRow,
+  type SessionSearchHit, type SessionSearchOptions, type SessionSummaryRow,
 } from './product-sqlite.js';
 import {
   applyOriginSafeSettingsPatch, applySessionMetaPatch, assertValidPatchActiveLeafId, buildBranchedSessionInput, buildDefaultProductSettings, buildNewSessionRecord,
   cloneSession, formatSessionExportMarkdown, loadSqliteBootSnapshot,
   maskSecretKey, mergeSeedSkills, normalizeProductSettings, pruneSessionCheckpoints, searchHotSessionsInMemory, sessionToSummaryRow,
-  stripCheckpointBlobs, summaryRowToSession, syncBranchTodosToSessionAndMeta, toPublicProductSettings,
+  sortedSessionMeta, stripCheckpointBlobs, summaryRowToSession, syncBranchTodosToSessionAndMeta, toPublicProductSettings,
   type ActiveRunController, type ActiveRunSummary, type CreateSessionInput, type PendingRunApprovalState, type SessionRunSettings,
   type PersistentChatSessionSummary, type ProductSettings, type ProductStoreOptions,
   type PublicProductSettings, type UpdateSessionPatch,
@@ -48,9 +48,9 @@ import {
   type PersistedCheckpointRecord,
 } from './product-store-io.js';
 import { DiskSkillSynchronizer, computeEnabledSkillsDigest, type SkillPromptCacheOptions } from './skill-sync.js';
-import { applySessionAppendMutation } from './session-append-helpers.js';
+import { applySessionAppendMutation, deriveIncrementalAppendPreview } from './session-append-helpers.js';
 import {
-  buildSessionPageFromFull, hasSessionBranches, tryBuildColdSessionPage,
+  buildSessionPageFromFull, hasSessionBranches, isActiveLinearTail, tryBuildColdSessionPage,
   type SessionPageOptions, type SessionPageResult,
 } from './session-page-helpers.js';
 import type { NodeWorkspaceOperations } from './workspace-ops.js';
@@ -64,6 +64,7 @@ export type {
 
 const MAX_CHECKPOINTS = 100;
 const MAX_HOT_SESSIONS = 32;
+const HOT_SESSION_IDLE_MS = 60_000;
 
 export class ProductStore {
   readonly dataDir: string | null;
@@ -79,6 +80,8 @@ export class ProductStore {
   private sqlite: ProductSqliteEngine | null = null;
   private readonly sessionMeta = new Map<string, SessionSummaryRow>();
   private readonly hotSessions = new Map<string, PersistentChatSession>();
+  private readonly idleTimers = new Map<string, NodeJS.Timeout>();
+  private readonly pageSummaries = new Map<string, SessionContextSummary>();
   private readonly sessionEntryIndex = new Map<string, Map<string, number>>();
   private readonly sessionEpochs = new Map<string, number>();
   private readonly sessionRevisions = new Map<string, number>();
@@ -138,7 +141,6 @@ export class ProductStore {
         };
         this.sessionMeta.set(s.sessionId, sessionToSummaryRow(normalized));
         this.hotSessions.set(s.sessionId, normalized);
-        this.buildEntryIndex(s.sessionId, normalized.entries);
       }
       for (const rec of loadPersistedCheckpoints(this.dataDir, MAX_CHECKPOINTS)) {
         const meta = stripCheckpointBlobs(rec);
@@ -221,7 +223,11 @@ export class ProductStore {
   isSqliteEnabled(): boolean { return this.sqlite !== null; }
   private bumpRevision(): void { this.revision += 1; }
   getSessionRevision(id: string): number | undefined { const c = id.trim(); return this.sessionMeta.has(c) ? (this.sessionRevisions.get(c) ?? 1) : undefined; }
-  private bumpSessionRevision(id: string): void { const c = id.trim(); this.bumpRevision(); this.sessionRevisions.set(c, this.revision); }
+  private bumpSessionRevision(id: string): void {
+    this.bumpRevision();
+    this.sessionRevisions.set(id, this.revision);
+    this.pageSummaries.delete(id);
+  }
 
   getSessionEpoch(sessionId: string): number {
     return this.sessionEpochs.get(sessionId.trim()) ?? 0;
@@ -254,22 +260,28 @@ export class ProductStore {
     return [...(meta.allowedTools ?? [])];
   }
 
-  private buildEntryIndex(sessionId: string, entries: readonly SessionTreeEntry[]): Map<string, number> {
-    const idxMap = new Map<string, number>();
-    for (let i = 0; i < entries.length; i += 1) idxMap.set(entries[i]!.id, i);
-    this.sessionEntryIndex.set(sessionId, idxMap);
-    return idxMap;
+  private evictHotSession(id: string): void {
+    clearTimeout(this.idleTimers.get(id));
+    this.idleTimers.delete(id);
+    this.hotSessions.delete(id);
+    this.sessionEntryIndex.delete(id);
+    this.pageSummaries.delete(id);
   }
 
   private touchHotSession(session: PersistentChatSession): void {
-    this.hotSessions.delete(session.sessionId);
-    this.hotSessions.set(session.sessionId, session);
-    if (this.sqlite && this.hotSessions.size > MAX_HOT_SESSIONS) {
-      const oldest = this.hotSessions.keys().next().value;
-      if (oldest !== undefined && oldest !== session.sessionId) {
-        this.hotSessions.delete(oldest);
-        this.sessionEntryIndex.delete(oldest);
-      }
+    const id = session.sessionId;
+    this.hotSessions.delete(id);
+    this.hotSessions.set(id, session);
+    if (!this.sqlite) return;
+    if (this.hotSessions.size > MAX_HOT_SESSIONS) this.evictHotSession(this.hotSessions.keys().next().value!);
+    const timer = this.idleTimers.get(id);
+    if (timer) timer.refresh();
+    else {
+      const expiry = setTimeout(() => {
+        if (this.sqlite?.hasPendingWrites || this.getActiveRun(id)) expiry.refresh();
+        else this.evictHotSession(id);
+      }, HOT_SESSION_IDLE_MS);
+      this.idleTimers.set(id, expiry.unref());
     }
   }
 
@@ -283,9 +295,10 @@ export class ProductStore {
     if (!meta || !this.sqlite) return undefined;
     const entries = this.sqlite.getSessionEntries(cleanId);
     const full = summaryRowToSession(meta, entries, false);
-    meta.lastPreview = deriveBranchPreview(full.entries, full.activeLeafId);
+    meta.lastPreview = isActiveLinearTail(full, meta)
+      ? deriveIncrementalAppendPreview('', entries)
+      : deriveBranchPreview(entries, full.activeLeafId);
     this.touchHotSession(full);
-    this.buildEntryIndex(cleanId, full.entries);
     return full;
   }
 
@@ -327,25 +340,15 @@ export class ProductStore {
     this.skillSync.persist(this.skillsRegistry, (list) => this.commitSkillList(list, options));
   }
 
-  /** Fast O(S log S) zero-entry projection for sidebar & bootstrap (zero entry deep-clones or disk reads). */
-  listSessionSummaries(includeArchived = false): PersistentChatSessionSummary[] {
-    const out: SessionSummaryRow[] = [];
-    for (const meta of this.sessionMeta.values()) {
-      if (includeArchived || !meta.archived) out.push(meta);
-    }
-    out.sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
-    return out.map((m) => summaryRowToSession(m, [], true));
+  listSessionSummaries(includeArchived = false, limit?: number): PersistentChatSessionSummary[] {
+    const rows = sortedSessionMeta(this.sessionMeta.values(), includeArchived);
+    return (limit === undefined ? rows : rows.slice(0, limit)).map((meta) => summaryRowToSession(meta, [], true));
   }
 
   listSessions(includeArchived = false): PersistentChatSession[] {
-    const out: SessionSummaryRow[] = [];
-    for (const meta of this.sessionMeta.values()) {
-      if (includeArchived || !meta.archived) out.push(meta);
-    }
-    out.sort((a, b) => (a.pinned !== b.pinned ? (a.pinned ? -1 : 1) : b.updatedAt > a.updatedAt ? 1 : b.updatedAt < a.updatedAt ? -1 : 0));
-    return out.map((m) => {
-      const full = this.getOrLoadSessionRef(m.sessionId);
-      return full ? cloneSession(full) : summaryRowToSession(m, [], false);
+    return sortedSessionMeta(this.sessionMeta.values(), includeArchived).map((meta) => {
+      const full = this.getOrLoadSessionRef(meta.sessionId);
+      return full ? cloneSession(full) : summaryRowToSession(meta, [], false);
     });
   }
 
@@ -359,21 +362,28 @@ export class ProductStore {
     const cleanId = id.trim();
     const meta = this.sessionMeta.get(cleanId);
     if (!meta) return undefined;
-    if (this.sqlite && !this.hotSessions.has(cleanId) && (opts?.limit !== undefined || opts?.tail)) {
-      const fastPage = tryBuildColdSessionPage(this.sqlite, meta, opts);
-      if (fastPage) return fastPage;
+    const cold = !this.hotSessions.has(cleanId) && (opts?.limit !== undefined || opts?.tail) ? this.sqlite : null;
+    const cached = cold ? cold.loadPageSummary(meta) : this.pageSummaries.get(cleanId);
+    let page = cold ? tryBuildColdSessionPage(cold, meta, opts, cached) : undefined;
+    if (!page) {
+      const full = this.getOrLoadSessionRef(cleanId);
+      if (!full) return undefined;
+      if (full.entries.length !== meta.entryCount) return buildSessionPageFromFull(full, opts);
+      page = buildSessionPageFromFull(full, opts, meta, cached && { ...cached });
     }
-    const full = this.getOrLoadSessionRef(cleanId);
-    if (!full) return undefined;
-    return buildSessionPageFromFull(full, opts);
+    if (!cached && page.contextSummary && page.session.entries.length < meta.entryCount) {
+      if (!cold) this.pageSummaries.set(cleanId, { ...page.contextSummary });
+      this.sqlite?.savePageSummary(meta, page.contextSummary);
+    }
+    return page;
   }
 
   /** Sub-millisecond cross-session full-text search via SQLite FTS5 unicode61 index (with safe LIKE and in-memory fallback). */
-  searchSessions(query: string, limit = 20, offset = 0): SessionSearchHit[] {
+  searchSessions(query: string, limit = 20, offset = 0, options?: SessionSearchOptions): SessionSearchHit[] {
     const clean = query.trim();
     if (!clean) return [];
-    if (this.sqlite) return this.sqlite.searchSessions(clean, limit, offset);
-    return searchHotSessionsInMemory(this.hotSessions.values(), clean, limit, offset);
+    if (this.sqlite) return this.sqlite.searchSessions(clean, limit, offset, options);
+    return searchHotSessionsInMemory(this.hotSessions.values(), clean, limit, offset, options);
   }
 
   /** Zero-copy scalar accessor for hot paths that only inspect session workspace/metadata. */
@@ -385,8 +395,8 @@ export class ProductStore {
   getSessionRunSettings(id: string): SessionRunSettings | null {
     const meta = this.sessionMeta.get(id.trim());
     if (!meta) return null;
-    const { modelId, workspacePath, agentId, strengthProfile, effort, generationParams, harnessMode, executionPlane } = meta;
-    return { modelId, workspacePath, agentId, strengthProfile, effort, ...(generationParams ? { generationParams } : {}), harnessMode, executionPlane };
+    const { modelId, workspacePath, agentId, strengthProfile, effort, generationParams, harnessMode, permissionPolicy, executionPlane } = meta;
+    return { modelId, workspacePath, agentId, strengthProfile, effort, ...(generationParams ? { generationParams } : {}), harnessMode, ...(permissionPolicy ? { permissionPolicy } : {}), executionPlane };
   }
 
   /** Undefined for an unknown conversation; never loads its entries. */
@@ -412,8 +422,8 @@ export class ProductStore {
     }
     this.sessionMeta.set(session.sessionId, sessionToSummaryRow(session));
     this.touchHotSession(session);
-    this.buildEntryIndex(session.sessionId, session.entries);
-    this.bumpRevision(); this.sessionRevisions.set(session.sessionId, this.revision);
+    this.sessionEntryIndex.delete(session.sessionId);
+    this.bumpSessionRevision(session.sessionId);
     if (this.sqlite) this.sqlite.scheduleCreateSession(session);
     else this.writer?.markSessionDirty(session.sessionId);
     return cloneSession(session);
@@ -475,11 +485,8 @@ export class ProductStore {
     const meta = this.sessionMeta.get(cleanId);
     if (!existing || !meta) return false;
 
-    let indexById = this.sessionEntryIndex.get(cleanId);
-    if (!indexById) indexById = this.buildEntryIndex(cleanId, existing.entries);
-
     const now = new Date().toISOString();
-    const deltaRows = applySessionAppendMutation(existing, meta, indexById, incomingEntries, todos, preserveActiveLeaf, now);
+    const deltaRows = applySessionAppendMutation(existing, meta, this.sessionEntryIndex, incomingEntries, todos, preserveActiveLeaf, now);
     this.bumpSessionRevision(cleanId);
 
     if (this.sqlite) {
@@ -537,7 +544,7 @@ export class ProductStore {
       delete meta.activeLeafId;
     }
     if (hadTodoWrites) syncBranchTodosToSessionAndMeta(existing, meta, []);
-    this.buildEntryIndex(cleanId, existing.entries);
+    this.sessionEntryIndex.delete(cleanId);
     const now = new Date().toISOString();
     existing.updatedAt = now;
     meta.updatedAt = now;
@@ -557,8 +564,7 @@ export class ProductStore {
     this.runRegistry.abortSessionRun(cleanId);
     const deleted = this.sessionMeta.delete(cleanId);
     if (deleted) {
-      this.hotSessions.delete(cleanId);
-      this.sessionEntryIndex.delete(cleanId);
+      this.evictHotSession(cleanId);
       this.sessionEpochs.delete(cleanId);
       this.sessionRevisions.delete(cleanId);
       const onRemoved = !this.sqlite ? (cpId: string) => this.writer?.markCheckpointDeleted(cpId) : undefined;
@@ -696,6 +702,10 @@ export class ProductStore {
       ...(this.settings.sessionGroups ? { sessionGroups: this.settings.sessionGroups.map((group) => ({ ...group })) } : {}),
       ...(this.settings.modelProfiles ? { modelProfiles: this.settings.modelProfiles.map((p) => ({ ...p })) } : {}),
       ...(this.settings.promptSnippets ? { promptSnippets: this.settings.promptSnippets.map((s) => ({ ...s, agentIds: [...s.agentIds] })) } : {}),
+      ...(this.settings.webSearch ? { webSearch: { ...this.settings.webSearch } } : {}),
+      ...(this.settings.assistantPersonas ? { assistantPersonas: this.settings.assistantPersonas.map((persona) => ({
+        ...persona, ...(persona.generationParams ? { generationParams: { ...persona.generationParams } } : {}),
+      })) } : {}),
     };
   }
 
@@ -778,6 +788,8 @@ export class ProductStore {
   }
 
   close(): void {
+    for (const timer of this.idleTimers.values()) clearTimeout(timer);
+    this.idleTimers.clear();
     this.dreams.close();
     this.sqlite?.close();
   }

@@ -486,6 +486,17 @@
   max-height: min(64dvh, max(148px, 100dvh - 240px));
   scrollbar-width: thin;
 }
+.ah-stage-root:has(.ah-swarm-panel > .ah-swarm-body):has(.ah-interventions:not(:empty)) .ah-stage-scroll {
+  min-height: min(180px, 32dvh);
+}
+.ah-stage-root:has(.ah-swarm-panel > .ah-swarm-body):has(.ah-interventions:not(:empty)) .ah-interventions {
+  max-height: min(28dvh, 240px);
+}
+@media (max-width: 700px) {
+  .ah-stage-root:has(.ah-swarm-panel > .ah-swarm-body):has(.ah-interventions:not(:empty)) .ah-interventions {
+    max-height: min(24dvh, 200px);
+  }
+}
 .ah-approval-card,
 .ah-question-card {
   display: flex;

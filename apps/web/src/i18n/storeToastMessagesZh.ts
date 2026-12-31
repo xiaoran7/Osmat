@@ -11,6 +11,7 @@ export const STORE_TOAST_MESSAGES_ZH = {
   toastConnectionInterrupted: (detail: string) => `连接中断：${detail}`,
   toastDisconnectedBackgroundRunning: '连接已断开，任务仍在后台运行，恢复连接或切回页面后将自动续接',
   toastSteerKeptInQueue: '未能立即发送，消息已保留在队列中',
+  toastPayloadTooLarge: '消息与附件合计超过 32 MiB 请求上限，请移除部分附件或精简内容后重试',
   toastSteerConfigChangedQueued: '当前回复的配置已变更，消息已排入队列，将在下一轮按新配置发送',
   toastGenerationStopped: '已停止当前生成',
   toastGenerationStopUnconfirmed: '未能确认任务已停止，请刷新会话核对',

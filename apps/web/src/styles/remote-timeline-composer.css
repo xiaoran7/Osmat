@@ -262,13 +262,16 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 .composer-voice-status { color: var(--remote-secondary); font-size: 0.875rem; line-height: 1.5; }
 .composer-voice-status svg { color: var(--danger-ink); flex: none; }
 .composer-voice-status span { white-space: nowrap; overflow: hidden; }
+.composer-tool-btn.is-web-search-on { color: var(--cds-clay-ink); background: var(--remote-hover); }
+.composer-tool-btn.is-web-search-off { opacity: 0.72; }
+.composer-web-search-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; margin: 4px 6px; border-radius: 10px; background: var(--remote-hover); font-size: 0.78125rem; line-height: 1.4; color: var(--remote-ink); }
 @container composer-options (max-width: 23em) {
   .composer-tool-caret { display: none; }
   .composer-tool-btn { font-size: 0.8125rem; gap: 4px; padding-inline: 6px; }
 }
 @container composer-options (max-width: 19em) {
-  .composer-tool-btn:is(.is-permission, .compare-picker-trigger) { width: var(--composer-control); padding: 0; }
-  .composer-tool-btn:is(.is-permission, .compare-picker-trigger) .composer-tool-label { display: none; }
+  .composer-tool-btn:is(.is-permission, .compare-picker-trigger, .is-web-search) { width: var(--composer-control); padding: 0; }
+  .composer-tool-btn:is(.is-permission, .compare-picker-trigger, .is-web-search) .composer-tool-label { display: none; }
   .compare-picker-trigger .compare-picker-count { position: absolute; top: 0; right: 0; }
   .composer-tool-btn.is-model { padding-inline: 4px; }
 }
@@ -438,7 +441,7 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
   .remote-composer-left:has(.compare-picker-trigger) { --option-gap: 2px; }
 }
 @media (width < 360px) {
-  .remote-composer-toolbar { --composer-control: 32px; gap: 0; }
+  .remote-composer-toolbar { --composer-control: 28px; gap: 0; }
   .remote-composer-card { padding-inline: 5px; }
 }
 @media (orientation: landscape) and (min-width: 700px) {
@@ -771,7 +774,7 @@ details.remote-tool[open] > summary .ah-tool-chev { transform: rotate(90deg); }
 :root[data-osmat-floating] .remote-composer-card:not(.is-floating-compact) .remote-composer-input-wrapper { flex: 0 1 auto; min-height: var(--composer-control); overflow: hidden; }
 :root[data-osmat-floating] .remote-composer-card:not(.is-floating-compact):has(.composer-attachment-row) { --extra-lines: 2lh; }
 :root[data-osmat-floating] .remote-composer-toolbar { flex-shrink: 0; }
-:root[data-osmat-floating] :is(.remote-composer-left, .ah-composer-tools-left) { --option-gap: 2px; }
+:root[data-osmat-floating] :is(.remote-composer-left, .ah-composer-tools-left) { --option-gap: 1px; }
 
 @media (max-height: 540px) and (max-width: 480px) {
   .remote-composer-dock { max-height: calc(100% - 44px); display: flex; flex-direction: column; min-height: 0; }

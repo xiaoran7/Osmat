@@ -5,12 +5,14 @@
  * Author: Tanner
  */
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { expandSlashCommandPrompt } from '@osmat/harness';
+import { expandSlashCommandPrompt } from '@osmat/harness/slash-commands';
 import type {
   ExecutionPlane,
   HarnessMode,
   ModelDescriptor,
+  ModelGenerationParams,
   ModelStrengthProfile,
+  PermissionPolicy,
   PersistentChatSession,
   RunErrorCode,
   WireImageAttachment,
@@ -18,6 +20,7 @@ import type {
 } from '@osmat/protocol';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { formatQuotedPrompt, shouldClearSubmittedDraft } from '../lib/composerSubmitPreflight';
+import { resolveModelPriceFromCatalog } from '../lib/usageCost';
 import type {
   ActiveCompareRun,
   ActiveStreamingRun,
@@ -30,7 +33,7 @@ import type {
   RetryCompareTargetParams,
   SendComparePromptOptions,
 } from '../types/product';
-import { getComposerText, setComposerTextValue } from './ephemeralStores';
+import { getComposerText, recordSessionRunUsage, setComposerTextValue } from './ephemeralStores';
 import {
   createProductSession,
   fetchProductJson,
@@ -48,11 +51,16 @@ export interface CompareRunActionsDeps {
   models: ModelDescriptor[];
   selectedWorkspacePath: string;
   selectedAgentId: string;
+  selectedAssistantId?: string;
+  assistantPersonas?: ReadonlyArray<import('@osmat/protocol').AssistantPersona>;
   strengthProfile: ModelStrengthProfile;
   selectedModelId: string;
   harnessMode: HarnessMode;
+  permissionPolicy?: PermissionPolicy | null;
   executionPlane: ExecutionPlane;
   effortLevel: ProductEffortLevel;
+  generationParams?: ModelGenerationParams;
+  setDraftGenerationParams?: Dispatch<SetStateAction<ModelGenerationParams | undefined>>;
   quotesByScopeRef: MutableRefObject<Record<string, QuotedSnippet[]>>;
   imagesByScopeRef: MutableRefObject<Record<string, ComposerImageAttachment[]>>;
   clearQuotes: (scopeSessionId?: string, onlyIds?: ReadonlyArray<string>) => void;
@@ -110,6 +118,25 @@ function updateTarget(
     return updater(t);
   });
   return changed ? { ...run, targets } : run;
+}
+
+export function recordCompareTargetUsage(
+  sessionId: string,
+  ev: Pick<CompareSsePayload, 'type' | 'sessionId' | 'modelId' | 'resolvedModel' | 'usage' | 'ok'>,
+  models: ReadonlyArray<ModelDescriptor>,
+): boolean {
+  if (ev.type !== 'compare_target_done' || (!ev.usage && !ev.ok)) return false;
+  const targetSessionId = (ev.sessionId || sessionId).trim();
+  if (!targetSessionId) return false;
+  const price =
+    resolveModelPriceFromCatalog(models, ev.resolvedModel) ??
+    resolveModelPriceFromCatalog(models, ev.modelId);
+  recordSessionRunUsage(targetSessionId, {
+    turnsExecuted: 1,
+    usage: ev.usage ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reported: false },
+    ...(price ? { price } : {}),
+  });
+  return true;
 }
 
 export function applyCompareSseEvent(
@@ -328,8 +355,11 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     strengthProfile,
     selectedModelId,
     harnessMode,
+    permissionPolicy,
     executionPlane,
     effortLevel,
+    generationParams,
+    setDraftGenerationParams,
     quotesByScopeRef,
     imagesByScopeRef,
     clearQuotes,
@@ -345,6 +375,8 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     runEpochRef,
     deletedSessionIdsRef,
     commandsRef,
+    selectedAssistantId,
+    assistantPersonas,
   } = deps;
 
   const [compareModelIds, setCompareModelIdsState] = useState<string[]>([]);
@@ -355,6 +387,8 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
   const [activeCompareRun, setActiveCompareRun] = useState<ActiveCompareRun | null>(null);
   const activeCompareRunRef = useRef<ActiveCompareRun | null>(null);
   activeCompareRunRef.current = activeCompareRun;
+  const modelsRef = useRef<ModelDescriptor[]>(models);
+  modelsRef.current = models;
   const compareStreamAbortsRef = useRef<Set<AbortController>>(new Set());
   const startingCompareCtrlRef = useRef<AbortController | null>(null);
 
@@ -442,14 +476,18 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
 
     try {
       if (!sid) {
+        const pickedPersona = selectedAssistantId ? assistantPersonas?.find((p) => p.id === selectedAssistantId) : undefined;
         const created = await createProductSession({
           title: autoTitle,
           workspacePath: selectedWorkspacePath || undefined,
           agentId: selectedAgentId || 'osmat',
+          ...(pickedPersona ? { assistantId: pickedPersona.id, assistantInstruction: pickedPersona.systemInstruction } : {}),
           strengthProfile,
           modelId: selectedModelId || modelIds[0],
           effort: effortLevel,
+          ...(generationParams ? { generationParams } : {}),
           harnessMode,
+          ...(permissionPolicy ? { permissionPolicy } : {}),
           executionPlane,
         });
         if (runEpochRef.current !== entryEpoch) return false;
@@ -459,12 +497,14 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
         }
         sid = created.sessionId;
         deletedSessionIdsRef.current.delete(sid);
+        setDraftGenerationParams?.(undefined);
         setSessions((prev) => sortSessionsList([created, ...prev.filter((s) => s.sessionId !== sid)]));
         if (activeSessionIdRef.current === initialSid) setActiveSessionId(sid);
       }
       if (deletedSessionIdsRef.current.has(sid)) return false;
 
       const targetSession = sessionsRef.current.find((s) => s.sessionId === sid);
+      const effectiveGenerationParams = targetSession?.generationParams ?? generationParams;
       const url = resolveHubApiUrl('/v1/runs/compare');
       const reqInit = withAndroidLoopbackAuth(url, {
         method: 'POST',
@@ -482,6 +522,7 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
           harnessMode: targetSession?.harnessMode ?? harnessMode,
           executionPlane: targetSession?.executionPlane ?? executionPlane,
           effort: effortLevel,
+          ...(effectiveGenerationParams ? { generationParams: effectiveGenerationParams } : {}),
         }),
         signal: streamAbortCtrl.signal,
       });
@@ -592,6 +633,9 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
                   );
                 }
               } else if (runEpochRef.current === entryEpoch) {
+                if (ev.type === 'compare_target_done') {
+                  recordCompareTargetUsage(sid, ev, modelsRef.current);
+                }
                 deltaBatcher.flush();
                 updateActiveCompareRun((prev) => applyCompareSseEvent(prev, ev));
               }
@@ -630,12 +674,17 @@ export function useCompareRunActions(deps: CompareRunActionsDeps) {
     deletedSessionIdsRef,
     effortLevel,
     executionPlane,
+    generationParams,
     harnessMode,
+    permissionPolicy,
+    setDraftGenerationParams,
     imagesByScopeRef,
     pushToast,
     quotesByScopeRef,
     runEpochRef,
     selectedAgentId,
+    selectedAssistantId,
+    assistantPersonas,
     selectedModelId,
     selectedWorkspacePath,
     sessionsRef,

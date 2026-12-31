@@ -21,7 +21,7 @@ export function sessionToolRuntimes(
   lease?: PrepareRunWorkspaceResult,
 ): Array<ExtraToolRuntime | null> {
   const { fetchImpl, dovetPluginStore, productStore, crossDeviceBridge } = options;
-  const session = productStore.getSession(sessionId);
+  const session = productStore.getSessionRunSettings(sessionId);
   const collabRestriction: CollabToolRestriction | undefined = lease?.restricted
     ? { mode: lease.mode, ...(lease.slotId ? { slotId: lease.slotId } : {}) }
     : undefined;

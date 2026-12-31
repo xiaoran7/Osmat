@@ -61,6 +61,15 @@ vi.mock('react', async (importOriginal) => {
       if (!h) return actual.useLayoutEffect(fn, deps);
       h.effects.push(fn);
     },
+    useSyncExternalStore<T>(
+      subscribe: (onStoreChange: () => void) => () => void,
+      getSnapshot: () => T,
+      getServerSnapshot?: () => T,
+    ) {
+      return harnessBox.current
+        ? getSnapshot()
+        : actual.useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
+    },
   };
 });
 

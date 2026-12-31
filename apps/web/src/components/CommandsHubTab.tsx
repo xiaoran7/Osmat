@@ -7,7 +7,7 @@
  * Author: Tanner
  */
 import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
-import { validateSlashCommandSlug } from '@osmat/harness';
+import { validateSlashCommandSlug } from '@osmat/harness/slash-commands';
 import type { SlashCommandDocument } from '@osmat/protocol';
 import type { OsmatProductStore } from '../types/product';
 import {

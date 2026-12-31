@@ -6,10 +6,15 @@
  * Author: Tanner
  */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from 'react';
-import { isSamplingLockedForModel } from '@osmat/plugins';
-import type { ModelStrengthProfile } from '@osmat/protocol';
+import { isSamplingLockedForModel } from '@osmat/plugins/wire-generation-params';
+import type { ModelDescriptor, ModelStrengthProfile } from '@osmat/protocol';
 import { getModelProviderPreset } from '../constants/modelProviderPresets';
 import { useI18n } from '../i18n/messages';
+import {
+  filterAndPartitionModels,
+  getAvailableCapabilityTags,
+  type ModelCapabilityTag,
+} from '../lib/modelCatalogFilters';
 import { selectModelProfile, type ModelProviderProfile } from '../state/modelProviderProfiles';
 import type { MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
@@ -18,11 +23,17 @@ import { canAutoFocusInput, createImeCompositionGuard, useImeCompositionGuard } 
 import { intentPreloadHandlers, preloadSettingsPage } from '../utils/viewPreloader';
 import { GenerationParamsFields } from './GenerationParamsFields';
 import { IconCheck, IconChevronRight, IconClose, IconSearch, IconSliders } from './Icons';
+import {
+  ModelCapabilityFilterChips,
+  renderComposerModelRow,
+} from './ModelCatalogControls';
 import { ModelVendorIcon } from './ModelVendorIcon';
 
 interface ComposerModelListProps {
   store: OsmatProductStore;
   magpiePlugin?: MagpiePluginStore;
+  pinnedModelIds?: readonly string[];
+  onTogglePinModel?: (modelId: string) => void;
   advOpen: boolean;
   onAdvOpenChange: (next: boolean) => void;
   strengthItems: ReadonlyArray<{ value: ModelStrengthProfile; label: string; desc: string }>;
@@ -438,6 +449,8 @@ export function useComposerPopoverFocus({
 export function ComposerModelList({
   store,
   magpiePlugin,
+  pinnedModelIds,
+  onTogglePinModel,
   advOpen,
   onAdvOpenChange,
   strengthItems,
@@ -445,10 +458,12 @@ export function ComposerModelList({
   onClose,
 }: ComposerModelListProps) {
   const { locale, t } = useI18n();
+  const isEn = locale === 'en';
   const savedProfiles = store.settings.modelProfiles ?? [];
   const activeProfileId = store.settings.activeModelProfileId || savedProfiles[0]?.id || '';
   const [switchingProfileId, setSwitchingProfileId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
+  const [activeTags, setActiveTags] = useState<ModelCapabilityTag[]>([]);
   const switchingRef = useRef(false);
   const mountedRef = useRef(true);
   const listRef = useRef<HTMLDivElement>(null);
@@ -465,6 +480,7 @@ export function ComposerModelList({
 
   useEffect(() => {
     setQuery('');
+    setActiveTags([]);
   }, [activeProfileId]);
 
   const isSwitchingProfile = switchingProfileId !== null;
@@ -479,16 +495,30 @@ export function ComposerModelList({
     });
   };
   const trimmed = query.trim();
-  const filteredModels = trimmed
-    ? store.models.filter((m) => {
-        const q = trimmed.toLowerCase();
-        return (
-          m.displayName.toLowerCase().includes(q)
-          || m.id.toLowerCase().includes(q)
-          || (m.provider ?? '').toLowerCase().includes(q)
-        );
-      })
-    : store.models;
+  const availableTags = getAvailableCapabilityTags(store.models);
+  const effectiveTags = activeTags.filter((tag) => availableTags.includes(tag));
+  const { pinned, remaining, ordered } = filterAndPartitionModels(store.models, {
+    query: trimmed,
+    activeTags: effectiveTags,
+    pinnedModelIds,
+  });
+  const pinnedSet = new Set(pinned.map((m) => m.id));
+  const toggleTag = (tag: ModelCapabilityTag) =>
+    setActiveTags((prev) => (prev.includes(tag) ? prev.filter((item) => item !== tag) : [...prev, tag]));
+
+  const renderModelRow = (m: ModelDescriptor) =>
+    renderComposerModelRow({
+      model: m,
+      selected: m.id === (store.selectedModelId || store.models[0]?.id),
+      pinned: pinnedSet.has(m.id),
+      isEn,
+      disabled: isSwitchingProfile,
+      onSelect: () => {
+        store.setSelectedModelId(m.id);
+        onClose();
+      },
+      onTogglePin: onTogglePinModel,
+    });
 
   return (
     <>
@@ -548,8 +578,8 @@ export function ComposerModelList({
                     e.preventDefault();
                     first.focus();
                   }
-                } else if (e.key === 'Enter' && trimmed && !isSwitchingProfile) {
-                  const firstMatch = filteredModels[0];
+                } else if (e.key === 'Enter' && (trimmed || effectiveTags.length > 0) && !isSwitchingProfile) {
+                  const firstMatch = ordered[0];
                   if (firstMatch) {
                     e.preventDefault();
                     store.setSelectedModelId(firstMatch.id);
@@ -565,44 +595,48 @@ export function ComposerModelList({
                 type="button"
                 className="remote-search-clear"
                 onClick={() => setQuery('')}
-                aria-label={locale === 'en' ? 'Clear' : '清空'}
+                aria-label={isEn ? 'Clear' : '清空'}
               >
                 <IconClose size={11} />
               </button>
             ) : null}
           </div>
+          <ModelCapabilityFilterChips
+            availableTags={availableTags}
+            activeTags={effectiveTags}
+            onToggleTag={toggleTag}
+            isEn={isEn}
+            disabled={isSwitchingProfile}
+          />
           <div ref={listRef} className="composer-model-scroll">
-            {filteredModels.length > 0 ? (
-              filteredModels.map((m) => {
-                const selected = m.id === (store.selectedModelId || store.models[0]?.id);
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    className="composer-tier-option"
-                    aria-pressed={selected}
-                    disabled={isSwitchingProfile}
-                    onClick={() => {
-                      store.setSelectedModelId(m.id);
-                      onClose();
-                    }}
-                  >
-                    <span className="composer-tier-option-main is-model-row">
-                      <ModelVendorIcon
-                        modelId={m.id}
-                        provider={m.provider}
-                        displayName={m.displayName}
-                        size={16}
-                      />
-                      <strong>{m.displayName}</strong>
-                    </span>
-                    {selected ? <IconCheck size={14} /> : null}
-                  </button>
-                );
-              })
+            {ordered.length > 0 ? (
+              <>
+                {pinned.length > 0 ? (
+                  <>
+                    <div className="composer-model-group-label">{isEn ? 'Pinned' : '已置顶'}</div>
+                    {pinned.map(renderModelRow)}
+                    {remaining.length > 0 ? (
+                      <div className="composer-model-group-label">{isEn ? 'All models' : '全部模型'}</div>
+                    ) : null}
+                  </>
+                ) : null}
+                {remaining.map(renderModelRow)}
+              </>
             ) : (
-              <div className="composer-ctx-empty" role="status" style={{ padding: '10px 8px' }}>
-                {t.noMatchingModels(trimmed)}
+              <div className="composer-ctx-empty model-filter-empty" role="status">
+                <span>
+                  {trimmed ? t.noMatchingModels(trimmed) : (isEn ? 'No models match active filters' : '当前筛选条件无匹配模型')}
+                </span>
+                <button
+                  type="button"
+                  className="model-filter-reset-btn"
+                  onClick={() => {
+                    setQuery('');
+                    setActiveTags([]);
+                  }}
+                >
+                  {isEn ? 'Reset filters' : '重置筛选'}
+                </button>
               </div>
             )}
           </div>

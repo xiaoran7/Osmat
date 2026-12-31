@@ -1,6 +1,18 @@
 import type { SessionTreeEntry } from './harness.js';
 import type { TodoChecklistItem, TodoChecklistStatus } from './v2-product.js';
 
+export interface SessionContextSummary {
+  entryCount: number;
+  snapshotLeafId: string | null;
+  messagesTokens: number;
+  toolsTokens: number;
+  meterTokensAfter?: number;
+  meterToolSchemaTokens?: number;
+  postMeterSavedTokens?: number;
+  keptToolsTokens?: number;
+  meterFoldOnly?: boolean;
+}
+
 export const ROOT_BRANCH_PROMPT_KEY = '__root__';
 
 export function resolveEffectiveSessionLeafId(
@@ -167,12 +179,27 @@ export function normalizeLegacyFlatEntryParents(
  */
 export function formatSessionEntryPreview(entry: SessionTreeEntry): string {
   if ((entry.kind !== 'assistant' && entry.kind !== 'user') || !entry.content) return '';
-  const normalized = entry.content.replace(/\s+/g, ' ').trim();
-  if (!normalized) return '';
-  const end = Math.min(normalized.length, 140);
-  const last = normalized.charCodeAt(end - 1);
-  const next = normalized.charCodeAt(end);
-  return normalized.slice(0, last >= 0xD800 && last <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF ? end - 1 : end);
+  const limit = 140;
+  if (entry.content.length <= limit) return entry.content.replace(/\s+/g, ' ').trim();
+  const chars: string[] = [];
+  let length = 0;
+  let pendingSpace = false;
+  for (const char of entry.content.trim()) {
+    if (/\s/.test(char)) {
+      pendingSpace = length > 0;
+      continue;
+    }
+    if (pendingSpace) {
+      chars.push(' ');
+      length += 1;
+      pendingSpace = false;
+    }
+    if (length + char.length > limit) break;
+    chars.push(char);
+    length += char.length;
+    if (length === limit) break;
+  }
+  return chars.join('');
 }
 
 /**

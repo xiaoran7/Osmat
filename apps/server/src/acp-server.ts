@@ -32,6 +32,7 @@ import {
   type AcpUpdateKind,
 } from './acp-session-store.js';
 import { createAcpLoopStreamGuard } from './acp-stream-guard.js';
+import { createServerHookRunner } from './hooks-runner.js';
 import {
   DEFAULT_ACP_IMAGE_PROMPT,
   asObject,
@@ -663,6 +664,7 @@ export class OsmatAcpServer {
         hostHandlers,
         extraTools: acpExtras.extraTools,
         extraToolExecutor: acpExtras.extraToolExecutor,
+        hookRunner: createServerHookRunner({ osmatHomeDir: session.context.osmatHomeDir, workspaceRoot: prep.effectiveRoot }),
         // Non-interactive ACP safety fence: fail closed on all tool approval requests.
         awaitToolApproval: async (approvalReq) => ({
           approved: false,

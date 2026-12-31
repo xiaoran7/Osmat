@@ -319,12 +319,14 @@ describe('useSidebarWindowing ref measurement recomputation', () => {
       } as unknown as HTMLElement;
       const scrollContainerRef = { current: scrollEl };
       const listHarness = createHarness();
+      const getKey = (item: { id: string }) => item.id;
+      const renderItem = (item: { id: string }, key: string) => createElement('div', { key }, item.id);
       const renderList = () =>
         runWithHarness(listHarness, () =>
           SidebarVirtualList({
             items,
-            getKey: (it) => it.id,
-            renderItem: (it, key) => createElement('div', { key }, it.id),
+            getKey,
+            renderItem,
             scrollContainerRef,
           }),
         ) as ReactElement<{ children?: ReactNode }>;
@@ -332,6 +334,10 @@ describe('useSidebarWindowing ref measurement recomputation', () => {
       // Initial mount at top + settle viewportHeight effect
       renderList();
       const topTree = renderList();
+      scrollEl.scrollTop = 1;
+      scrollListener!();
+      stubs.flushRaf();
+      expect(renderList()).toBe(topTree);
       const topChildren = topTree.props.children as ReactElement<{
         'data-row-key'?: string;
         'data-virtual-spacer'?: string;

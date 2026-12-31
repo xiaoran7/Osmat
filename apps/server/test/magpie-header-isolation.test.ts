@@ -425,6 +425,85 @@ describe('Magpie live per-turn header isolation and probe empty-field clearing',
     expect(seenHeaders[1]).toBeUndefined();
   });
 
+  it('rejects disabled probe when reusePrimaryEndpoint is true even with dummy baseUrl, while allowing explicit draft probes', async () => {
+    const dataDir = makeDir('osmat-mp-disabled-reuse-data-');
+    const wsDir = makeDir('osmat-mp-disabled-reuse-ws-');
+    const seen: Array<{ url: string; headers: Record<string, string> }> = [];
+
+    const srv = createOsmatServer({
+      port: 0,
+      dataDir,
+      workspaceDir: wsDir,
+      skipAdbProbe: true,
+      fetchImpl: createProbeMockFetch(seen),
+    });
+    srv.magpieLifecycle.install();
+    servers.push(srv);
+    const { url } = await srv.start(0, '127.0.0.1');
+
+    const settingsRes = await fetch(`${url}/v1/product/settings`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        upstreamBaseUrl: SAVED_MAGPIE_ORIGIN,
+        upstreamApiKey: 'mp-primary-secret-key',
+      }),
+    });
+    expect(settingsRes.status).toBe(200);
+
+    const cfgRes = await fetch(`${url}/v1/plugins/magpie/config`, {
+      method: 'PATCH',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        enabled: false,
+        reusePrimaryEndpoint: true,
+      }),
+    });
+    expect(cfgRes.status).toBe(200);
+
+    // 1. Disabled + reusePrimaryEndpoint: true + dummy baseUrl -> 403 MAGPIE_PLUGIN_DISABLED with zero upstream hits
+    const reuseRes = await fetch(`${url}/v1/plugins/magpie/probe`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({
+        reusePrimaryEndpoint: true,
+        baseUrl: 'https://dummy-draft.example.com',
+      }),
+    });
+    expect(reuseRes.status).toBe(403);
+    const reuseBody = (await reuseRes.json()) as { ok: boolean; code: string; error: string; enabled: boolean };
+    expect(reuseBody).toMatchObject({
+      ok: false,
+      code: 'MAGPIE_PLUGIN_DISABLED',
+      error: 'MAGPIE_PLUGIN_DISABLED',
+      enabled: false,
+    });
+    expect(seen).toHaveLength(0);
+
+    // 2. Disabled + explicit draft baseUrl with reusePrimaryEndpoint omitted -> probes draft URL
+    const draftOrigin = 'https://explicit-draft.example.com';
+    const omittedRes = await fetch(`${url}/v1/plugins/magpie/probe`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ baseUrl: draftOrigin }),
+    });
+    expect(omittedRes.status).toBe(200);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((r) => r.url.startsWith(draftOrigin))).toBe(true);
+    expect(seen.every((r) => !r.headers['Authorization'] && !r.headers['authorization'])).toBe(true);
+
+    // 3. Disabled + explicit draft baseUrl with reusePrimaryEndpoint: false -> probes draft URL
+    seen.length = 0;
+    const falseRes = await fetch(`${url}/v1/plugins/magpie/probe`, {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ reusePrimaryEndpoint: false, baseUrl: draftOrigin }),
+    });
+    expect(falseRes.status).toBe(200);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen.every((r) => r.url.startsWith(draftOrigin))).toBe(true);
+  });
+
   it.each([
     {
       name: 'plugin disable',

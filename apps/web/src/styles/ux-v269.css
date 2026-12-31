@@ -696,3 +696,11 @@
 @media (pointer: coarse) {
   .ah-swarm-head, .ah-swarm-back-btn, .ah-swarm-member, .ah-swarm-board > summary, .ah-swarm-error-retry { min-height: 44px; }
 }
+.ah-stage-root:has(.ah-swarm-panel > .ah-swarm-body):has(.ah-interventions:not(:empty)) .ah-swarm-body {
+  max-height: min(22dvh, 200px);
+}
+@media (max-width: 700px) {
+  .ah-stage-root:has(.ah-swarm-panel > .ah-swarm-body):has(.ah-interventions:not(:empty)) .ah-swarm-body {
+    max-height: min(18dvh, 152px);
+  }
+}

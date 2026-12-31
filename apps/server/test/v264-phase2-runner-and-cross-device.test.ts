@@ -21,6 +21,7 @@ import { AgentHubGatewayClient } from '../src/agenthub-client.js';
 import { validateAndEnrichReadSessionPage } from '../src/cross-device-session-helpers.js';
 import type { LocalOsmatRunnerDirectClient } from '../src/local-runner-direct.js';
 import { ProductStore } from '../src/product-store.js';
+import { createAccountSwitchConcurrencyClient } from './helpers/local-runner-epoch-fixtures.js';
 
 function startJsonServer(
   handler: (
@@ -769,5 +770,22 @@ describe('Osmat v2.6.4 Phase 2 — osmat-runner auto-bind, runner Remote Control
         code: 'CURSOR_REGRESSION',
       });
     }
+  });
+
+  it('isolates in-flight Account A workspace labels and reply deltas across invalidateAccountCaches()', async () => {
+    const wsA = 'ws-acca-0123456789abcdef';
+    const { client, cloudBodyA, release } = createAccountSwitchConcurrencyClient(wsA);
+    const pending = Promise.all([
+      client.enrichRemoteSessionsResponse(200, cloudBodyA),
+      client.readSessionDirect('pc-ep', 'h1', 0),
+    ]);
+    await Promise.resolve();
+    client.invalidateAccountCaches();
+    release();
+    await pending;
+    const resB = await client.enrichRemoteSessionsResponse(503, {}, true);
+    expect(JSON.stringify(resB.body)).not.toContain(wsA);
+    const readB = await client.readSessionDirect('pc-ep', 'h1', 5);
+    expect(((readB.body.replies as Array<{ text: string }>)[0])?.text).toBe('SEC_A:b');
   });
 });

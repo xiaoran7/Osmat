@@ -5,7 +5,7 @@
  *
  * Author: Tanner
  */
-import type { WebSearchHit, WebSearchResult } from '@osmat/protocol';
+import type { WebSearchHit, WebSearchResult, WebSearchSettings } from '@osmat/protocol';
 import { createProxyAwareServerFetch } from './outbound-http.js';
 
 function cleanSnippet(raw: unknown, maxLen: number): string {
@@ -111,21 +111,77 @@ async function searchViaTavily(
 }
 
 /**
- * Tries configured API-backed search engines (`OSMAT_SEARXNG_URL` -> `BRAVE_SEARCH_API_KEY` -> `TAVILY_API_KEY`).
- * Returns `null` when none are configured or all fail so callers fall back cleanly to DuckDuckGo HTML.
+ * Tries configured API-backed search engines (`searxng`, `brave`, `tavily`), preferring stored settings over `process.env`.
+ * Respects `defaultProvider`:
+ * - `'duckduckgo'`: returns `null` so the caller uses DuckDuckGo HTML directly.
+ * - `'searxng' | 'brave' | 'tavily'`: requires credentials (stored or env) and returns an explicit error on missing credentials or failure.
+ * - `'auto'` (default): tries `searxng` -> `brave` -> `tavily`, returning `null` to fall back to DuckDuckGo HTML if none succeed.
  */
 export async function tryConfiguredWebSearchProviders(params: {
   query: string;
   maxResults: number;
   signal: AbortSignal;
   fetchImpl?: typeof fetch;
+  webSearchConfig?: Partial<WebSearchSettings>;
 }): Promise<WebSearchResult | null> {
-  const searxngUrl = (process.env.OSMAT_SEARXNG_URL ?? '').trim();
-  const braveKey = (process.env.BRAVE_SEARCH_API_KEY ?? '').trim();
-  const tavilyKey = (process.env.TAVILY_API_KEY ?? '').trim();
-  if (!searxngUrl && !braveKey && !tavilyKey) return null;
+  const cfg = params.webSearchConfig;
+  const provider = cfg?.defaultProvider ?? 'auto';
+  if (provider === 'duckduckgo') return null;
 
+  const searxngUrl = (cfg?.searxngUrl ?? '').trim() || (process.env.OSMAT_SEARXNG_URL ?? '').trim();
+  const braveKey = (cfg?.braveApiKey ?? '').trim() || (process.env.BRAVE_SEARCH_API_KEY ?? '').trim();
+  const tavilyKey = (cfg?.tavilyApiKey ?? '').trim() || (process.env.TAVILY_API_KEY ?? '').trim();
   const fetchFn = createProxyAwareServerFetch(params.fetchImpl);
+
+  if (provider === 'searxng') {
+    if (!searxngUrl || !/^https?:\/\//i.test(searxngUrl)) {
+      return {
+        ok: false,
+        query: params.query,
+        results: [],
+        error: 'SearXNG is selected as the default web search provider, but no valid SearXNG URL is configured. Configure it in Settings -> Chat -> Web Search or set OSMAT_SEARXNG_URL.',
+      };
+    }
+    try {
+      const hit = await searchViaSearxng(searxngUrl, params.query, params.maxResults, fetchFn, params.signal);
+      if (hit) return hit;
+    } catch { /* reported below */ }
+    return { ok: false, query: params.query, results: [], error: 'SearXNG web search failed or returned no results.' };
+  }
+
+  if (provider === 'brave') {
+    if (!braveKey) {
+      return {
+        ok: false,
+        query: params.query,
+        results: [],
+        error: 'Brave Search is selected as the default web search provider, but no Brave API key is configured. Add one in Settings -> Chat -> Web Search or set BRAVE_SEARCH_API_KEY.',
+      };
+    }
+    try {
+      const hit = await searchViaBrave(braveKey, params.query, params.maxResults, fetchFn, params.signal);
+      if (hit) return hit;
+    } catch { /* reported below */ }
+    return { ok: false, query: params.query, results: [], error: 'Brave Search failed or returned no results.' };
+  }
+
+  if (provider === 'tavily') {
+    if (!tavilyKey) {
+      return {
+        ok: false,
+        query: params.query,
+        results: [],
+        error: 'Tavily is selected as the default web search provider, but no Tavily API key is configured. Add one in Settings -> Chat -> Web Search or set TAVILY_API_KEY.',
+      };
+    }
+    try {
+      const hit = await searchViaTavily(tavilyKey, params.query, params.maxResults, fetchFn, params.signal);
+      if (hit) return hit;
+    } catch { /* reported below */ }
+    return { ok: false, query: params.query, results: [], error: 'Tavily web search failed or returned no results.' };
+  }
+
+  if (!searxngUrl && !braveKey && !tavilyKey) return null;
   if (searxngUrl && /^https?:\/\//i.test(searxngUrl)) {
     try {
       const hit = await searchViaSearxng(searxngUrl, params.query, params.maxResults, fetchFn, params.signal);

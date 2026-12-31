@@ -4,7 +4,7 @@
  * and safe stripping of raw secrets before localStorage persistence.
  * Author: Tanner
  */
-import { stripUrlCredentials } from '@osmat/plugins';
+import { stripUrlCredentials } from '@osmat/plugins/http-resilience';
 import {
   MAX_MODEL_PROFILES,
   MIGRATED_PROFILE_ID,

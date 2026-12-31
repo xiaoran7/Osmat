@@ -2,26 +2,26 @@
  * Osmat v2.0.0 Real-Time SSE Run Streamer & Standalone Browser Fallback (`productSseClient.ts`).
  * Author: Tanner
  */
-import { DEFAULT_DIY_PROFILE, classifyModel } from '@osmat/plugins';
+import { classifyModel } from '@osmat/plugins/model-catalog';
 import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
 import { readStoredUiPrefs } from './uiPreferences';
 import {
-  DEFAULT_AUTO_APPROVE_SETTINGS, hasTodoWriteEntries, isHarnessMode, normalizeAutoApproveSettings, normalizePromptSnippets,
+  DEFAULT_AUTO_APPROVE_SETTINGS, composeEffectiveSystemInstruction, hasTodoWriteEntries, isHarnessMode,
+  normalizeAssistantPersonas, normalizeAutoApproveSettings, normalizePromptSnippets,
   normalizeSessionGroups, parseContextPolicy, resolveBranchTodos, truncateSessionTreeEntries,
 } from '@osmat/protocol';
-import type {
-  DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry,
-} from '@osmat/harness';
+import type { DeclarativeMemoryStore, SessionPromptCache, SkillsRegistry } from '@osmat/harness';
 import type {
   CompactionPayload, CompiledSystemPrompt, ContextEditPayload, DagNodeState, DeclarativeMemoryState, ExecutionPlane, FileCheckpointRecord,
   HarnessMode, MemoryMutationResult, MemoryTargetFile, ModelDescriptor, ModelGenerationParams, ModelStrengthProfile,
   PermissionPolicy, PersistentChatSession, ProductHostCapabilities, RunStreamSseEvent, SessionTreeEntry,
-  SkillCategory, SkillDocument, TodoChecklistItem, TodoChecklistStatus, WireDocumentAttachment, WireImageAttachment, WireTokenUsage,
+  SkillCategory, SkillDocument, TodoChecklistItem, TodoChecklistStatus, WebSearchMode, WireDocumentAttachment, WireImageAttachment, WireTokenUsage,
 } from '@osmat/protocol';
 import type { ConnectionRuntimeMode, MainPageId, ProductEffortLevel, ProductSettingsState } from '../types/product';
 import { getSessionActiveBranchEntries } from './productSessionTree';
 import { resolveStandaloneHarnessMode } from './androidToolCatalog';
 import { resolveUnifiedWebEndpointAndProfiles, sanitizeProfilesForStorage } from './modelProviderProfiles';
+import { DEFAULT_PUBLIC_WEB_SEARCH_SETTINGS, normalizePublicWebSearchSettings, sanitizeWebSearchForStorage } from './webSearchSettings';
 import {
   buildAttachEventsHeaders, fetchWithHeaderTimeout, fetchWithLoopbackTokenRetry, runAttachActiveRunLoop,
   type OnReplayGapCallback, type ReplayGapInfo,
@@ -47,13 +47,8 @@ export {
 };
 
 export const EMPTY_DECLARATIVE_MEMORY: DeclarativeMemoryState = {
-  memoryEntries: [],
-  userEntries: [],
-  memoryChars: 0,
-  memoryLimit: 2200,
-  userChars: 0,
-  userLimit: 1375,
-  updatedAt: '',
+  memoryEntries: [], userEntries: [], memoryChars: 0, memoryLimit: 2200,
+  userChars: 0, userLimit: 1375, updatedAt: '',
 };
 
 let harnessPromise: Promise<typeof import('@osmat/harness')> | null = null;
@@ -73,7 +68,8 @@ export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '', modelProfiles: [], activeModelProfileId: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
   smartPcActiveMute: true, fcmEnabled: true, notificationsEnabled: true,
-  autoApprove: { ...DEFAULT_AUTO_APPROVE_SETTINGS }, promptSnippets: [], sessionGroups: [],
+  autoApprove: { ...DEFAULT_AUTO_APPROVE_SETTINGS }, promptSnippets: [], sessionGroups: [], assistantPersonas: [],
+  webSearch: { ...DEFAULT_PUBLIC_WEB_SEARCH_SETTINGS },
 };
 
 export type NormalizedRunStreamEvent = (
@@ -84,13 +80,23 @@ export type NormalizedRunStreamEvent = (
 export interface StreamProductRunParams {
   connectionMode: ConnectionRuntimeMode; streamUrl: string; runId: string; sessionId: string;
   prompt: string; images?: WireImageAttachment[]; documents?: WireDocumentAttachment[]; modelId: string; persistModel?: boolean; agentId?: string; workspacePath?: string;
-  strengthProfile?: ModelStrengthProfile; harnessMode: HarnessMode; permissionPolicy?: PermissionPolicy;
+  assistantId?: string; assistantInstruction?: string;
+  strengthProfile?: ModelStrengthProfile; harnessMode: HarnessMode; permissionPolicy?: PermissionPolicy; webSearchMode?: WebSearchMode;
   truncateBeforeEntryId?: string; branchParentId?: string | null; executionPlane: ExecutionPlane;
   effort: ProductEffortLevel; generationParams?: ModelGenerationParams; settings: ProductSettingsState; hostCapabilities: ProductHostCapabilities;
   models: ModelDescriptor[]; signal: AbortSignal; onEvent: (event: NormalizedRunStreamEvent) => void;
-  onReplayGap?: OnReplayGapCallback; idleTimeoutMs?: number;
+  onResponseAccepted?: () => void; onReplayGap?: OnReplayGapCallback; idleTimeoutMs?: number;
 }
 export type { OnReplayGapCallback, ReplayGapInfo };
+export {
+  abortActiveProductRun,
+  fetchActiveProductRuns,
+  steerActiveProductRun,
+  type ActiveRunDescriptor,
+  type ExpectedSteerRunConfig,
+  type SteerActiveProductRunOptions,
+  type SteerProductRunResult,
+} from './productSseReplayRecovery';
 
 let localPromptCache: SessionPromptCache | null = null;
 let localMemoryStore: DeclarativeMemoryStore | null = null;
@@ -176,7 +182,11 @@ export async function mutateStandaloneSkills(
 }
 
 export function sanitizeSettingsForStorage(settings: ProductSettingsState): ProductSettingsState {
-  return { ...settings, upstreamApiKey: '', agentHubToken: '', modelProfiles: sanitizeProfilesForStorage(settings.modelProfiles) };
+  return {
+    ...settings, upstreamApiKey: '', agentHubToken: '',
+    modelProfiles: sanitizeProfilesForStorage(settings.modelProfiles),
+    webSearch: sanitizeWebSearchForStorage(settings.webSearch),
+  };
 }
 
 const isPlainRecord = (v: unknown): v is Record<string, unknown> =>
@@ -186,27 +196,14 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
   const src: Record<string, unknown> = isPlainRecord(raw) ? raw : {};
   const savedRaw = readLocalJson<Partial<ProductSettingsState>>(LS_PRODUCT_KEYS.settings, DEFAULT_PRODUCT_SETTINGS);
   const saved: Record<string, unknown> = isPlainRecord(savedRaw) ? savedRaw : {};
-  const rawPages = Array.isArray(src.sidebarPages)
-    ? src.sidebarPages
-    : Array.isArray(saved.sidebarPages)
-      ? saved.sidebarPages
-      : [];
+  const rawPages = Array.isArray(src.sidebarPages) ? src.sidebarPages : Array.isArray(saved.sidebarPages) ? saved.sidebarPages : [];
   const pages = rawPages.map((p) => String(p) as MainPageId).filter((p) => VALID_PAGES.has(p));
-  const pickExactStr = (a: unknown, b: unknown, fb: string): string => {
-    if (typeof a === 'string') return a.trim();
-    if (typeof b === 'string') return b.trim();
-    return fb;
-  };
+  const pickExactStr = (a: unknown, b: unknown, fb: string): string => (typeof a === 'string' ? a.trim() : typeof b === 'string' ? b.trim() : fb);
   const savedStr = (value: unknown, fb: string): string => (typeof value === 'string' ? value : fb);
   const upstreamApiKey = typeof src.upstreamApiKey === 'string' ? src.upstreamApiKey : '';
-  const hasKeyFromSrc =
-    typeof src.hasUpstreamApiKey === 'boolean'
-      ? src.hasUpstreamApiKey
-      : typeof src.hasApiKey === 'boolean'
-        ? src.hasApiKey
-        : upstreamApiKey.trim().length > 0
-          ? true
-          : saved.hasUpstreamApiKey === true;
+  const hasKeyFromSrc = typeof src.hasUpstreamApiKey === 'boolean' ? src.hasUpstreamApiKey
+    : typeof src.hasApiKey === 'boolean' ? src.hasApiKey
+    : upstreamApiKey.trim().length > 0 ? true : saved.hasUpstreamApiKey === true;
   const maskedFromSrc =
     typeof src.upstreamApiKeyMasked === 'string'
       ? src.upstreamApiKeyMasked
@@ -274,6 +271,10 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     promptSnippets: Array.isArray(src.promptSnippets)
       ? normalizePromptSnippets(src.promptSnippets)
       : normalizePromptSnippets(saved.promptSnippets),
+    webSearch: normalizePublicWebSearchSettings(src.webSearch, normalizePublicWebSearchSettings(saved.webSearch)),
+    assistantPersonas: Array.isArray(src.assistantPersonas)
+      ? normalizeAssistantPersonas(src.assistantPersonas)
+      : normalizeAssistantPersonas(saved.assistantPersonas),
   };
 }
 
@@ -321,24 +322,25 @@ export async function compileStandalonePrompt(params: {
   startInstruction: string; memory: DeclarativeMemoryState; skills: SkillDocument[];
   hostCapabilities: ProductHostCapabilities; models: ModelDescriptor[]; invalidate?: boolean;
 }): Promise<CompiledSystemPrompt> {
-  const {
-    SessionPromptCache: CacheCtor, analyzeTaskPrompt, routeTaskAndModel,
-    compileThreeTierSystemPrompt, initializeLoopToolSurface,
-  } = await loadHarness();
+  const [
+    { SessionPromptCache: CacheCtor, analyzeTaskPrompt, routeTaskAndModel, compileThreeTierSystemPrompt, initializeLoopToolSurface, resolvePermissionPolicy },
+    { DEFAULT_DIY_PROFILE },
+  ] = await Promise.all([loadHarness(), import('@osmat/plugins/registry')]);
   if (!localPromptCache) localPromptCache = new CacheCtor();
   const effectiveModelId = params.modelId.trim() || params.models[0]?.id || 'default';
   const model = params.models.find((m) => m.id === effectiveModelId) ?? classifyModel({ id: effectiveModelId });
   const diy = { ...DEFAULT_DIY_PROFILE, defaultExecutionPlane: params.executionPlane };
   const surface = params.hostCapabilities.platform === 'android' ? 'android' : 'desktop';
   const effectiveMode = resolveStandaloneHarnessMode(params.harnessMode, params.strengthProfile);
-  const permissionPolicy = params.permissionPolicy ?? undefined;
   const decision = routeTaskAndModel(model, analyzeTaskPrompt('Inspect workspace and execute task.', surface), diy, effectiveMode);
+  const effectivePolicy = resolvePermissionPolicy(params.permissionPolicy ?? undefined, decision);
   const { activeTools } = initializeLoopToolSurface({
-    decision, surface, adbConnected: false, subagentDepth: 0, readonlySubagent: false, permissionPolicy,
-    options: { tieredTools: true },
+    decision, surface, adbConnected: (params.hostCapabilities.adbDevicesCount ?? 0) > 0, subagentDepth: 0, readonlySubagent: false,
+    permissionPolicy: effectivePolicy, options: { tieredTools: true },
   });
   const args = {
-    model, decision, diy, strengthProfile: params.strengthProfile, permissionPolicy, capabilities: params.hostCapabilities, skills: params.skills,
+    model, decision, diy, strengthProfile: params.strengthProfile, permissionPolicy: effectivePolicy,
+    capabilities: params.hostCapabilities, skills: params.skills,
     memory: params.memory, startInstruction: params.startInstruction,
     activeToolNames: activeTools.map((t) => t.name), toolSchemas: activeTools,
   };
@@ -545,10 +547,12 @@ async function consumeSseResponse(
 
 export async function streamProductRun(params: StreamProductRunParams): Promise<void> {
   if (params.connectionMode === 'browser-local') {
+    params.onResponseAccepted?.();
     const [memStore, skillReg] = await Promise.all([getStandaloneMemoryStore(), getStandaloneSkillsRegistry()]);
     const promptObj = await compileStandalonePrompt({
       sessionId: params.sessionId, modelId: params.modelId, strengthProfile: params.strengthProfile, harnessMode: params.harnessMode,
-      permissionPolicy: params.permissionPolicy, executionPlane: params.executionPlane, startInstruction: params.settings.startInstruction,
+      permissionPolicy: params.permissionPolicy, executionPlane: params.executionPlane,
+      startInstruction: composeEffectiveSystemInstruction({ assistantInstruction: params.assistantInstruction, startInstruction: params.settings.startInstruction }),
       memory: memStore.getState(), skills: skillReg.list(),
       hostCapabilities: params.hostCapabilities, models: params.models,
     });
@@ -572,9 +576,12 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
       ...(params.images && params.images.length > 0 ? { images: params.images } : {}),
       ...(params.documents && params.documents.length > 0 ? { documents: params.documents } : {}),
       ...(params.agentId ? { agentId: params.agentId } : {}),
+      ...(params.assistantId ? { assistantId: params.assistantId } : {}),
+      ...(params.assistantInstruction ? { assistantInstruction: params.assistantInstruction } : {}),
       ...(params.workspacePath ? { workspacePath: params.workspacePath } : {}),
       ...(params.strengthProfile ? { strengthProfile: params.strengthProfile } : {}),
       ...(params.permissionPolicy ? { permissionPolicy: params.permissionPolicy } : {}),
+      ...(params.webSearchMode ? { webSearchMode: params.webSearchMode } : {}),
       ...(params.truncateBeforeEntryId ? { truncateBeforeEntryId: params.truncateBeforeEntryId } : {}),
       ...(params.branchParentId !== undefined ? { branchParentId: params.branchParentId } : {}),
       ...(params.persistModel !== undefined ? { persistModel: params.persistModel } : {}),
@@ -596,10 +603,25 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
   const headerSid = res.headers.get('x-osmat-session-id')?.trim() || params.sessionId;
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
-    try { const err = (await res.json()) as Record<string, unknown>; message = String(err.message ?? err.error ?? message); } catch { /* ignore */ }
-    params.onEvent({ type: 'run_error', runId: headerRunId || params.runId, sessionId: headerSid, turn: 0, message });
+    let code: string | undefined;
+    try {
+      const err = (await res.json()) as Record<string, unknown>;
+      message = String(err.message ?? err.error ?? message);
+      if (typeof err.code === 'string' && err.code.trim()) code = err.code.trim();
+      else if (typeof err.error === 'string' && err.error.trim()) code = err.error.trim();
+    } catch { /* ignore */ }
+    params.onEvent({
+      type: 'run_error',
+      runId: headerRunId || params.runId,
+      sessionId: headerSid,
+      turn: 0,
+      message,
+      ...(code ? { code } : {}),
+      statusCode: res.status,
+    });
     return;
   }
+  params.onResponseAccepted?.();
   let lastSeq = 0;
   let sawTerminal = false;
   let effectiveRunId = headerRunId;
@@ -646,82 +668,6 @@ export async function streamProductRun(params: StreamProductRunParams): Promise<
   });
   if (attachedCompleted || sawTerminal || params.signal.aborted) return;
   throw streamErr ?? new Error('SSE stream ended before completion');
-}
-
-export interface ExpectedSteerRunConfig {
-  modelId?: string;
-  effort?: ProductEffortLevel;
-  harnessMode?: HarnessMode;
-  permissionPolicy?: PermissionPolicy;
-}
-
-export interface SteerActiveProductRunOptions {
-  expectedConfig?: ExpectedSteerRunConfig;
-  onRejected?: (errorCode?: string) => void;
-}
-
-export async function steerActiveProductRun(
-  baseUrl: string, mode: ConnectionRuntimeMode, runId: string, text: string, images?: WireImageAttachment[], steerId?: string, documents?: WireDocumentAttachment[],
-  options?: SteerActiveProductRunOptions,
-): Promise<boolean | undefined> {
-  if (mode !== 'server-hub' && mode !== 'android-standalone') return false;
-  const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/steer`;
-  try {
-    const res = await fetchWithLoopbackTokenRetry(url, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(18_000),
-      body: JSON.stringify({
-        message: text, images, ...(documents?.length ? { documents } : {}), steerId,
-        ...(options?.expectedConfig ? { expectedConfig: options.expectedConfig } : {}),
-      }),
-    });
-    if (res.status >= 500) return undefined;
-    if (!res.ok) {
-      if (options?.onRejected) {
-        const data = await res.json().catch(() => null) as { error?: unknown } | null;
-        options.onRejected(typeof data?.error === 'string' ? data.error : undefined);
-      }
-      return false;
-    }
-    return true;
-  } catch { return undefined; } // Delivery is unknown. Wait for the stream receipt instead of retrying.
-}
-
-export async function abortActiveProductRun(baseUrl: string, mode: ConnectionRuntimeMode, runId: string): Promise<boolean> {
-  if (mode !== 'server-hub' && mode !== 'android-standalone') return true;
-  const url = `${baseUrl}/v1/runs/${encodeURIComponent(runId)}/abort`;
-  try { return (await fetchWithLoopbackTokenRetry(url, { method: 'POST', signal: AbortSignal.timeout(10_000) })).ok; }
-  catch { return false; }
-}
-
-export interface ActiveRunDescriptor {
-  runId: string;
-  sessionId: string;
-  startedAt: string;
-  finished: boolean;
-  lastSeq: number;
-  pendingApproval?: {
-    approvalId: string;
-    toolCallId: string;
-    toolName: string;
-    input?: Record<string, unknown>;
-    code: string;
-    reason: string;
-    risk: string;
-  } | null;
-}
-
-export async function fetchActiveProductRuns(baseUrl: string, sessionId?: string, throwOnError = false): Promise<ActiveRunDescriptor[]> {
-  const qs = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
-  const url = `${baseUrl}/v1/runs/active${qs}`;
-  try {
-    const res = await fetchWithLoopbackTokenRetry(url, { signal: AbortSignal.timeout(10_000) });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = (await res.json()) as { runs?: ActiveRunDescriptor[] };
-    return Array.isArray(data.runs) ? data.runs : [];
-  } catch (err) {
-    if (throwOnError) throw err;
-    return [];
-  }
 }
 
 export function attachActiveProductRunStream(params: {

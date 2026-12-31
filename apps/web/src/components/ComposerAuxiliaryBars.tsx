@@ -11,23 +11,29 @@ import {
   Suspense, lazy, useEffect, useMemo, useRef, useState,
   type ChangeEvent, type ClipboardEvent, type DragEvent, type MutableRefObject,
 } from 'react';
-import { MAX_IMAGE_FILE_BYTES, MAX_IMAGE_TOTAL_BYTES, MAX_REMOTE_ATTACHMENT_BYTES, MAX_REMOTE_COMMAND_BYTES, type ModelDescriptor } from '@osmat/protocol';
+import {
+  exceedsNativeRunBodyBudget,
+  MAX_IMAGE_TOTAL_BYTES,
+  MAX_REMOTE_COMMAND_BYTES,
+  type ModelDescriptor,
+  type RunPayloadBudgetInput,
+} from '@osmat/protocol';
 import type { ComposerDocumentAttachment, ComposerImageAttachment, ConnectionRuntimeMode, OsmatProductStore, PendingRuntimeApproval, QueuedFollowUpItem, QuotedSnippet } from '../types/product';
 import { useI18n } from '../i18n/messages';
 import { ComposerQueueStrip } from './ComposerQueueStrip';
 import { classifyDocumentFile, formatDocumentBytesCompact, processDocumentAttachments } from '../lib/documentAttachmentIntake';
 import {
   buildOsmatRemoteEnvelopeConfig,
-  bytesToBase64,
-  createRemoteEnvelopeBudgetTracker,
   createSerializedAttachmentQueue,
   exceedsRemoteCommandBudget,
   handleComposerPasteEvent,
   inferImageMediaType,
   isTextAttachment,
   isUnsupportedImageFile,
+  readImageFilesAsAttachments,
   type RemoteAttachmentWireItem,
   type RemoteCommandEnvelopeParams,
+  type RemoteImageEnvelopeBudget,
   type SerializedAttachmentQueue,
 } from '../lib/composerAttachmentIntake';
 import type { ComposerPermission } from '../lib/composerPermissions';
@@ -49,70 +55,7 @@ import { IconClose, IconFileText, IconQuote, IconShieldKey } from './Icons';
 import { RemoteMessageImages } from './RemoteMessageImages';
 
 const MAX_TEXT_ATTACHMENT_CHARS = 48_000;
-export { isTextAttachment };
-
-export interface RemoteImageEnvelopeBudget extends Omit<RemoteCommandEnvelopeParams, 'attachments'> {
-  existingAttachments?: ReadonlyArray<RemoteAttachmentWireItem>;
-}
-
-export async function readImageFilesAsAttachments(
-  fileList: FileList | File[],
-  existingBytes = 0,
-  remote = false,
-  remoteEnvelope?: RemoteImageEnvelopeBudget,
-): Promise<{ images: ComposerImageAttachment[]; rejected: Array<{ name: string; reason: string }> }> {
-  const images: ComposerImageAttachment[] = [];
-  const rejected: Array<{ name: string; reason: string }> = [];
-  let total = remote ? 4 * Math.ceil(Math.max(0, existingBytes) / 3) : existingBytes;
-  const maxBytes = remote ? MAX_REMOTE_COMMAND_BYTES : MAX_IMAGE_TOTAL_BYTES;
-  const budgetTracker = remote && remoteEnvelope
-    ? createRemoteEnvelopeBudgetTracker(
-        { ...remoteEnvelope, attachments: remoteEnvelope.existingAttachments ?? [] },
-        MAX_REMOTE_COMMAND_BYTES,
-      )
-    : null;
-  for (const file of Array.from(fileList)) {
-    const mediaType = inferImageMediaType(file);
-    if (!mediaType) {
-      rejected.push({ name: file.name || 'file', reason: 'unsupported_type' });
-      break;
-    }
-    if (file.size <= 0 || file.size > (remote ? MAX_REMOTE_ATTACHMENT_BYTES : MAX_IMAGE_FILE_BYTES)) {
-      rejected.push({ name: file.name || 'image', reason: file.size ? 'too_large' : 'empty' });
-      break;
-    }
-    const name = file.name || `image.${mediaType.split('/')[1]}`;
-    const bytes = remote ? 4 * Math.ceil(file.size / 3) : file.size;
-    if (budgetTracker ? !budgetTracker.canFitBase64Bytes(name, mediaType, file.size) : total + bytes > maxBytes) {
-      rejected.push({ name, reason: 'limit_exceeded' });
-      break;
-    }
-    try {
-      const buf = typeof file.arrayBuffer === 'function' ? new Uint8Array(await file.arrayBuffer()) : new Uint8Array(0);
-      if (buf.length === 0) {
-        rejected.push({ name: file.name || 'image', reason: 'empty' });
-        break;
-      }
-      const dataBase64 = bytesToBase64(buf);
-      if (budgetTracker && !budgetTracker.tryAppend({ name, media_type: mediaType, encoding: 'base64', data: dataBase64 })) {
-        rejected.push({ name, reason: 'limit_exceeded' });
-        break;
-      }
-      images.push({
-        id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-        name,
-        mediaType,
-        dataBase64,
-        sizeBytes: buf.length,
-      });
-      total += bytes;
-    } catch {
-      rejected.push({ name: file.name || 'image', reason: 'read_failed' });
-      break;
-    }
-  }
-  return { images, rejected };
-}
+export { isTextAttachment, readImageFilesAsAttachments, type RemoteImageEnvelopeBudget };
 
 function formatBytesCompact(size: number): string {
   if (size < 1024) return `${size} B`;
@@ -204,6 +147,35 @@ export function attachFilesToComposerQuotes(
     }
 
     let attachedImgCount = 0;
+    const committedImages: ComposerImageAttachment[] = [];
+    const readLiveSnapshot = () => {
+      const snapshot = options?.getLiveState?.();
+      const baseImages = snapshot?.attachedImages ?? store.attachedImages ?? [];
+      const images = options?.onCommitImages ? baseImages : [...baseImages, ...committedImages];
+      const documents = snapshot?.attachedDocuments ?? store.attachedDocuments ?? [];
+      const baseQuotes = snapshot?.quotes ?? store.quotes ?? [];
+      const quotes = options?.onCommitQuote ? baseQuotes : [...baseQuotes, ...addedQuotes];
+      return {
+        images,
+        documents,
+        quotes,
+        composerText: snapshot?.composerText ?? '',
+        remoteEnvelopeConfig: snapshot?.remoteEnvelope,
+        existingBytes: images.reduce((sum, image) => sum + image.sizeBytes, 0),
+      };
+    };
+    const buildNativeBudget = (
+      snapshot: ReturnType<typeof readLiveSnapshot>,
+      extraImages: ReadonlyArray<ComposerImageAttachment> = [],
+    ): RunPayloadBudgetInput | undefined =>
+      !remote
+        ? {
+            prompt: snapshot.composerText,
+            quotes: snapshot.quotes,
+            images: [...snapshot.images, ...extraImages],
+            documents: snapshot.documents,
+          }
+        : undefined;
     if (imageFiles.length > 0 && store.addImageAttachments) {
       if (isScopeStale()) return;
       const toWireAttachment = (image: ComposerImageAttachment): RemoteAttachmentWireItem => ({
@@ -212,19 +184,6 @@ export function attachFilesToComposerQuotes(
         encoding: 'base64' as const,
         data: image.dataBase64,
       });
-      const readLiveSnapshot = () => {
-        const snapshot = options?.getLiveState?.();
-        const images = snapshot?.attachedImages ?? store.attachedImages ?? [];
-        const baseQuotes = snapshot?.quotes ?? store.quotes ?? [];
-        const quotes = options?.onCommitQuote ? baseQuotes : [...baseQuotes, ...addedQuotes];
-        return {
-          images,
-          quotes,
-          composerText: snapshot?.composerText ?? '',
-          remoteEnvelopeConfig: snapshot?.remoteEnvelope,
-          existingBytes: images.reduce((sum, image) => sum + image.sizeBytes, 0),
-        };
-      };
       const buildRemoteEnvelope = (
         snapshot: ReturnType<typeof readLiveSnapshot>,
         extraImages: ReadonlyArray<ComposerImageAttachment> = [],
@@ -245,26 +204,38 @@ export function attachFilesToComposerQuotes(
         preReadSnapshot.existingBytes,
         remote,
         buildRemoteEnvelope(preReadSnapshot),
+        buildNativeBudget(preReadSnapshot),
       );
       if (isScopeStale()) return;
 
       // If a mid-read removal freed budget before commit, continue reading remaining files against live state.
-      if (res.rejected[0]?.reason === 'limit_exceeded') {
+      if (res.rejected[0]?.reason === 'limit_exceeded' || res.rejected[0]?.reason === 'payload_too_large') {
         const postReadSnapshot = readLiveSnapshot();
-        if (postReadSnapshot.existingBytes < preReadSnapshot.existingBytes) {
+        const preDocBytes = preReadSnapshot.documents.reduce((sum, doc) => sum + doc.sizeBytes, 0);
+        const postDocBytes = postReadSnapshot.documents.reduce((sum, doc) => sum + doc.sizeBytes, 0);
+        if (postReadSnapshot.existingBytes < preReadSnapshot.existingBytes || postDocBytes < preDocBytes) {
           const decodedBytes = res.images.reduce((sum, image) => sum + image.sizeBytes, 0);
           const retryRes = await readImageFilesAsAttachments(
             imageFiles.slice(res.images.length),
             postReadSnapshot.existingBytes + decodedBytes,
             remote,
             buildRemoteEnvelope(postReadSnapshot, res.images),
+            buildNativeBudget(postReadSnapshot, res.images),
           );
           if (isScopeStale()) return;
           res = { images: [...res.images, ...retryRes.images], rejected: retryRes.rejected };
         }
       }
 
-      const pushLimitOverflowToast = () => {
+      const pushLimitOverflowToast = (payloadOverflow = false) => {
+        if (payloadOverflow) {
+          store.pushToast(
+            isEn
+              ? 'Message and attachments exceed the 32 MiB request limit. No images added.'
+              : '消息与附件合计超过 32 MiB 请求上限，本次图片未添加',
+          );
+          return;
+        }
         const limit = remote ? 10 : 20;
         const reason = remote
           ? (isEn ? 'Message and attachments' : '消息与附件合计')
@@ -274,8 +245,8 @@ export function attachFilesToComposerQuotes(
 
       const rejected = res.rejected[0];
       if (rejected) {
-        if (rejected.reason === 'limit_exceeded') {
-          pushLimitOverflowToast();
+        if (rejected.reason === 'limit_exceeded' || rejected.reason === 'payload_too_large') {
+          pushLimitOverflowToast(rejected.reason === 'payload_too_large');
         } else if (rejected.reason === 'too_large') {
           const limit = remote ? 6 : 5;
           const reason = isEn ? 'Single image' : '单张图片';
@@ -286,6 +257,7 @@ export function attachFilesToComposerQuotes(
       } else if (res.images.length > 0) {
         const commitSnapshot = readLiveSnapshot();
         const incomingBytes = res.images.reduce((sum, image) => sum + image.sizeBytes, 0);
+        const overflowsNativePayload = !remote && exceedsNativeRunBodyBudget(buildNativeBudget(commitSnapshot, res.images)!);
         const overflowsLiveBudget = remote
           ? exceedsRemoteCommandBudget(
               {
@@ -297,12 +269,13 @@ export function attachFilesToComposerQuotes(
               },
               MAX_REMOTE_COMMAND_BYTES,
             )
-          : commitSnapshot.existingBytes + incomingBytes > MAX_IMAGE_TOTAL_BYTES;
+          : commitSnapshot.existingBytes + incomingBytes > MAX_IMAGE_TOTAL_BYTES || overflowsNativePayload;
         if (overflowsLiveBudget) {
-          pushLimitOverflowToast();
+          pushLimitOverflowToast(overflowsNativePayload && commitSnapshot.existingBytes + incomingBytes <= MAX_IMAGE_TOTAL_BYTES);
         } else {
           options?.onCommitImages?.(res.images);
           store.addImageAttachments(res.images);
+          committedImages.push(...res.images);
           attachedImgCount = res.images.length;
         }
       }
@@ -310,14 +283,18 @@ export function attachFilesToComposerQuotes(
 
     let attachedDocCount = 0;
     if (documentFiles.length > 0 && !isScopeStale()) {
-      const existingDocs = options?.getLiveState?.()?.attachedDocuments ?? store.attachedDocuments ?? [];
+      const docSnapshot = readLiveSnapshot();
       const docRes = await processDocumentAttachments({
         files: documentFiles,
         isEn,
         remote,
         connectionMode: options?.connectionMode ?? store.connectionMode ?? 'server-hub',
         activeModel: options?.activeModel,
-        existingDocumentBytes: existingDocs.reduce((sum, d) => sum + d.sizeBytes, 0),
+        existingDocumentBytes: docSnapshot.documents.reduce((sum, d) => sum + d.sizeBytes, 0),
+        existingImages: docSnapshot.images,
+        existingDocuments: docSnapshot.documents,
+        promptText: docSnapshot.composerText,
+        quotes: docSnapshot.quotes,
         fetchImpl: options?.extractFetchImpl,
       });
       if (isScopeStale()) return;

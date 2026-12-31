@@ -4,7 +4,7 @@ import {
   Eye, EyeOff, FileText, Folder, FolderPlus, FolderX, GitBranch, Globe, HardDrive, Hash, History,
   Image, Keyboard, Languages, Layers, ListEnd, LogOut, MemoryStick, Menu, MessageSquareText, Minimize2, Monitor, Moon, Music2,
   Network, OctagonAlert, PanelLeftClose, PanelLeftOpen,
-  Paperclip, PencilLine, Play, Plug, Plus, Printer, Quote, RefreshCw, Search, Send, SendHorizontal,
+  Paperclip, PencilLine, Pin, Play, Plug, Plus, Printer, Quote, RefreshCw, Search, Send, SendHorizontal,
   ShieldCheck, ShoppingCart, Slash, SlidersHorizontal, Smartphone, Sparkles, Square,
   SquareCheck, SquareCode, Sun, Terminal, Trash2, Volume2, Workflow, X, type LucideIcon, type LucideProps,
 } from 'lucide-react';
@@ -65,6 +65,7 @@ export const IconMoreHorizontal = icon(Ellipsis);
 export const IconMusic = icon(Music2);
 export const IconPaperclip = icon(Paperclip);
 export const IconPhone = icon(Smartphone);
+export const IconPin = icon(Pin);
 export const IconPlay = icon(Play);
 export const IconPlug = icon(Plug);
 export const IconPlugins = icon(Blocks);

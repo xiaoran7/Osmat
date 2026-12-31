@@ -6,7 +6,8 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
-import { extractPromptVariables, matchSlashCommandPrompt, substitutePromptVariables } from '@osmat/harness';
+import { extractPromptVariables, substitutePromptVariables } from '@osmat/harness/prompt-variables';
+import { matchSlashCommandPrompt } from '@osmat/harness/slash-commands';
 import type { PromptSnippet, SlashCommandDocument } from '@osmat/protocol';
 import { insertTextAtCursor } from '../state/promptSnippetsStore';
 import { canAutoFocusInput, type ImeCompositionGuard } from '../utils/useImeCompositionGuard';
@@ -192,6 +193,7 @@ export function ComposerPromptToolbarControl({ config }: { config: ComposerPromp
 
   useEffect(() => {
     if (!pickerOpen && !pendingVariableFill) return;
+    void import('../styles/prompt-library.css');
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as Node | null;
       const targetEl = target instanceof Element ? target : null;

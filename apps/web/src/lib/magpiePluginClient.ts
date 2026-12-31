@@ -17,7 +17,7 @@ import type {
   MagpieUsageRequestRow,
   PublicMagpiePluginConfig,
 } from '@osmat/protocol';
-import { normalizeQuotaWindow, normalizeRequestRow, resolveUsageTotalTokens } from '@osmat/plugins';
+import { normalizeQuotaWindow, normalizeRequestRow, resolveUsageTotalTokens } from '@osmat/plugins/magpie-cloud-normalizers';
 import { fetchWithAndroidLoopbackAuth, resolveHubApiUrl } from '../state/productApiClient';
 
 export interface MagpieRequestOptions {

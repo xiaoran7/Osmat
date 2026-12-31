@@ -147,6 +147,15 @@ export { initializeLoopToolSurface } from './agent-loop-tool-surface.js';
 export { estimateToolSchemasTokens } from './agent-context.js';
 
 export {
+  flushDeferredPostToolNotes,
+  runPostToolUseHook,
+  runPreToolUseHook,
+  runTaskCompleteHook,
+  runTaskStartHook,
+} from './agent-loop-hooks.js';
+export type { LoopHookContext } from './agent-loop-hooks.js';
+
+export {
   estimateTranscriptTokens,
   runAdaptiveAgentLoop,
   runCompressionCommitFence,
@@ -185,6 +194,7 @@ export {
   isReadonlyToolCall,
   isStrictReadonlyToolName,
   resolveCanonicalToolName,
+  resolveEffectiveSessionAllowedTools,
   resolvePermissionPolicy,
 } from './agent-loop-approval.js';
 
@@ -226,6 +236,18 @@ export {
   substitutePromptVariables,
   substituteSlashCommandTemplate,
 } from './prompt-variables.js';
+
+export {
+  computeActiveBranchContextSummary,
+  estimateSessionEntryTokens,
+  resolveActiveBranchContextBuckets,
+  resolveContextBucketsFromSummary,
+} from './session-context-summary.js';
+export type {
+  ActiveBranchContextSummaryOptions,
+  ContextPromptBaseline,
+  ResolvedContextBuckets,
+} from './session-context-summary.js';
 
 export { extractShellIgnoreTargets } from './shell-ignore-guard.js';
 export type {

@@ -243,7 +243,7 @@ export function resolvePreferredWorkspacePath(
 // The native archive flag drives Osmat's local row. Keep the mirror discoverable for remote restore.
 export function listOsmatSessionCandidates(productStore: ProductStore) {
   const defaultModel = productStore.getSettings().defaultModelId || undefined;
-  return productStore.listSessionSummaries(true).slice(0, 60).map(s => {
+  return productStore.listSessionSummaries(true, 60).map(s => {
     const parsedTs = Date.parse(s.updatedAt);
     const activeRun = productStore.getActiveRun(s.sessionId);
     return {

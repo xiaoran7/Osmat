@@ -24,7 +24,7 @@ export function createBoardService(store: OsmatHubStore, options: OsmatProductRo
     resolveWorkspace: (path) => resolveStrictRegisteredWorkspace(path ?? options.workspace.rootDir, options),
     run: (card, runId, prompt) => executeHeadlessRun(store, options, {
       runId, sessionId: card.sessionId!, prompt, workspacePath: card.workspacePath, modelId: card.modelId,
-      permissionPolicy: unattendedPolicy(productStore.getSession(card.sessionId!)?.harnessMode),
+      permissionPolicy: unattendedPolicy(productStore.getSessionRunSettings(card.sessionId!)?.harnessMode),
     }),
     abort: (sessionId) => { productStore.abortRun(sessionId); },
   }, dataDir);

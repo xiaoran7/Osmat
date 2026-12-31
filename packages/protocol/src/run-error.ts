@@ -12,6 +12,7 @@ export type RunErrorCode =
   | 'rate_limit'
   | 'timeout_network'
   | 'context_limit'
+  | 'payload_too_large'
   | 'unknown';
 
 export const RUN_ERROR_CODES = [
@@ -20,6 +21,7 @@ export const RUN_ERROR_CODES = [
   'rate_limit',
   'timeout_network',
   'context_limit',
+  'payload_too_large',
   'unknown',
 ] as const;
 
@@ -37,6 +39,7 @@ export interface RunErrorSseEvent {
   turn: number;
   message: string;
   code?: string;
+  statusCode?: number;
   aborted?: boolean;
   usage?: WireTokenUsage;
   lastTurnUsage?: WireTokenUsage;
@@ -58,7 +61,10 @@ const RATE_LIMIT_RE =
   /(?:\b(?:http|status(?:\s*code)?|error)\s*[:=#]?\s*(?:429|529)\b|\b(?:429|529)\b|rate[\s_-]?limit|too many requests|quota[\s_-]?exceeded|insufficient_quota|exceeded.*quota|overloaded_error|\boverloaded\b|throttl)/i;
 
 const CONTEXT_LIMIT_RE =
-  /(?:\b(?:http|status(?:\s*code)?|error)\s*[:=#]?\s*413\b|context_length_exceeded|prompt is too long|maximum context length|too many tokens|exceeds.*context window|input.*too long|request_too_large|max_tokens.*exceeded|token limit|payload too large)/i;
+  /(?:context_length_exceeded|prompt is too long|maximum context length|too many tokens|exceeds.*context window|input.*too long|request_too_large|max_tokens.*exceeded|token limit)/i;
+
+const PAYLOAD_TOO_LARGE_RE =
+  /(?:\b(?:http|status(?:\s*code)?|error)\s*[:=#]?\s*413\b|\bpayload[_ -]?too[_ -]?large\b|request body exceeds|decompressed request body exceeds|\bentity too large\b)/i;
 
 const TIMEOUT_NETWORK_RE =
   /(?:\b(?:http|status(?:\s*code)?|error)\s*[:=#]?\s*(?:408|502|503|504)\b|\b(?:408|502|503|504)\s+(?:request\s+timeout|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b|timed?\s*out|timeout|econnrefused|econnreset|etimedout|enotfound|ehostunreach|enetunreach|socket hang up|fetch failed|failed to fetch|network\s*error|connection\s*(?:refused|reset|closed|dropped|lost|error)|stream interrupted|bad gateway|service unavailable|gateway timeout|连接中断)/i;
@@ -85,7 +91,8 @@ export function classifyRunError(input: RunErrorClassificationInput): RunErrorCo
   if (NO_MODEL_RE.test(message)) return 'no_model';
   if (status === 401 || status === 403 || AUTH_RE.test(message)) return 'auth';
   if (status === 429 || status === 529 || RATE_LIMIT_RE.test(message) || isQuotaExhausted(message)) return 'rate_limit';
-  if (status === 413 || CONTEXT_LIMIT_RE.test(message)) return 'context_limit';
+  if (CONTEXT_LIMIT_RE.test(message)) return 'context_limit';
+  if (status === 413 || PAYLOAD_TOO_LARGE_RE.test(message)) return 'payload_too_large';
   if (
     status === 408 ||
     status === 502 ||

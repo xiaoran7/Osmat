@@ -76,6 +76,7 @@ export const CORE_MESSAGES_EN = {
     rate_limit: { label: 'Rate limit or quota reached', hint: 'The model is rate-limited or out of quota. Retry shortly or switch models.' },
     timeout_network: { label: 'Network or request timeout', hint: 'Connection to the model service failed or timed out. Check your network and retry.' },
     context_limit: { label: 'Context limit exceeded', hint: 'Conversation context is too long. Shorten the prompt or start a new chat.' },
+    payload_too_large: { label: 'Request payload too large', hint: 'Message and attachments exceed the 32 MiB limit. Remove some attachments or shorten the prompt and try again.' },
     unknown: { label: 'Run failed', hint: 'This run did not complete. You can retry directly.' },
   },
   cardFilesTitle: 'Workspace Files',

@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   fetchRemoteEventsPage, type RemoteEventEnvelope, type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { firstPromptTitle } from '../lib/codexTranscript';
 import { hasTranscriptContent } from './agentHubDiff';
+import type { AgentHubPollerGate } from './agentHubPollerGate';
 import { getPromptTitleVersion, setCachedRemoteSessionEvents, subscribePromptTitleVersion } from './agentHubPreload';
 import type { ActiveRemoteTarget } from './useAgentHubActions';
 
@@ -34,12 +35,20 @@ export function promptTitleFromEvents(events: readonly RemoteEventEnvelope[]) {
   return undefined;
 }
 
+export type RemoteSessionTitlesGuard = Pick<
+  AgentHubPollerGate,
+  'isPaused' | 'isCoolingDown' | 'onAuthError' | 'onRateLimited'
+>;
+
 export function useRemoteSessionTitles(
   endpoint: string, sessions: RemoteSessionInfo[], runners: RemoteRunnerInfo[], online: boolean,
   peek: (target: ActiveRemoteTarget) => { promptTitle?: string } | undefined,
   active: ActiveRemoteTarget | null,
+  guard?: RemoteSessionTitlesGuard,
 ) {
   const [titles, setTitles] = useState(() => new Map<string, string>());
+  const guardRef = useRef(guard);
+  guardRef.current = guard;
   const pending = useMemo(() => {
     if (!online) return [];
     const byNative = new Map(sessions.map(session => [
@@ -57,7 +66,8 @@ export function useRemoteSessionTitles(
     }) : []);
   }, [sessions, runners, online, active]);
   const saveData = Boolean(typeof navigator !== 'undefined' && (navigator as unknown as { connection?: { saveData?: boolean } }).connection?.saveData);
-  const target = saveData || titles.size >= MAX_TITLE_PROBES
+  const pausedOrCooling = Boolean(guard?.isPaused() || guard?.isCoolingDown());
+  const target = pausedOrCooling || saveData || titles.size >= MAX_TITLE_PROBES
     ? undefined
     : pending.find(item => !titles.has(titleKey(item.runnerId, item.providerSessionId)));
   const { runnerId, hubSessionId, provider, providerSessionId, localDirect } = target ?? {};
@@ -66,9 +76,11 @@ export function useRemoteSessionTitles(
   }, [endpoint]);
   useEffect(() => {
     if (!runnerId || !hubSessionId || !providerSessionId) return;
+    if (guardRef.current?.isPaused() || guardRef.current?.isCoolingDown()) return;
     const controller = new AbortController();
     const signal = controller.signal;
     const timer = window.setTimeout(async () => {
+      if (signal.aborted || guardRef.current?.isPaused() || guardRef.current?.isCoolingDown()) return;
       const key = titleKey(runnerId, providerSessionId);
       const existing = peek({ runnerId, hubSessionId });
       let title = existing?.promptTitle;
@@ -78,6 +90,14 @@ export function useRemoteSessionTitles(
           { provider, providerSessionId, snapshotOnly: localDirect }, false, true,
         ).catch(() => null);
         if (signal.aborted) return;
+        if (response?.status === 401 || response?.status === 403) {
+          guardRef.current?.onAuthError();
+          return;
+        }
+        if (response?.status === 429) {
+          guardRef.current?.onRateLimited(response.retryAfterMs);
+          return;
+        }
         const events = response?.data?.events ?? [];
         if (response?.ok) {
           title = promptTitleFromEvents(events);

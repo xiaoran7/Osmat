@@ -4,9 +4,11 @@
  * Author: Tanner
  */
 import { randomUUID } from 'node:crypto';
-import type { RunStreamSseEvent, ToolApprovalDecision, WireUserMessage } from '@osmat/protocol';
+import { MAX_RUN_BODY_BYTES, type RunStreamSseEvent, type ToolApprovalDecision, type WireUserMessage } from '@osmat/protocol';
 import type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState } from './product-store-helpers.js';
 import { findSteerConfigMismatch, type SteerRunConfig } from './steer-config.js';
+
+export { MAX_RUN_BODY_BYTES };
 
 export type { ActiveRunController, ActiveRunSummary, PendingRunApprovalState };
 
@@ -28,7 +30,6 @@ const MAX_BUFFERED_EVENTS_PER_RUN = 1024;
 const MAX_DELTA_EVICTION_PREFIX = 64;
 const FINISHED_RUN_TTL_MS = 60_000;
 const MAX_RECENT_FINISHED_RUNS = 32;
-export const MAX_RUN_BODY_BYTES = 32 * 1024 * 1024;
 export const DEFAULT_RUN_DRAIN_TIMEOUT_MS = 500;
 
 export interface RunDrainResult {
@@ -55,6 +56,7 @@ export class ProductRunRegistry {
   private readonly activeRuns = new Map<string, ActiveRunController>();
   private readonly activeRunsBySession = new Map<string, Set<ActiveRunController>>();
   private readonly recentFinished = new Map<string, ActiveRunController>();
+  private expiryTimer?: NodeJS.Timeout;
 
   private removeSessionRunRef(ctrl: ActiveRunController): void {
     const group = this.activeRunsBySession.get(ctrl.sessionId);
@@ -66,7 +68,7 @@ export class ProductRunRegistry {
   private pruneRecentFinished(): void {
     const now = Date.now();
     for (const [id, ctrl] of this.recentFinished) {
-      if (ctrl.finishedAtMs && now - ctrl.finishedAtMs > FINISHED_RUN_TTL_MS) {
+      if (ctrl.finishedAtMs !== undefined && now - ctrl.finishedAtMs > FINISHED_RUN_TTL_MS) {
         this.recentFinished.delete(id);
       }
     }
@@ -74,6 +76,14 @@ export class ProductRunRegistry {
       const oldest = this.recentFinished.keys().next().value;
       if (oldest === undefined) break;
       this.recentFinished.delete(oldest);
+    }
+    const oldestFinish = this.recentFinished.values().next().value?.finishedAtMs;
+    if (!this.expiryTimer && oldestFinish !== undefined) {
+      this.expiryTimer = setTimeout(() => {
+        this.expiryTimer = undefined;
+        this.pruneRecentFinished();
+      }, oldestFinish + FINISHED_RUN_TTL_MS + 1 - now);
+      this.expiryTimer.unref();
     }
   }
 

@@ -8,6 +8,7 @@ import type { MessageCatalog } from '../i18n/messages';
 import { getAgentBrandMeta } from '../lib/agenthubSessionTree';
 import { buildExportPaletteEntries } from '../lib/commandPaletteExportEntries';
 import { buildModelPaletteEntries } from '../lib/commandPaletteModelEntries';
+import { buildWorkspacePaletteEntries } from '../lib/commandPaletteWorkspaceEntries';
 import { runRemoteSessionExport, type SessionExportAction } from '../lib/sessionExport';
 import { selectModelProfile } from '../state/modelProviderProfiles';
 import type { AgentHubGlobalStore } from '../state/useAgentHubStore';
@@ -15,7 +16,7 @@ import type { OsmatProductStore } from '../types/product';
 import type { PrimaryStageId } from '../utils/experienceContinuity';
 import { resolveShortcutEntry, type ShortcutKeybindingsMap } from '../utils/shortcutKeybindings';
 
-export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'models' | 'sessions' | 'messages' | 'skills';
+export type PaletteGroupKey = 'remote' | 'pages' | 'actions' | 'models' | 'workspaces' | 'sessions' | 'messages' | 'skills';
 export type PaletteCapBucket = 'remoteSessions' | 'localSessions';
 
 export const PALETTE_GROUP_ORDER: readonly PaletteGroupKey[] = [
@@ -23,6 +24,7 @@ export const PALETTE_GROUP_ORDER: readonly PaletteGroupKey[] = [
   'pages',
   'actions',
   'models',
+  'workspaces',
   'sessions',
   'messages',
   'skills',
@@ -39,6 +41,11 @@ export interface PaletteEntry {
   updated?: number;
   label: string;
   snippet?: string;
+  roleTag?: string;
+  matchCount?: number;
+  expandKey?: string;
+  expanded?: boolean;
+  isSubHit?: boolean;
   badge?: string;
   keywords: string;
   run: () => void;
@@ -60,6 +67,7 @@ export function filterPaletteEntries(entries: readonly PaletteEntry[], query: st
     pages: [],
     actions: [],
     models: [],
+    workspaces: [],
     sessions: [],
     messages: [],
     skills: [],
@@ -100,6 +108,7 @@ export interface BuildCommandPaletteItemsParams {
   isEn: boolean;
   t: MessageCatalog;
   keybindings?: ShortcutKeybindingsMap;
+  pinnedModelIds?: readonly string[];
   onClose: () => void;
   onSwitchStage?: (next: PrimaryStageId, opts?: { clearRemote?: boolean }) => void;
   onOpenAgentHubSidebar?: () => void;
@@ -122,6 +131,7 @@ export function buildCommandPaletteItems({
   isEn,
   t,
   keybindings,
+  pinnedModelIds,
   onClose,
   onSwitchStage,
   onOpenAgentHubSidebar,
@@ -373,6 +383,7 @@ export function buildCommandPaletteItems({
       hasActiveRemoteSession: Boolean(activeRemote),
       models: store.models ?? [],
       selectedModelId: store.selectedModelId ?? '',
+      pinnedModelIds,
       profiles: store.settings?.modelProfiles,
       activeProfileId: store.settings?.activeModelProfileId,
       labels: {
@@ -380,6 +391,7 @@ export function buildCommandPaletteItems({
         profileEntryLabel: t.cmdkSwitchProfileLabel,
         currentBadge: t.cmdkBadgeCurrent,
         profileBadge: t.cmdkBadgeProvider,
+        pinnedBadge: t.cmdkBadgePinned,
       },
       onSelectModel: (modelId) => {
         onClose();
@@ -388,6 +400,24 @@ export function buildCommandPaletteItems({
       onSelectProfile: (profile) => {
         onClose();
         void selectModelProfile(store, profile);
+      },
+    }),
+  );
+
+  list.push(
+    ...buildWorkspacePaletteEntries({
+      isPlatformGateway,
+      workspaces: store.workspaces ?? [],
+      selectedWorkspacePath: store.selectedWorkspacePath ?? '',
+      activeSessionWorkspacePath: store.activeSession?.workspacePath,
+      platform: store.hostCapabilities?.platform,
+      labels: {
+        currentBadge: t.cmdkBadgeCurrent,
+      },
+      onSelectWorkspace: (workspacePath) => {
+        onClose();
+        onSwitchStage?.('local', { clearRemote: true });
+        void store.selectWorkspacePath(workspacePath);
       },
     }),
   );

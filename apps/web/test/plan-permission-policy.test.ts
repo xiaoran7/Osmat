@@ -66,6 +66,7 @@ import {
   AgentHubComposerPopover,
   ComposerRemoteLaunchPermissionControl,
 } from '../src/components/ComposerRemoteControls';
+import { PromptSkillsMemoryPage } from '../src/components/PromptSkillsMemoryPage';
 import { compileProductPrompt } from '../src/state/productApiClient';
 import { resetActiveConnectionInfo, setActiveConnectionInfo } from '../src/state/productBootstrapConn';
 import { compileStandalonePrompt } from '../src/state/productSseClient';
@@ -357,5 +358,46 @@ describe('@osmat/web — plan permission policy across local & remote composers'
     expect(standaloneDefault.combinedText).not.toContain('<plan_mode_readonly>');
     expect(standaloneDefault.activeToolNames).toContain('write_file');
     expect(standaloneDefault.activeToolNames).toContain('exec_shell');
+  });
+
+  it('renders PromptSkillsMemoryPage Tools tab in Plan Mode with read-only pill and no mutating tools', () => {
+    const store = {
+      connectionMode: 'standalone',
+      gatewayBaseUrl: '',
+      hostCapabilities: { platform: 'browser', workspaceRoot: '/ws', adbDevicesCount: 0 },
+      selectedModelId: 'claude-opus-4.6',
+      selectedWorkspacePath: '/ws',
+      models: [],
+      skills: [],
+      commands: [],
+      settings: { promptSnippets: [] },
+      rulesSummary: { enabledCount: 0 },
+      permissionPolicy: 'plan',
+      compiledPrompt: {
+        layers: [],
+        combinedText: '<plan_mode_readonly>',
+        systemBlocks: [],
+        totalTokens: 100,
+        toolSchemaTokens: 50,
+        stablePrefixHash: 'plan-prefix',
+        cachePrefixPreserved: true,
+        compiledAt: '2026-12-28T00:00:00Z',
+        activeSkillIds: [],
+        activeToolNames: ['read_file', 'todo_write'],
+      },
+      activeSession: null,
+      refreshCompiledPrompt: vi.fn(async () => {}),
+      refreshBootstrap: vi.fn(async () => {}),
+      pushToast: vi.fn(),
+    } as unknown as OsmatProductStore;
+
+    const html = renderToStaticMarkup(
+      createElement(PromptSkillsMemoryPage, { store, initialTab: 'tools' }),
+    );
+    expect(html).toContain('data-plan-mode-readonly="true"');
+    expect(html).toContain('read_file');
+    expect(html).not.toContain('>write_file<');
+    expect(html).not.toContain('>edit_file<');
+    expect(html).not.toContain('>exec_shell<');
   });
 });

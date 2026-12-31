@@ -7,7 +7,7 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type {
   CompiledSystemPrompt, DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane,
-  FileCheckpointRecord, HarnessMode, ModelDescriptor, ModelStrengthProfile,
+  FileCheckpointRecord, HarnessMode, ModelDescriptor, ModelGenerationParams, ModelStrengthProfile,
   PermissionPolicy, PersistentChatSession, ProductHostCapabilities, SessionTreeEntry,
   SkillDocument, WorkspaceDirectoryEntry,
 } from '@osmat/protocol';
@@ -112,6 +112,7 @@ export interface GatewaySwitchResetDeps {
   setSelectedAgentIdState: Dispatch<SetStateAction<string>>;
   setSelectedModelIdState: Dispatch<SetStateAction<string>>;
   setEffortLevelState: Dispatch<SetStateAction<ProductEffortLevel>>;
+  setDraftGenerationParams?: Dispatch<SetStateAction<ModelGenerationParams | undefined>>;
   setHarnessModeState: Dispatch<SetStateAction<HarnessMode>>;
   setPermissionPolicyState?: Dispatch<SetStateAction<PermissionPolicy | null>>;
   setStrengthProfileState: Dispatch<SetStateAction<ModelStrengthProfile>>;
@@ -201,6 +202,7 @@ export function resetStateForGatewaySwitch(
   deps.setSelectedAgentIdState('osmat');
   deps.setSelectedModelIdState(DEFAULT_PRODUCT_SETTINGS.defaultModelId);
   deps.setEffortLevelState('');
+  deps.setDraftGenerationParams?.(undefined);
   deps.setHarnessModeState(DEFAULT_PRODUCT_SETTINGS.defaultHarnessMode);
   deps.setPermissionPolicyState?.(null);
   deps.setStrengthProfileState('auto');

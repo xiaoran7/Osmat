@@ -21,8 +21,10 @@ import { readHistoryStart } from '../utils/experienceContinuity';
 import { useBranchPagerFocusRestore } from '../utils/readingControlFocus';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { LiveTurnProgress } from './LiveTurnProgress';
+import { IconClose } from './Icons';
 import { buildCompareSiblingMap, MultiModelCompareGroup } from './MultiModelCompareGroup';
 import { OsmatHistoricalTurns } from './OsmatHistoricalTurns';
+import type { TimelineFindHiddenTargetNotice } from './TimelineFindBar';
 import type { TimelineFindActiveState } from './TimelineFindController';
 import { JumpToLatest } from './TimelineMessageActions';
 import { TurnRestoreDialog } from './TurnRestoreDialog';
@@ -90,6 +92,10 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
 
   const session = store.activeSession;
   const sessionId = session?.sessionId ?? '';
+  const activeJumpTarget = store.searchJumpTarget?.sessionId === sessionId ? store.searchJumpTarget : null;
+  const activeJumpKey = activeJumpTarget ? `${activeJumpTarget.sessionId}:${activeJumpTarget.entryId}` : '';
+  const [revealedToolJumpKey, setRevealedToolJumpKey] = useState('');
+  const effectiveShowToolActivity = showToolActivity || (Boolean(activeJumpKey) && revealedToolJumpKey === activeJumpKey);
   const allEntries = session?.entries ?? [];
   const prevSiblingBranchesRef = useRef<Map<string, BranchSiblingInfo>>(new Map());
   const serverSiblingBranches = store.activeSessionPagination?.siblingBranches;
@@ -135,6 +141,30 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     prevBlocksRef.current = next;
     return next;
   }, [entries, isStreamingSession, mergeAdjacentTools]);
+  const isJumpTargetHiddenTool = useMemo(
+    () => Boolean(
+      !effectiveShowToolActivity
+        && activeJumpTarget
+        && blocks.some((b) => b.kind === 'tool_group' && b.items.some((i) => i.id === activeJumpTarget.entryId)),
+    ),
+    [activeJumpTarget, blocks, effectiveShowToolActivity],
+  );
+  const localHiddenToolNotice = useMemo<TimelineFindHiddenTargetNotice | null>(
+    () => (isJumpTargetHiddenTool
+      ? {
+          message: locale === 'en' ? 'Matched tool activity is hidden by display settings.' : '命中的工具活动已按显示偏好隐藏。',
+          actionLabel: locale === 'en' ? 'Show tool activity' : '显示工具活动',
+          onAction: () => setRevealedToolJumpKey(activeJumpKey),
+          ...(store.clearSearchJumpTarget
+            ? {
+                dismissLabel: locale === 'en' ? 'Dismiss' : '关闭',
+                onDismiss: store.clearSearchJumpTarget,
+              }
+            : {}),
+        }
+      : null),
+    [activeJumpKey, isJumpTargetHiddenTool, locale, store.clearSearchJumpTarget],
+  );
   const modelById = useMemo(() => new Map(store.models.map((m) => [m.id, m])), [store.models]);
   const prevVisibleToolGroupsRef = useRef<Map<string, Extract<TimelineBlock, { kind: 'tool_group' }>>>(new Map());
   const visibleBlocks = useMemo(() => {
@@ -147,7 +177,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         next.push(b);
         continue;
       }
-      const nextItems = showToolActivity || b.items.length === 0 ? b.items : EMPTY_TOOL_ITEMS;
+      const nextItems = effectiveShowToolActivity || b.items.length === 0 ? b.items : EMPTY_TOOL_ITEMS;
       const nextThinking = showReasoning || !b.thinkingSegments || b.thinkingSegments.length === 0
         ? b.thinkingSegments
         : EMPTY_THINKING_SEGMENTS;
@@ -167,7 +197,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     }
     prevVisibleToolGroupsRef.current = nextGroups;
     return next;
-  }, [blocks, showReasoning, showToolActivity]);
+  }, [blocks, showReasoning, effectiveShowToolActivity]);
 
   const rawFindQuery = store.findInChatOpen ? store.findInChatQuery.trim() : '';
   const findQuery = store.findInChatOpen ? (findState.findQuery || rawFindQuery) : '';
@@ -213,14 +243,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   }, [visibleBlocks]);
 
   const sessionScopeKey = session ? `local:${session.sessionId}` : '';
-  const activeJumpTarget = store.searchJumpTarget?.sessionId === sessionId ? store.searchJumpTarget : null;
   const windowPinRef = useRef<NativeWindowPinState>(EMPTY_NATIVE_WINDOW_PIN);
   // While reading, keep the first rendered block fixed as new turns arrive or display prefs toggle.
   const defaultHiddenEarlierCount = activeJumpTarget ? 0 : Math.min(
     readHistoryStart(sessionScopeKey) ?? visibleBlocks.length,
     Math.max(0, visibleBlocks.length - windowLimit),
   );
-  const windowPrefKey = `${showToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}`;
+  const windowPrefKey = `${effectiveShowToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}`;
   const resolvedHistoryWindow = resolveStableHistoryStart({
     blocks: visibleBlocks,
     defaultHidden: defaultHiddenEarlierCount,
@@ -292,7 +321,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     if (viewportStage.jumpToMessage(activeJumpTarget.entryId, 0)) {
       scrolledJumpKeyRef.current = jumpKey;
     }
-  }, [activeJumpTarget, entries.length, visibleBlocks.length, viewportStage.jumpToMessage]);
+  }, [activeJumpTarget, effectiveShowToolActivity, entries.length, visibleBlocks.length, viewportStage.jumpToMessage]);
   const expandHistory = (start: number) => {
     windowPinRef.current = EMPTY_NATIVE_WINDOW_PIN;
     viewportStage.keepHistoryPosition(start);
@@ -485,7 +514,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
       {liveRun ? (
         <LiveStreamingTurn
           sessionId={session.sessionId} liveRun={liveRun} showReasoning={showReasoning}
-          showToolActivity={showToolActivity} findQuery={findQuery} onStreamingFrame={viewportStage.notifyStreamingFrame}
+          showToolActivity={effectiveShowToolActivity} findQuery={findQuery} onStreamingFrame={viewportStage.notifyStreamingFrame}
         />
       ) : null}
       {liveCompareRun ? (
@@ -508,6 +537,29 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     </>
   );
 
+  const renderHiddenToolNotice = (notice: TimelineFindHiddenTargetNotice) => (
+    <div className="timeline-find-notice" role="status">
+      <span>{notice.message}</span>
+      <button
+        type="button"
+        className="btn btn-compact timeline-find-notice-btn"
+        onClick={notice.onAction}
+      >
+        {notice.actionLabel}
+      </button>
+      {notice.onDismiss ? (
+        <button
+          type="button"
+          className="remote-search-clear"
+          aria-label={notice.dismissLabel ?? (locale === 'en' ? 'Dismiss' : '关闭')}
+          onClick={notice.onDismiss}
+        >
+          <IconClose size={12} />
+        </button>
+      ) : null}
+    </div>
+  );
+
   const ssrFindFallback = ssrFindSummary ? (
     <div className="chat-find-bar-slot">
       <div className="chat-find-bar" role="search" aria-label={t.findInChat}>
@@ -517,6 +569,11 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
         <button type="button" disabled={ssrFindSummary.total === 0} aria-label={locale === 'en' ? 'Previous match' : '上一个匹配'} />
         <button type="button" disabled={ssrFindSummary.total === 0} aria-label={locale === 'en' ? 'Next match' : '下一个匹配'} />
       </div>
+      {localHiddenToolNotice ? renderHiddenToolNotice(localHiddenToolNotice) : null}
+    </div>
+  ) : localHiddenToolNotice ? (
+    <div className="timeline-find-bar-slot">
+      {renderHiddenToolNotice(localHiddenToolNotice)}
     </div>
   ) : null;
 
@@ -548,8 +605,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
             olderHistoryError={olderHistoryError}
             onLoadFullHistory={loadFullHistory ? handleLoadFullHistory : undefined}
             onClose={closeFindInChat}
+            hiddenTargetNotice={localHiddenToolNotice}
           />
         </Suspense>
+      ) : localHiddenToolNotice ? (
+        <div className="timeline-find-bar-slot">
+          {renderHiddenToolNotice(localHiddenToolNotice)}
+        </div>
       ) : null}
       <div ref={timelineRef} className="remote-timeline" tabIndex={-1} aria-label="Timeline">
         <div role="status" aria-live="polite" aria-atomic="true" className="visually-hidden">{announcedFindStatus}</div>
@@ -626,7 +688,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
           isAnySessionStreaming={isAnySessionStreaming}
           isMobile={isMobile}
           showReasoning={showReasoning}
-          showToolActivity={showToolActivity}
+          showToolActivity={effectiveShowToolActivity}
           mergeAdjacentTools={mergeAdjacentTools}
           showTimestamps={showTimestamps}
           showSuggestedReplies={showSuggestedReplies && !hasModelSuggestion}

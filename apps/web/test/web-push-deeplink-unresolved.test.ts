@@ -71,7 +71,8 @@ vi.mock('react', () => ({
   },
 }));
 
-import { STORE_TOAST_MESSAGES_EN, STORE_TOAST_MESSAGES_ZH } from '../src/i18n/storeToastMessages';
+import { STORE_TOAST_MESSAGES_EN } from '../src/i18n/storeToastMessagesEn';
+import { STORE_TOAST_MESSAGES_ZH } from '../src/i18n/storeToastMessagesZh';
 import { PlatformGatewayContext } from '../src/lib/platformGateway';
 import { OSMAT_OPEN_REMOTE_SESSION_MESSAGE } from '../src/lib/remoteDeepLink';
 import { useWebPushDeepLink, type UseWebPushDeepLinkParams } from '../src/state/useWebPushDeepLink';

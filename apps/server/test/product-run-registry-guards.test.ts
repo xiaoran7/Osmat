@@ -52,6 +52,26 @@ describe('ProductRunRegistry controller-identity guards and immutable replay', (
     vi.useRealTimers();
   });
 
+  it('releases finished replay while idle without shortening a replacement run’s window', () => {
+    vi.useFakeTimers();
+    const registry = new ProductRunRegistry();
+    const retained = (registry as unknown as { recentFinished: Map<string, unknown> }).recentFinished;
+    registry.registerRun('reused', 'one');
+    registry.finishRun('reused');
+    registry.registerRun('aborted', 'two');
+    registry.abortSessionRun('two');
+    vi.advanceTimersByTime(20_000);
+    registry.registerRun('reused', 'one');
+    registry.pushRunEvent('reused', { type: 'run_error', sessionId: 'one', turn: 1, message: 'new' });
+    registry.finishRun('reused');
+    vi.advanceTimersByTime(40_001);
+    expect([...retained.keys()]).toEqual(['reused']);
+    expect(registry.subscribeRun('reused', 0, () => {}).replay[0]?.event).toMatchObject({ message: 'new' });
+    vi.advanceTimersByTime(20_000);
+    expect(retained.size).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('prevents a superseded run sharing runId from mutating replacement run state', () => {
     const registry = new ProductRunRegistry();
     const ctrl1 = registry.registerRun('shared_run', 'sess_guard');

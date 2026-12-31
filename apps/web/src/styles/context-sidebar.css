@@ -118,7 +118,8 @@
 
 .osmat-context-sidebar.is-chat-drawer {
   position: fixed; inset: auto 0 var(--vv-bottom-inset, 0px) auto; z-index: 160;
-  width: min(92vw, 400px); min-width: 0; height: var(--vvh, 100dvh); padding-top: var(--safe-top);
+  width: min(calc(92vw / var(--osmat-css-zoom, 1)), 400px); min-width: 0;
+  height: var(--vvh, calc(100dvh / var(--osmat-css-zoom, 1))); padding-top: var(--safe-top);
   border-radius: 18px 0 0 18px; box-shadow: var(--cds-shadow-lg);
 }
 @media (prefers-reduced-motion: no-preference) {
@@ -146,16 +147,47 @@
 .ctx-sidebar-header .remote-icon-btn { flex: none; width: 40px; height: 40px; }
 
 .ctx-subagents { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 0; }
+.ctx-subagents.is-preview { position: relative; min-height: 0; overflow: hidden; }
+.ctx-subagents.is-preview .ah-preview-footer { flex-shrink: 0; }
 .ctx-subagent-parent {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
   margin: 8px 10px 10px; font-size: .9375rem; line-height: 1.45; overflow-wrap: anywhere;
+  flex-shrink: 0;
 }
 .ctx-subagents .ah-tree-subrow { min-height: 54px; padding: 10px; border-radius: 12px; }
 .ctx-subagents .ah-tree-subtitle { font-size: .9375rem; }
 .ctx-subagents .ah-tree-submeta { color: var(--remote-secondary); font-size: .8125rem; overflow-wrap: anywhere; }
 .ctx-subagents .ah-tree-subdot.is-running { background: var(--cds-clay-ink); }
 .ctx-subagent-empty { margin: auto; display: grid; gap: 12px; justify-items: center; color: var(--remote-secondary); }
-.ctx-subagent-log { padding: 0 10px 10px; font-size: .9375rem; overflow-wrap: anywhere; }
+.ctx-subagent-log-stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.ctx-subagent-log {
+  position: relative; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  scrollbar-gutter: stable; padding: 0 10px 12px; font-size: .9375rem; overflow-wrap: anywhere;
+}
+.ctx-subagent-window-bar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 8px;
+  margin: 0 0 10px; padding: 7px 10px; border-radius: 10px;
+  border: 1px solid var(--remote-line); background: var(--well-bg, var(--cds-surface-0));
+  font-size: .8125rem; color: var(--remote-secondary);
+}
+.ctx-subagent-window-count { font-weight: 500; font-variant-numeric: tabular-nums; }
+.ctx-subagent-window-actions { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.ctx-subagent-window-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 28px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--remote-line); background: var(--remote-surface);
+  color: var(--remote-ink); font: inherit; font-size: .78125rem; font-weight: 500;
+  font-variant-numeric: tabular-nums; cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.ctx-subagent-window-btn:hover { background: var(--remote-hover); }
+.ctx-subagent-window-btn:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) {
+  .ctx-subagent-window-btn { transition: none; }
+}
+.ctx-subagent-open-btn { margin-top: auto; flex-shrink: 0; }
+.ctx-subagent-log:focus-visible { outline: 2px solid var(--cds-clay); outline-offset: -2px; border-radius: 10px; }
+.ctx-subagents .remote-icon-btn[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 @media (hover: hover) {
   .ctx-subagents .ah-tree-subrow:hover { background: var(--remote-hover); }
 }

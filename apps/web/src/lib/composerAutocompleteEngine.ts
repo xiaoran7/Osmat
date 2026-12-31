@@ -4,7 +4,7 @@
  * Author: Tanner
  */
 import type { ModelDescriptor, SkillDocument, SlashCommandDocument, WorkspaceTreeFileItem } from '@osmat/protocol';
-import { BUILTIN_SLASH_COMMAND_IDS } from '@osmat/harness';
+import { BUILTIN_SLASH_COMMAND_IDS } from '@osmat/harness/slash-commands';
 import type { NativeSlashCommand } from './agentSlashCommands';
 import {
   buildTypedArgumentMentionItem,

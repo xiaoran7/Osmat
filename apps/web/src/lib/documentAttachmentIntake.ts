@@ -10,13 +10,18 @@
  * Author: Tanner
  */
 import {
+  createNativeRunBodyBudgetTracker,
   MAX_DOCUMENT_FILE_BYTES,
   MAX_DOCUMENT_TOTAL_BYTES,
   MAX_EXTRACT_DOCUMENT_BYTES,
   MAX_EXTRACTED_DOCUMENT_CHARS,
+  MAX_RUN_BODY_BYTES,
   type ModelDescriptor,
+  type RunPayloadDocumentBudgetItem,
+  type RunPayloadImageBudgetItem,
 } from '@osmat/protocol';
-import { modelSupportsPdfInput, protocolSupportsNativePdf } from '@osmat/plugins';
+import { protocolSupportsNativePdf } from '@osmat/plugins/wire-documents';
+import { modelSupportsPdfInput } from '@osmat/plugins/wire-protocol-helpers';
 import type { ComposerDocumentAttachment, ConnectionRuntimeMode } from '../types/product';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { fetchWithLoopbackTokenRetry } from '../state/productSseReplayRecovery';
@@ -157,6 +162,10 @@ export interface DocumentIntakeParams {
   connectionMode?: ConnectionRuntimeMode;
   activeModel?: Pick<ModelDescriptor, 'modalities' | 'modalitiesUnknown' | 'preferredWireApi'> | null;
   existingDocumentBytes?: number;
+  existingImages?: ReadonlyArray<RunPayloadImageBudgetItem>;
+  existingDocuments?: ReadonlyArray<RunPayloadDocumentBudgetItem>;
+  promptText?: string;
+  quotes?: ReadonlyArray<{ label: string; text: string }>;
   fetchImpl?: DocumentExtractFetchFn;
   extractEndpointUrl?: string;
 }
@@ -169,16 +178,32 @@ export async function processDocumentAttachments(params: DocumentIntakeParams): 
     connectionMode = 'server-hub',
     activeModel,
     existingDocumentBytes = 0,
+    existingImages = [],
+    existingDocuments,
+    promptText = '',
+    quotes = [],
     fetchImpl,
     extractEndpointUrl,
   } = params;
 
   const documents: ComposerDocumentAttachment[] = [];
-  const quotes: Array<{ label: string; text: string }> = [];
+  const quotesOut: Array<{ label: string; text: string }> = [];
   const errors: string[] = [];
   let totalDocBytes = Math.max(0, existingDocumentBytes);
   const nativePdfEligible = !remote && modelSupportsNativePdfDelivery(activeModel);
   const hasServerHub = connectionMode === 'server-hub';
+  const nativeBudgetTracker = nativePdfEligible
+    ? createNativeRunBodyBudgetTracker({
+        prompt: promptText,
+        quotes,
+        images: existingImages,
+        documents: existingDocuments ?? (totalDocBytes > 0 ? [{ mediaType: 'application/pdf', sizeBytes: totalDocBytes }] : []),
+      })
+    : null;
+  const payloadLimitMiB = Math.round(MAX_RUN_BODY_BYTES / (1024 * 1024));
+  const payloadLimitMessage = isEn
+    ? `Message and attachments exceed the ${payloadLimitMiB} MiB request limit.`
+    : `消息与附件合计超过 ${payloadLimitMiB} MiB 请求上限`;
 
   for (const file of files) {
     const fileName = file.name || 'document';
@@ -216,6 +241,10 @@ export async function processDocumentAttachments(params: DocumentIntakeParams): 
         );
         continue;
       }
+      if (nativeBudgetTracker && !nativeBudgetTracker.canFitDocument({ mediaType: 'application/pdf', name: fileName, sizeBytes: file.size })) {
+        errors.push(payloadLimitMessage);
+        continue;
+      }
       try {
         const buf = new Uint8Array(await file.arrayBuffer());
         if (buf.length === 0) {
@@ -226,11 +255,16 @@ export async function processDocumentAttachments(params: DocumentIntakeParams): 
           errors.push(formatExtractErrorToast(fileName, 'corrupted_document', undefined, isEn));
           continue;
         }
+        const dataBase64 = bytesToBase64(buf);
+        if (nativeBudgetTracker && !nativeBudgetTracker.tryAppendDocument({ mediaType: 'application/pdf', name: fileName, dataBase64 })) {
+          errors.push(payloadLimitMessage);
+          continue;
+        }
         documents.push({
           id: `doc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           name: fileName,
           mediaType: 'application/pdf',
-          dataBase64: bytesToBase64(buf),
+          dataBase64,
           sizeBytes: buf.length,
         });
         totalDocBytes += buf.length;
@@ -294,7 +328,7 @@ export async function processDocumentAttachments(params: DocumentIntakeParams): 
             ? `\n...(truncated to ${payload.text.length} of ${payload.totalChars ?? payload.text.length} chars, original ${sizeStr})`
             : `\n...(已截断，显示 ${payload.text.length}/${payload.totalChars ?? payload.text.length} 字符，原文件 ${sizeStr})`)
         : '';
-      quotes.push({ label, text: `${payload.text}${truncationSuffix}` });
+      quotesOut.push({ label, text: `${payload.text}${truncationSuffix}` });
     } catch {
       errors.push(
         isEn
@@ -304,5 +338,5 @@ export async function processDocumentAttachments(params: DocumentIntakeParams): 
     }
   }
 
-  return { documents, quotes, errors };
+  return { documents, quotes: quotesOut, errors };
 }

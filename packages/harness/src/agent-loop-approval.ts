@@ -253,10 +253,19 @@ function describeStrictApprovalTarget(
   return exposedName;
 }
 
+export function resolveEffectiveSessionAllowedTools(
+  localAllowedTools: ReadonlySet<string>,
+  getSessionAllowedTools?: () => readonly string[] | ReadonlySet<string>,
+): ReadonlySet<string> {
+  if (!getSessionAllowedTools) return localAllowedTools;
+  const live = getSessionAllowedTools();
+  return live instanceof Set ? live : new Set(live);
+}
+
 export function evaluateToolApprovalRequirement(params: {
   call: WireToolCall;
   policy: PermissionPolicy;
-  sessionAllowedTools: Set<string>;
+  sessionAllowedTools: ReadonlySet<string>;
   autoApprove?: AutoApproveSettings;
   extraToolAliases?: ReadonlyMap<string, string>;
 }): Omit<ToolApprovalRequest, 'toolCallId' | 'toolName' | 'input'> | null {

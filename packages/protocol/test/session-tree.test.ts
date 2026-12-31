@@ -639,6 +639,9 @@ describe('session-tree legacy flat branch helpers', () => {
     const surrogateBoundary = mk('a4', 'u1', 'assistant', `${'z'.repeat(139)}😀end`);
     expect(formatSessionEntryPreview(surrogateBoundary)).toBe('z'.repeat(139));
     expect(deriveBranchPreview([surrogateBoundary], 'a4')).toBe('z'.repeat(139));
+    const spaced = '\n '.repeat(90) + '开头\u3000\t' + '字'.repeat(136) + ' \n尾部';
+    expect(formatSessionEntryPreview(mk('a5', 'u1', 'assistant', spaced))).toBe(`开头 ${'字'.repeat(136)} `);
+    expect(formatSessionEntryPreview(mk('a6', 'u1', 'assistant', 'end' + '\t'.repeat(200)))).toBe('end');
   });
 
   it('isValidTodoWriteEntry accepts only valid non-error todo_write tool results', () => {

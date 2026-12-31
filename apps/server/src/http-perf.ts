@@ -201,15 +201,11 @@ export class JsonResponseCache {
   private totalBytes = 0;
   constructor(private readonly maxEntries = 32, private readonly maxTotalBytes = MAX_JSON_CACHE_TOTAL_BYTES) {}
 
-  private evictIfNeeded(preserveKey?: string): void {
-    while ((this.map.size > this.maxEntries || this.totalBytes > this.maxTotalBytes) && this.map.size > 1) {
-      let victim: [string, CachedJsonEntry] | undefined;
-      for (const pair of this.map.entries()) {
-        if (pair[0] !== preserveKey) { victim = pair; break; }
-      }
-      if (!victim) break;
-      this.map.delete(victim[0]);
-      this.totalBytes = Math.max(0, this.totalBytes - jsonEntryByteCost(victim[1]));
+  private evictIfNeeded(): void {
+    while (this.map.size > this.maxEntries || this.totalBytes > this.maxTotalBytes) {
+      const oldest = this.map.keys().next().value;
+      if (oldest === undefined) break;
+      this.delete(oldest);
     }
   }
 
@@ -236,16 +232,17 @@ export class JsonResponseCache {
     let entry = this.map.get(cacheKey);
     if (!entry || entry.etag !== etag || (entry.expiresAt > 0 && entry.expiresAt <= now)) {
       const raw = Buffer.from(JSON.stringify(buildPayload()), 'utf8');
-      if (entry) this.totalBytes = Math.max(0, this.totalBytes - jsonEntryByteCost(entry));
+      this.delete(cacheKey);
       entry = {
         etag,
         raw,
         expiresAt: options?.ttlMs ? now + options.ttlMs : 0,
       };
-      this.map.delete(cacheKey);
-      this.map.set(cacheKey, entry);
-      this.totalBytes += raw.length;
-      this.evictIfNeeded(cacheKey);
+      if (raw.length <= this.maxTotalBytes) {
+        this.map.set(cacheKey, entry);
+        this.totalBytes += raw.length;
+        this.evictIfNeeded();
+      }
     } else {
       // Refresh LRU position on cache hit.
       this.map.delete(cacheKey);
@@ -266,11 +263,12 @@ export class JsonResponseCache {
       }
       const finish = (out: { body: Buffer; encoding: NegotiatedEncoding }) => {
         const stored = out.encoding === enc ? out.body : entry!.raw;
-        if (!entry![enc]) {
+        if (!entry![enc] && this.map.get(cacheKey) === entry &&
+            (stored === entry!.raw || jsonEntryByteCost(entry!) + stored.length <= this.maxTotalBytes)) {
           entry![enc] = stored;
-          if (stored !== entry!.raw && this.map.get(cacheKey) === entry) {
+          if (stored !== entry!.raw) {
             this.totalBytes += stored.length;
-            this.evictIfNeeded(cacheKey);
+            this.evictIfNeeded();
           }
         }
         writePayload(res, req, 200, headers, stored, stored === entry!.raw ? 'identity' : enc);

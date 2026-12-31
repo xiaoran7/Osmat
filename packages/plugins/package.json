@@ -2,12 +2,49 @@
   "name": "@osmat/plugins",
   "version": "2.11.7",
   "type": "module",
+  "sideEffects": false,
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./http-resilience": {
+      "types": "./dist/http-resilience.d.ts",
+      "import": "./dist/http-resilience.js"
+    },
+    "./model-catalog": {
+      "types": "./dist/model-catalog.d.ts",
+      "import": "./dist/model-catalog.js"
+    },
+    "./model-discovery-pipeline": {
+      "types": "./dist/model-discovery-pipeline.d.ts",
+      "import": "./dist/model-discovery-pipeline.js"
+    },
+    "./magpie-plugin": {
+      "types": "./dist/magpie-plugin.d.ts",
+      "import": "./dist/magpie-plugin.js"
+    },
+    "./magpie-cloud-normalizers": {
+      "types": "./dist/magpie-cloud-normalizers.d.ts",
+      "import": "./dist/magpie-cloud-normalizers.js"
+    },
+    "./registry": {
+      "types": "./dist/registry.d.ts",
+      "import": "./dist/registry.js"
+    },
+    "./wire-documents": {
+      "types": "./dist/wire-documents.d.ts",
+      "import": "./dist/wire-documents.js"
+    },
+    "./wire-generation-params": {
+      "types": "./dist/wire-generation-params.d.ts",
+      "import": "./dist/wire-generation-params.js"
+    },
+    "./wire-protocol-helpers": {
+      "types": "./dist/wire-protocol-helpers.d.ts",
+      "import": "./dist/wire-protocol-helpers.js"
     }
   },
   "dependencies": {

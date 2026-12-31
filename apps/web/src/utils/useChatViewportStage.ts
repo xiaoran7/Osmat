@@ -10,9 +10,11 @@ import {
   type ViewportAnchorCandidate,
 } from './chatViewportAnchors';
 import {
+  compensateHostTopShift,
   computeAwayFromBottomState,
   DETAIL_SCROLL_SELECTOR,
   isBrowserShrinkClamp,
+  isInExternalDetailScope,
   markProgrammaticScrollTop,
   prefersReducedMotion,
   resolveBottomEpsilon,
@@ -34,6 +36,7 @@ export interface AnchorCaptureSpec {
 
 interface ChatViewportParams {
   getScrollHost: () => HTMLElement | null;
+  getExternalDetailContainer?: () => HTMLElement | null;
   sessionScopeKey: string;
   hasItems: boolean;
   isLoading: boolean;
@@ -65,7 +68,7 @@ function resolveCapturedAnchor(
 }
 
 export function useOsmatChatViewportStage({
-  getScrollHost, sessionScopeKey, hasItems, isLoading, isSearchActive = false, contentVersion, submission, historyStart,
+  getScrollHost, getExternalDetailContainer, sessionScopeKey, hasItems, isLoading, isSearchActive = false, contentVersion, submission, historyStart,
 }: ChatViewportParams) {
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const readingTop = useRef<number | null>(null);
@@ -73,6 +76,7 @@ export function useOsmatChatViewportStage({
   const firstBlock = useRef(historyStart);
   firstBlock.current = historyStart;
   const lastTop = useRef(0);
+  const lastHostTop = useRef<number | null>(null);
   const previousSubmission = useRef(submission);
   const animation = useRef<Promise<unknown> | null>(null);
   const ready = Boolean(sessionScopeKey && hasItems && !isLoading && !isSearchActive);
@@ -94,14 +98,22 @@ export function useOsmatChatViewportStage({
     const top = host.scrollTop;
     const maxTop = host.scrollHeight - host.clientHeight;
     const zoom = getActiveCssZoom();
+    const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+    const rawHostTop = host.getBoundingClientRect().top;
+    const currentHostTop = Number.isFinite(rawHostTop) ? rawHostTop / safeZoom : null;
+    const prevHostTop = lastHostTop.current;
+    const hostTopDelta = prevHostTop !== null && currentHostTop !== null ? currentHostTop - prevHostTop : 0;
+    if (currentHostTop !== null) lastHostTop.current = currentHostTop;
     const epsilon = resolveBottomEpsilon(zoom);
     const shrinkClamped = isBrowserShrinkClamp(lastTop.current, top, maxTop, epsilon);
     let saved = resolveReadingTop(readingTop.current, lastTop.current, top, maxTop, epsilon);
     let resolvedFallback = false;
+    let hostShifted = false;
     // A snapshot, width change, or shrink clamp can move a row without user scroll.
     if (saved !== null && (top === lastTop.current || shrinkClamped)) {
       const primaryAnchor = readMessageAnchor(sessionScopeKey);
       const resolved = resolveAnchorChain(host, primaryAnchor, fallbackAnchors.current);
+      let anchorOffset: number | undefined;
       if (resolved) {
         resolvedFallback = !primaryAnchor || String(resolved.anchor.id) !== String(primaryAnchor.id);
         const { card, anchor } = resolved;
@@ -109,11 +121,20 @@ export function useOsmatChatViewportStage({
           ? card.querySelectorAll<HTMLElement>('.remote-md-content > *')[anchor.blockIndex]
           : undefined;
         const useBlock = block?.offsetHeight && anchor.blockOffset !== undefined;
+        const targetOffset = useBlock ? anchor.blockOffset! : anchor.offset;
         const offset = measureCardOffset(host, useBlock ? block : card, zoom);
-        const restoredTop = Math.max(0, top + offset - (useBlock ? anchor.blockOffset! : anchor.offset));
+        const restoredTop = Math.max(0, top + offset - targetOffset);
         saved = shrinkClamped ? Math.min(restoredTop, Math.max(0, maxTop)) : restoredTop;
+        anchorOffset = targetOffset;
       } else if (shrinkClamped && saved > maxTop && host.querySelector('[data-message-id]')) {
         saved = Math.max(0, maxTop);
+      }
+      if (Math.abs(hostTopDelta) > 0.5) {
+        const compensated = compensateHostTopShift(saved, maxTop, hostTopDelta, anchorOffset);
+        if (compensated !== saved) {
+          saved = compensated;
+          hostShifted = true;
+        }
       }
     }
     const target = saved === null ? maxTop : Math.min(saved, maxTop);
@@ -122,7 +143,7 @@ export function useOsmatChatViewportStage({
     if (didWriteScrollTop || shrinkClamped) {
       markProgrammaticScrollTop(host, host.scrollTop);
     }
-    remember(saved, resolvedFallback);
+    remember(saved, resolvedFallback || hostShifted);
     if (saved !== null && saved <= maxTop + epsilon && fallbackAnchors.current.length === 0) {
       fallbackAnchors.current = captureVisibleAnchors(host, zoom);
     }
@@ -138,6 +159,10 @@ export function useOsmatChatViewportStage({
     fallbackAnchors.current = [];
     host.style.overflowAnchor = 'none';
     lastTop.current = host.scrollTop;
+    const initZoom = getActiveCssZoom();
+    const safeInitZoom = Number.isFinite(initZoom) && initZoom > 0 ? initZoom : 1;
+    const initHostTop = host.getBoundingClientRect().top;
+    lastHostTop.current = host.clientHeight > 0 && Number.isFinite(initHostTop) ? initHostTop / safeInitZoom : null;
     previousSubmission.current = submission;
     const dock = chatComposerDock(host);
     const measure = () => {
@@ -191,8 +216,28 @@ export function useOsmatChatViewportStage({
       if (!shouldPauseFollowForInnerScroll(target)) return;
       pauseAtCurrentTop(event);
     };
+    const isOutsideHostInExternalScope = (target: EventTarget | null): target is Element => {
+      if (!(target instanceof Element) || target === host) return false;
+      if (typeof host.contains === 'function' && host.contains(target)) return false;
+      return isInExternalDetailScope(target);
+    };
+    const readExternalDetailsClick = (event: Event) => {
+      const target = event.target;
+      if (!isOutsideHostInExternalScope(target) || !shouldPauseFollowForClick(target)) return;
+      pauseAtCurrentTop(event);
+    };
+    const readExternalDetailsScroll = (event: Event) => {
+      const target = event.target;
+      if (!isOutsideHostInExternalScope(target) || !target.closest(DETAIL_SCROLL_SELECTOR)) return;
+      if (isProgrammaticInnerScroll(target) || !shouldPauseFollowForInnerScroll(target)) return;
+      pauseAtCurrentTop(event);
+    };
+    const externalContainer = getExternalDetailContainer?.() ?? null;
+    const attachExternal = externalContainer && externalContainer !== host ? externalContainer : null;
     host.addEventListener('click', readDetailsClick, true);
     host.addEventListener('scroll', readDetailsScroll, true);
+    attachExternal?.addEventListener('click', readExternalDetailsClick, true);
+    attachExternal?.addEventListener('scroll', readExternalDetailsScroll, true);
     host.addEventListener('scroll', notifyStreamingFrame, { passive: true });
     host.addEventListener('wheel', interrupt, { passive: true });
     host.addEventListener('pointerdown', interrupt, { passive: true });
@@ -202,12 +247,14 @@ export function useOsmatChatViewportStage({
       observer?.disconnect();
       host.removeEventListener('click', readDetailsClick, true);
       host.removeEventListener('scroll', readDetailsScroll, true);
+      attachExternal?.removeEventListener('click', readExternalDetailsClick, true);
+      attachExternal?.removeEventListener('scroll', readExternalDetailsScroll, true);
       host.removeEventListener('scroll', notifyStreamingFrame);
       host.removeEventListener('wheel', interrupt);
       host.removeEventListener('pointerdown', interrupt);
       interrupt();
     };
-  }, [getScrollHost, notifyStreamingFrame, ready, remember, sessionScopeKey]);
+  }, [getExternalDetailContainer, getScrollHost, notifyStreamingFrame, ready, remember, sessionScopeKey]);
 
   useLayoutEffect(() => {
     if (!ready) return;

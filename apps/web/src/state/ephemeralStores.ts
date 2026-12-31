@@ -20,6 +20,29 @@ export const lastUsageBySession = new Map<string, WireTokenUsage>();
 export const lastTurnUsageBySession = new Map<string, WireTokenUsage>();
 const lastRunCostUsdBySession = new Map<string, number | null>();
 const sessionCumulativeUsageBySession = new Map<string, SessionCumulativeUsage>();
+const reportedRunCountBySession = new Map<string, number>();
+let localUsageVersion = 0;
+const localUsageListeners = new Set<Listener>();
+
+function notifyLocalUsageListeners(): void {
+  localUsageVersion += 1;
+  for (const fn of localUsageListeners) fn();
+}
+
+export function subscribeLocalUsage(listener: Listener): () => void {
+  localUsageListeners.add(listener);
+  return () => {
+    localUsageListeners.delete(listener);
+  };
+}
+
+export function getLocalUsageVersion(): number {
+  return localUsageVersion;
+}
+
+function useLocalUsageVersion(): number {
+  return useSyncExternalStore(subscribeLocalUsage, getLocalUsageVersion, () => 0);
+}
 
 export interface SessionCumulativeUsage {
   inputTokens: number;
@@ -40,6 +63,8 @@ export interface LocalUsageAggregate {
   cacheWriteTokens: number;
   sessionCount: number;
   runCount: number;
+  reportedRunCount: number;
+  hasUnreportedRuns: boolean;
   pricedRunCount: number;
   hasUnpricedRuns: boolean;
   totalCostUsd: number | null;
@@ -84,6 +109,8 @@ export function recordSessionRunUsage(
   const outputTokens = prev.outputTokens + (reported ? safeNonNegativeTokenCount(params.usage.outputTokens) : 0);
   const cacheReadTokens = prev.cacheReadTokens + (reported ? safeNonNegativeTokenCount(params.usage.cacheReadTokens) : 0);
   const cacheWriteTokens = prev.cacheWriteTokens + (reported ? safeNonNegativeTokenCount(params.usage.cacheWriteTokens) : 0);
+  const prevReportedCount = reportedRunCountBySession.get(sessionId) ?? 0;
+  reportedRunCountBySession.set(sessionId, prevReportedCount + (reported ? 1 : 0));
   const pricedRunCount = prev.pricedRunCount + (runCostUsd !== null ? 1 : 0);
   const totalCostUsd = runCostUsd !== null ? (prev.totalCostUsd ?? 0) + runCostUsd : prev.totalCostUsd;
 
@@ -97,6 +124,12 @@ export function recordSessionRunUsage(
     hasUnpricedRuns: prev.hasUnpricedRuns || runCostUsd === null,
     totalCostUsd,
   });
+  notifyLocalUsageListeners();
+}
+
+export function getSessionReportedRunCount(sessionId: string | undefined): number {
+  if (!sessionId || !lastUsageBySession.has(sessionId)) return 0;
+  return reportedRunCountBySession.get(sessionId) ?? 0;
 }
 
 export function getSessionRunUsage(sessionId: string | undefined): SessionRunUsageSnapshot | undefined {
@@ -106,6 +139,7 @@ export function getSessionRunUsage(sessionId: string | undefined): SessionRunUsa
     lastTurnUsageBySession.delete(sessionId);
     lastRunCostUsdBySession.delete(sessionId);
     sessionCumulativeUsageBySession.delete(sessionId);
+    reportedRunCountBySession.delete(sessionId);
     return undefined;
   }
   const lastTurnUsage = lastTurnUsageBySession.get(sessionId);
@@ -121,6 +155,8 @@ export function getLocalUsageAggregate(): LocalUsageAggregate {
   let cacheWriteTokens = 0;
   let sessionCount = 0;
   let runCount = 0;
+  let reportedRunCount = 0;
+  let hasUnreportedRuns = false;
   let pricedRunCount = 0;
   let hasUnpricedRuns = false;
   let totalCostUsd = 0;
@@ -133,6 +169,9 @@ export function getLocalUsageAggregate(): LocalUsageAggregate {
     cacheReadTokens += usage.cacheReadTokens;
     cacheWriteTokens += usage.cacheWriteTokens;
     runCount += usage.runCount;
+    const sessionReported = reportedRunCountBySession.get(sessionId) ?? 0;
+    reportedRunCount += sessionReported;
+    if (sessionReported < usage.runCount) hasUnreportedRuns = true;
     pricedRunCount += usage.pricedRunCount;
     if (usage.hasUnpricedRuns) hasUnpricedRuns = true;
     if (usage.totalCostUsd !== null) totalCostUsd += usage.totalCostUsd;
@@ -146,17 +185,33 @@ export function getLocalUsageAggregate(): LocalUsageAggregate {
     cacheWriteTokens,
     sessionCount,
     runCount,
+    reportedRunCount,
+    hasUnreportedRuns,
     pricedRunCount,
     hasUnpricedRuns,
     totalCostUsd: pricedRunCount > 0 ? totalCostUsd : null,
   };
 }
 
+export function useSessionRunUsage(sessionId: string | undefined): SessionRunUsageSnapshot | undefined {
+  useLocalUsageVersion();
+  return getSessionRunUsage(sessionId);
+}
+
+export function useLocalUsageAggregate(): LocalUsageAggregate {
+  useLocalUsageVersion();
+  return getLocalUsageAggregate();
+}
+
 export function clearSessionRunUsage(sessionId: string): void {
-  lastUsageBySession.delete(sessionId);
-  lastTurnUsageBySession.delete(sessionId);
-  lastRunCostUsdBySession.delete(sessionId);
-  sessionCumulativeUsageBySession.delete(sessionId);
+  const deletedUsage = lastUsageBySession.delete(sessionId);
+  const deletedTurn = lastTurnUsageBySession.delete(sessionId);
+  const deletedCost = lastRunCostUsdBySession.delete(sessionId);
+  const deletedCum = sessionCumulativeUsageBySession.delete(sessionId);
+  const deletedRep = reportedRunCountBySession.delete(sessionId);
+  if (deletedUsage || deletedTurn || deletedCost || deletedCum || deletedRep) {
+    notifyLocalUsageListeners();
+  }
 }
 
 export function buildLiveCompactionEntries(params: {
@@ -320,10 +375,18 @@ export function useStreamingReply(sessionId: string | undefined) {
 
 export function resetEphemeralTenantStores(): void {
   setComposerTextValue('');
+  const hadUsage =
+    lastUsageBySession.size > 0 ||
+    lastTurnUsageBySession.size > 0 ||
+    lastRunCostUsdBySession.size > 0 ||
+    sessionCumulativeUsageBySession.size > 0 ||
+    reportedRunCountBySession.size > 0;
   lastUsageBySession.clear();
   lastTurnUsageBySession.clear();
   lastRunCostUsdBySession.clear();
   sessionCumulativeUsageBySession.clear();
+  reportedRunCountBySession.clear();
+  if (hadUsage) notifyLocalUsageListeners();
   setStreamingDeltaSnapshot(null);
 }
 

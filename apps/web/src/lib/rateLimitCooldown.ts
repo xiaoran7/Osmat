@@ -4,7 +4,7 @@
  * gates background polling / preloader resyncs until expiry, and resets immediately on endpoint/auth changes.
  * Author: Tanner
  */
-import { DEFAULT_RETRY_AFTER_CAP_MS, parseRetryAfterMs } from '@osmat/plugins';
+import { DEFAULT_RETRY_AFTER_CAP_MS, parseRetryAfterMs } from '@osmat/plugins/http-resilience';
 
 export const DEFAULT_RATE_LIMIT_COOLDOWN_CAP_MS = DEFAULT_RETRY_AFTER_CAP_MS;
 export const DEFAULT_HEADERLESS_RATE_LIMIT_BASE_MS = 5_000;

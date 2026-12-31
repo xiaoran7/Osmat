@@ -20,36 +20,40 @@ export function decodeUtf8Tail(buf: Buffer, dropLeadingContinuation: boolean): s
  * aligns UTF-8 decoding at the leading boundary whenever bytes were dropped.
  */
 export class Utf8TailRing {
-  private readonly chunks: Buffer[] = [];
-  private totalBytes = 0;
+  private buffer = Buffer.alloc(0);
+  private cursor = 0;
+  private size = 0;
   overflow = false;
 
   constructor(private readonly maxBytes: number) {}
 
+  get byteLength(): number { return this.size; }
+
   push(chunk: Buffer): void {
     if (chunk.length === 0) return;
+    const nextSize = this.size + chunk.length;
+    if (nextSize > this.maxBytes) this.overflow = true;
+    if (nextSize > this.buffer.length && this.buffer.length < this.maxBytes) {
+      const capacity = Math.min(this.maxBytes, Math.max(nextSize, 1024, this.buffer.length * 2));
+      const expanded = Buffer.allocUnsafeSlow(capacity);
+      this.buffer.copy(expanded, 0, 0, this.size);
+      this.buffer = expanded;
+    }
+    this.size = Math.min(nextSize, this.maxBytes);
     if (chunk.length >= this.maxBytes) {
-      const droppedBytes = this.totalBytes > 0 || chunk.length > this.maxBytes;
-      this.chunks.length = 0;
-      this.chunks.push(chunk.length > this.maxBytes ? chunk.subarray(chunk.length - this.maxBytes) : chunk);
-      this.totalBytes = this.maxBytes;
-      if (droppedBytes) this.overflow = true;
+      chunk.copy(this.buffer, 0, chunk.length - this.maxBytes);
+      this.cursor = 0;
       return;
     }
-    this.chunks.push(chunk);
-    this.totalBytes += chunk.length;
-    while (this.totalBytes > this.maxBytes && this.chunks.length > 1) {
-      const dropped = this.chunks.shift()!;
-      this.totalBytes -= dropped.length;
-      this.overflow = true;
-    }
+    const written = chunk.copy(this.buffer, this.cursor);
+    if (written < chunk.length) chunk.copy(this.buffer, 0, written);
+    this.cursor = (this.cursor + chunk.length) % this.maxBytes;
   }
 
   toUtf8(): string {
-    if (this.chunks.length === 0) return '';
-    const joined = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.totalBytes);
-    const trimmed = joined.length > this.maxBytes;
-    const slice = trimmed ? joined.subarray(joined.length - this.maxBytes) : joined;
-    return decodeUtf8Tail(slice, this.overflow || trimmed);
+    const tail = this.size < this.maxBytes || this.cursor === 0
+      ? this.buffer.subarray(0, this.size)
+      : Buffer.concat([this.buffer.subarray(this.cursor), this.buffer.subarray(0, this.cursor)]);
+    return decodeUtf8Tail(tail, this.overflow);
   }
 }

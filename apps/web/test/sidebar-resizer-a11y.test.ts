@@ -297,6 +297,10 @@ describe('SidebarResizer WCAG 2.2 SC 2.5.7 single-pointer controls', () => {
     const doc = createDocStub();
     vi.stubGlobal('document', doc);
     vi.stubGlobal('window', { innerWidth: 1440 });
+    const request = vi.fn((_paint: FrameRequestCallback) => 42);
+    const cancel = vi.fn();
+    vi.stubGlobal('requestAnimationFrame', request);
+    vi.stubGlobal('cancelAnimationFrame', cancel);
 
     const r = mountResizer({ side: 'left', width: 280 });
     let tree = r.render();
@@ -304,23 +308,45 @@ describe('SidebarResizer WCAG 2.2 SC 2.5.7 single-pointer controls', () => {
     tree = r.render();
     expect(r.getParts(tree).group).not.toBeNull();
 
-    // Dragging +20px closes the popover and commits width 300 on pointerup.
     const { separator } = r.getParts(tree);
     (separator.props.onPointerDown as (e: ReactPointerEvent<HTMLDivElement>) => void)(
       makePointerEvent('pointerdown', 100, r.parentStyle),
     );
-    (separator.props.onPointerMove as (e: ReactPointerEvent<HTMLDivElement>) => void)(
-      makePointerEvent('pointermove', 120, r.parentStyle),
-    );
+    const move = separator.props.onPointerMove as (event: ReactPointerEvent<HTMLDivElement>) => void;
+    for (let offset = 5; offset <= 20; offset++) move(makePointerEvent('pointermove', 100 + offset, r.parentStyle));
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(r.parentStyle.width).toBe('280px');
+    request.mock.calls[0]![0](0);
     expect(r.parentStyle.width).toBe('300px');
+    move(makePointerEvent('pointermove', 130, r.parentStyle));
     (separator.props.onPointerUp as (e: ReactPointerEvent<HTMLDivElement>) => void)(
-      makePointerEvent('pointerup', 120, r.parentStyle),
+      makePointerEvent('pointerup', 140, r.parentStyle),
     );
 
-    expect(r.onResize).toHaveBeenCalledWith(300);
+    expect(cancel).toHaveBeenCalledWith(42);
+    expect(r.parentStyle.width).toBe('320px');
+    expect(r.onResize).toHaveBeenCalledExactlyOnceWith(320);
     tree = r.render();
     expect(r.getParts(tree).group).toBeNull();
     r.unmount();
+  });
+
+  it('cancels a pending right sidebar preview when pointer capture is lost', () => {
+    vi.stubGlobal('document', createDocStub());
+    vi.stubGlobal('window', { innerWidth: 1440 });
+    vi.stubGlobal('requestAnimationFrame', () => 7);
+    const cancel = vi.fn();
+    vi.stubGlobal('cancelAnimationFrame', cancel);
+    const panel = mountResizer({ side: 'right', width: 356 });
+    const { separator } = panel.getParts(panel.render());
+    const handlers = separator.props as Record<string, (event: ReactPointerEvent<HTMLDivElement>) => void>;
+    handlers.onPointerDown!(makePointerEvent('pointerdown', 100, panel.parentStyle));
+    handlers.onPointerMove!(makePointerEvent('pointermove', 90, panel.parentStyle));
+    handlers.onLostPointerCapture!(makePointerEvent('lostpointercapture', 90, panel.parentStyle));
+    expect(cancel).toHaveBeenCalledWith(7);
+    expect(panel.parentStyle.width).toBe('356px');
+    expect(panel.onResize).not.toHaveBeenCalled();
+    panel.unmount();
   });
 
   it('steps and clamps narrower, reset, and wider buttons for left and right sidebars including narrow viewport limit', () => {

@@ -99,8 +99,12 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
     : approvals.length;
   const viewingRemoteOrOtherStage = primaryStage !== 'local' || Boolean(agentHub.activeTarget);
   const { productSlice, agentHubSlice } = useSidebarStoreSlice(store, agentHub);
-  const navDepsRef = useRef({ store, agentHub, onSwitchStage, onOpenAuthSettings, isMobile });
-  navDepsRef.current = { store, agentHub, onSwitchStage, onOpenAuthSettings, isMobile };
+  const navDepsRef = useRef({ store, agentHub, onSwitchStage, onOpenAuthSettings, onOpenRemoteSession, isMobile });
+  navDepsRef.current = { store, agentHub, onSwitchStage, onOpenAuthSettings, onOpenRemoteSession, isMobile };
+
+  const openRemote = useCallback((runnerId: string, hubSessionId: string) => {
+    navDepsRef.current.onOpenRemoteSession?.(runnerId, hubSessionId);
+  }, []);
 
   const openAuthSettings = useCallback(() => {
     navDepsRef.current.onOpenAuthSettings?.();
@@ -235,7 +239,7 @@ export const OsmatRemoteSidebar = memo(function OsmatRemoteSidebar({
           hidden={hidden}
           onOpenLocalSession={openLocal}
           onOpenLocalSessionEntry={openLocalEntry}
-          onOpenRemoteSession={onOpenRemoteSession}
+          onOpenRemoteSession={onOpenRemoteSession ? openRemote : undefined}
           onOpenAuthSettings={onOpenAuthSettings ? openAuthSettings : undefined}
           onForkSession={onForkSession}
         />

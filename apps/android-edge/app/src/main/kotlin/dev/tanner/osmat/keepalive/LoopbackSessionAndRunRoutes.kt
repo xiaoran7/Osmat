@@ -606,6 +606,7 @@ internal class LoopbackSessionAndRunRoutes(
             generationParams = if (parsedGen.hasField) parsedGen.value else topLevelGen,
             hasExplicitGenerationParams = parsedGen.hasField || topLevelGen != null,
             modelMaxOutputTokens = PhoneWireGenerationParams.parseModelMaxOutputTokens(body),
+            assistantInstruction = body["assistantInstruction"].strOrNull()?.trim()?.takeIf { it.isNotEmpty() },
             truncateBeforeEntryId = truncateBeforeEntryId, enableApprovals = enableApprovals,
         )
 
