@@ -74,21 +74,21 @@ function cleanFilePath(raw: string | undefined, fallback = ''): string {
     .replace(/^['"`]|['"`]$/g, '')
     .replace(REDACTED_RE, '')
     .replace(/\\/g, '/')
-    .replace(/^[ab]\//, '')
     .replace(/^\/+(?=[A-Za-z]:\/)/, '')
     .trim();
   if (s && s !== '/dev/null' && s !== 'dev/null') return s;
-  const fb = fallback.trim();
+  const fb = fallback.trim().replace(/\\/g, '/');
   if (!fb) return 'file';
+  if (/^[A-Za-z]:\//.test(fb)) return fb.replace(REDACTED_RE, '').trim();
   const dotIdx = fb.indexOf('·');
   if (dotIdx >= 0) {
     const after = fb.slice(dotIdx + 1).trim();
-    if (after && !REDACTED_RE.test(after)) return after.replace(/\\/g, '/');
+    if (after && !REDACTED_RE.test(after)) return after;
   }
   const colonIdx = fb.indexOf(':');
   if (colonIdx >= 0) {
     const after = fb.slice(colonIdx + 1).trim();
-    if (after && !REDACTED_RE.test(after)) return after.replace(/\\/g, '/');
+    if (after && !REDACTED_RE.test(after)) return after;
   }
   return fb.replace(REDACTED_RE, '').trim() || 'file';
 }
@@ -233,7 +233,8 @@ function buildParsedFromUnified(rawPatch: string, fallbackTitle = ''): ParsedDif
         ? 'deleted'
         : 'modified';
   const selectedPath = !isNewNull && newPath ? newPath : oldPath;
-  const gitPath = /^[ab]\//.test(selectedPath) ? selectedPath.slice(2).replace(REDACTED_RE, '').trim() : '';
+  const gitHeaders = (isOldNull || oldPath.startsWith('a/')) && (isNewNull || newPath.startsWith('b/'));
+  const gitPath = gitHeaders ? selectedPath.slice(2).replace(REDACTED_RE, '').trim() : '';
   const filePath = gitPath || cleanFilePath(selectedPath, fallbackTitle);
   const { lines, added, removed } = annotateUnifiedLines(rawLines);
   if (lines.length === 0) return null;

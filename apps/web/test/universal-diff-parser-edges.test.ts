@@ -149,6 +149,54 @@ describe('non-diff Bash and Read logs are rejected as diffs', () => {
   });
 });
 
+describe('tool diff file identity', () => {
+  it('preserves real directories when both unified headers use the same path', () => {
+    const patches = ['a/x.ts', 'b/x.ts', 'x.ts'].map(path => `--- ${path}\n+++ ${path}\n@@ -1 +1 @@\n-old\n+new`);
+    expect(parseAllUnifiedDiffs(patches.join('\n')).map(item => item.filePath)).toEqual(['a/x.ts', 'b/x.ts', 'x.ts']);
+  });
+
+  it('keeps real a/ and b/ directories distinct from the root when aggregating edits', () => {
+    const diffs = extractSessionDiffsFromItems(['a/x.ts', 'b\\x.ts', 'x.ts'].map((file_path) => ({
+      kind: 'tool',
+      title: 'Edit',
+      rawInput: { file_path, old_string: 'old', new_string: 'new' },
+    })));
+    expect(diffs).toMatchObject([
+      { filePath: 'a/x.ts', added: 1, removed: 1 },
+      { filePath: 'b/x.ts', added: 1, removed: 1 },
+      { filePath: 'x.ts', added: 1, removed: 1 },
+    ]);
+  });
+
+  it('strips only the Git header prefix when reading back a Codex patch', () => {
+    const diffs = parseCodexApplyPatch([
+      '*** Begin Patch',
+      '*** Delete File: a/x.ts',
+      '*** Add File: b/x.ts',
+      '+new',
+      '*** End Patch',
+    ].join('\n'));
+    expect(diffs.map((d) => d.filePath)).toEqual(['a/x.ts', 'b/x.ts']);
+    expect(diffs[0]!.patch).toContain('--- a/a/x.ts');
+    expect(diffs[1]!.patch).toContain('+++ b/b/x.ts');
+    const parsed = parseAllUnifiedDiffs(diffs.map((d) => d.patch).join('\n'));
+    expect(parsed.map((d) => d.filePath)).toEqual(['a/x.ts', 'b/x.ts']);
+  });
+
+  it('preserves drive letters in headerless hunks while still removing tool title prefixes', () => {
+    const patch = '@@ -1 +1 @@\n-old\n+new';
+    const diffs = extractSessionDiffsFromItems([
+      { rawInput: { file_path: 'C:\\src\\x.ts', patch } },
+      { rawInput: { file_path: 'D:/src/x.ts', patch } },
+      { title: 'Edit: c:/src/x.ts', diff: patch },
+    ]);
+    expect(diffs).toMatchObject([
+      { filePath: 'C:/src/x.ts', added: 2, removed: 2 },
+      { filePath: 'D:/src/x.ts', added: 1, removed: 1 },
+    ]);
+  });
+});
+
 describe('parseCodexApplyPatch hunk header normalization', () => {
   it('emits accurate range headers for Add File, empty Add File, and Delete File', () => {
     const patch = [
