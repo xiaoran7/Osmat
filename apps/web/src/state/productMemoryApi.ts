@@ -33,7 +33,7 @@ export async function mutateProductMemory(params: {
   }
   if (mode === 'android-standalone') {
     const store = await getStandaloneMemoryStore();
-    const { DeclarativeMemoryStore } = await import('@osmat/harness');
+    const { DeclarativeMemoryStore } = await import('@osmat/harness/memory-and-skills');
     const preview = new DeclarativeMemoryStore(store.getState());
     const result = preview.mutate(params);
     if (!result.ok) return result;
