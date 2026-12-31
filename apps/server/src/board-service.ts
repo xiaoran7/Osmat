@@ -79,6 +79,7 @@ export class BoardService {
     const card = this.require(id);
     if (card.column === 'doing') throw new BoardError('这张卡片正在运行，请等它停下再修改。');
     const updated = { ...this.validate(card, input), updatedAt: this.stamp() };
+    if (updated.workspacePath !== card.workspacePath) throw new BoardError('卡片创建后不能更换工作区。');
     this.save({ ...this.board, cards: this.board.cards.map((item) => item === card ? updated : item) });
     return this.view(updated);
   }

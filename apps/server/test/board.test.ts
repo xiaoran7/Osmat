@@ -70,6 +70,25 @@ describe('BoardService', () => {
     expect(h.open().get().cards).toMatchObject([{ id: card!.id, column: 'review', lastReply: '好了' }]);
   });
 
+  it('keeps the original workspace for edits and follow-ups after a restart', async () => {
+    const h = harness();
+    const service = h.open();
+    const { id } = service.add([{ title: 'a', workspacePath: '/project-a' }])[0]!;
+    expect(() => service.update(id, { workspacePath: '/project-b' })).toThrow(/不能更换工作区/);
+    service.update(id, { workspacePath: '/project-a', body: 'updated' });
+    service.run(id);
+    await h.finish('s-a');
+    expect(() => service.update(id, { workspacePath: '', body: 'discard' })).toThrow(/不能更换工作区/);
+    service.dispose();
+
+    const reopened = h.open();
+    expect(reopened.get().cards[0]).toMatchObject({ workspacePath: '/project-a', body: 'updated' });
+    reopened.run(id, 'continue');
+    expect(h.started[1]).toEqual({ sessionId: 's-a', prompt: 'continue', workspacePath: '/project-a' });
+    await h.finish('s-a');
+    reopened.dispose();
+  });
+
   it('runs a card, waits for review, and continues the same conversation', async () => {
     const h = harness();
     const service = h.open();
