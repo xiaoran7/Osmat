@@ -11,6 +11,8 @@ import { buildUnifiedDiffPatch } from '@osmat/harness';
 import { decodeUtf8Prefix, mapWithConcurrency, pathExists, readFilePrefix, safeRealpathAsync } from './workspace-fs-helpers.js';
 import { hasForbiddenPathSegment, isPathInsideRoot, isSensitivePreviewFile } from './workspace-path-guard.js';
 
+const PATCH_FLAGS = ['--unified=3', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/'];
+
 export interface WorkspaceGitFileDiff {
   filePath: string;
   oldPath?: string;
@@ -369,9 +371,9 @@ async function collectSingleFileFallbackDiff(
 ): Promise<ParsedDiffEntry | null> {
   const pathArgs = oldGitRelPath && oldGitRelPath !== gitRelPath ? ['--', oldGitRelPath, gitRelPath] : ['--', gitRelPath];
   const baseRef = hasHead ? 'HEAD' : EMPTY_TREE_SHA;
-  const refDiffArgs = ['diff', baseRef, '--unified=3', '--no-color', '--no-ext-diff', ...pathArgs];
-  const unstagedArgs = ['diff', '--unified=3', '--no-color', '--no-ext-diff', ...pathArgs];
-  const cachedArgs = ['diff', '--cached', '--unified=3', '--no-color', '--no-ext-diff', ...pathArgs];
+  const refDiffArgs = ['diff', baseRef, ...PATCH_FLAGS, ...pathArgs];
+  const unstagedArgs = ['diff', ...PATCH_FLAGS, ...pathArgs];
+  const cachedArgs = ['diff', '--cached', ...PATCH_FLAGS, ...pathArgs];
 
   let useRefDiff = true;
   let overflowed = false;
@@ -601,15 +603,15 @@ export async function collectWorkspaceGitDiff(workspaceDir: string): Promise<Wor
   let bulkMaxBufferExceeded = false;
   let forcePerFileFallback = false;
   let parsedDiffs = new Map<string, ParsedDiffEntry>();
-  const diffRes = await execGit(gitRoot, ['diff', baseRef, '--unified=3', '--no-color', '--no-ext-diff', ...pathspecArgs]);
+  const diffRes = await execGit(gitRoot, ['diff', baseRef, ...PATCH_FLAGS, ...pathspecArgs]);
   if (diffRes.ok) {
     parsedDiffs = splitMultiFileGitDiff(diffRes.stdout);
   } else if (diffRes.maxBufferExceeded) {
     bulkMaxBufferExceeded = true;
   } else if (!headCheck.ok) {
     const [unstaged, staged] = await Promise.all([
-      execGit(gitRoot, ['diff', '--unified=3', '--no-color', '--no-ext-diff', ...pathspecArgs]),
-      execGit(gitRoot, ['diff', '--cached', '--unified=3', '--no-color', '--no-ext-diff', ...pathspecArgs]),
+      execGit(gitRoot, ['diff', ...PATCH_FLAGS, ...pathspecArgs]),
+      execGit(gitRoot, ['diff', '--cached', ...PATCH_FLAGS, ...pathspecArgs]),
     ]);
     if (unstaged.maxBufferExceeded || staged.maxBufferExceeded) {
       bulkMaxBufferExceeded = true;

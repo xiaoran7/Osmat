@@ -36,6 +36,23 @@ afterEach(async () => {
 });
 
 describe('collectWorkspaceGitDiff', () => {
+  it('preserves workspace-relative patches when Git uses mnemonic prefixes', async () => {
+    const dir = makeTempDir();
+    initGitRepo(dir);
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, windowsHide: true });
+    git('config', 'diff.mnemonicPrefix', 'true');
+    const sub = join(dir, 'src');
+    mkdirSync(sub);
+    writeFileSync(join(sub, 'x.ts'), 'before\n');
+    git('add', '.');
+    git('commit', '-m', 'init');
+    writeFileSync(join(sub, 'x.ts'), 'after\n');
+    for (const [root, filePath] of [[dir, 'src/x.ts'], [sub, 'x.ts']] as const) {
+      const result = await collectWorkspaceGitDiff(root);
+      expect(result.files).toMatchObject([{ filePath, added: 1, removed: 1, patch: expect.stringContaining('+after') }]);
+    }
+  });
+
   it('returns isGitRepo=false for a non-git folder', async () => {
     const dir = makeTempDir();
     writeFileSync(join(dir, 'hello.txt'), 'hello\n', 'utf8');
