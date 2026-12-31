@@ -558,7 +558,8 @@ export async function handleProductRuntimeRoute(
       if (attachedImages) taskProfile.hasVisualInput = true;
       const decision = routeTaskAndModel(model, taskProfile, effectiveDiy, requestedMode);
       fallbackHarnessMode = decision.resolvedMode;
-      runCtrl.acceptsSteerImages = !decision.enabledGuards.includes('multimodal-context-firewall');
+      // DAG workers can still select a different main model during the prelude.
+      runCtrl.acceptsSteerImages = decision.resolvedMode !== 'omo-dag' && !decision.enabledGuards.includes('multimodal-context-firewall');
       if (isReasoningEffort(requestedEffort) && model.supportedEfforts.includes(requestedEffort)) {
         decision.recommendedEffort = requestedEffort;
       }
@@ -697,6 +698,7 @@ export async function handleProductRuntimeRoute(
             streamedPersistCount += 1;
           }
         },
+        onSteerImagesReady: (allowed) => { runCtrl.acceptsSteerImages = allowed; },
         onLoopEvent: writeSse,
       });
       sink.flushPendingDelta();

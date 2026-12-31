@@ -87,6 +87,7 @@
 - Windows 旧 Runner 迁移测试使用有效的同设备身份，确保解绑后重启不会恢复旧绑定，避免因无效身份被拒而漏测迁移标记。
 - 优化 Hub SQLite 中文与带符号会话搜索性能：schema 升级至 v14（事务内自动重建），`session_fts` 改为无内容表（`content='', contentless_delete=1, detail=none`）并引入轻量 `session_fts_map` 行号映射表，中文改用重叠双字分词与单字前缀检索避免位置短语交集与 `session_fts_content` 预读取；连续中英/混合脚本词（如 `AI助手`、`UI设计`）自动走 `fts-like` 精确子串校验以保持相邻语义，仅在查询可证明与 Unicode 折叠等价（不含非 ASCII 大小写字母及 `i`/`k`/`U+0307` 折叠目标）时对 `fts-like`/`like` 走 SQLite 原生 `lower()` 与原始 `payload_json LIKE` 预筛（保留 `U+212A`/`U+0130`、`\u` 与 JSON 转义字符回退），同时保持单字中文、标点、Emoji、异常 JSON 与孤立行号回退契约。
 - 独立模式的提示词预览、工具目录和运行开始事件共享模式判定。弱模型显式选择 DAG 时不再误报为普通守卫模式，规划预览仍只读。
+- DAG 选定执行模型后按其视觉能力校验图片插话。尚未选定或执行模型只支持文本时明确拒绝图片，避免接口已接受但下一轮丢失图片。
 - Android 独立模式保存记忆期间切换账号或重载记忆时，旧请求的成功和失败回执均不再替换当前内容，也不会清除新账号的缓存。
 - 修复 Web Push 通知点击或远端会话深链在当前工作区不可用时静默丢弃的问题：为 `useWebPushDeepLink` 增加可选 `onToast` 回调并接入 `App.tsx` 的 `store.pushToast`，在快照刷新仍无法解析目标会话时弹出单次中英文提示（`toastRemoteDeepLinkUnavailable`），保持冷开 URL 参数清理、防重复刷新与主动切工作区静默行为不变。
 - 修复活跃会话提示词预览（`resolvePreviewPrompt` / `/v1/prompt/compile`）在 `invalidate: true` 下绕过冻结记忆与运行时能力快照的问题：`previewSessionPrompt` 新增可选 `forceRecompile` 参数以保留会话代次内的 `frozenMemorySnapshot` 与 `frozenRuntimeSnapshot`，仅在显式传入 `unfreezeSnapshots: true` 时只读编译未冻结的下一代次快照；同步将设置页工具范围标签切换改为只读刷新 `refreshCompiledPrompt(false)`，并将记忆标签的工作区根路径优先级对齐为 `selectedWorkspacePath` 优先，切换工作区后立即重载对应项目记忆。

@@ -29,6 +29,66 @@ describe('@osmat/server — OMO-DAG provider isolation without static catalog le
     return dir;
   }
 
+  it.each([false, true])('uses the final DAG model for image steers (vision=%s)', async (vision) => {
+    const sessionId = 'dag-steer';
+    const primary = 'anthropic/claude-opus-4-6';
+    const worker = 'anthropic/claude-sonnet-4-6';
+    const discovered = (id: string, images: boolean) => ({
+      id, owned_by: 'anthropic',
+      architecture: { input_modalities: images ? ['text', 'image'] : ['text'], output_modalities: ['text'] },
+    });
+    const headers = { 'Content-Type': 'application/json' };
+    let url = '';
+    const steer = (steerId: string) => fetch(url + '/v1/runs/dag-image/steer', {
+      method: 'POST', headers,
+      body: JSON.stringify({
+        message: 'inspect ' + steerId, steerId,
+        images: [{ mediaType: 'image/jpeg', dataBase64: '/9j/4AAQSkZJRg==', name: 'steer.jpg' }],
+      }),
+    }).then((res) => res.status);
+    let duringPrelude: Promise<number> | undefined;
+    let duringTurn: number | undefined;
+    const activeModels: string[] = [];
+    let receivedImage = false;
+    const hub = createOsmatServer({
+      dataDir: await makeDir('osmat-dag-steer-'), skipAdbProbe: true,
+      fetchImpl: async (input) => String(input).endsWith('/v1/models')
+        ? Response.json({ data: [discovered(primary, !vision), discovered(worker, vision)] })
+        : new Response('{}', { status: 404 }),
+      streamTurnOverride: async (req) => {
+        if (req.sessionId !== sessionId) {
+          duringPrelude ??= steer('early');
+          await duringPrelude;
+        } else {
+          activeModels.push(req.model.id);
+          if (duringTurn === undefined) duringTurn = await steer('main');
+          receivedImage ||= req.messages.some((m) => m.role === 'user' && m.content === 'inspect main' && !!m.images?.length);
+        }
+        return {
+          ok: true, text: 'done', thinking: '', toolCalls: [], stopReason: 'end_turn',
+          protocolUsed: req.model.preferredWireApi, resolvedModel: req.model.id, resolvedProvider: req.model.provider, ttftMs: 1,
+          usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        };
+      },
+    });
+    servers.push(hub);
+    hub.productStore.updateSettings({ upstreamBaseUrl: 'https://openrouter.example.com/v1' });
+    url = (await hub.start(0, '127.0.0.1')).url;
+    const res = await fetch(url + '/v1/runs/stream', {
+      method: 'POST', headers, body: JSON.stringify({
+        sessionId, runId: 'dag-image', modelId: primary, harnessMode: 'omo-dag', disableApprovals: true,
+        prompt: 'Refactor multi-module architecture and verify',
+      }),
+    });
+    const events = await res.text();
+    expect(events).toContain('"type":"run_done"');
+    expect(activeModels[0]).toBe(worker);
+    expect({ early: await duringPrelude, main: duringTurn, receivedImage }).toEqual({
+      early: 409, main: vision ? 200 : 409, receivedImage: vision,
+    });
+    expect(events.includes('"type":"steer_applied"')).toBe(vision);
+  });
+
   it('falls back to [model] in HTTP /v1/runs/stream when /v1/models discovery fails in omo-dag mode', async () => {
     const dataDir = await makeDir('osmat-dag-http-data-');
     const workspaceDir = await makeDir('osmat-dag-http-ws-');

@@ -560,6 +560,8 @@ export interface LiveAgentLoopOptions extends ExtendedHostToolHandlers {
   getSessionAllowedTools?: () => readonly string[] | ReadonlySet<string>;
   onAllowToolInSession?: (toolName: string) => void;
   availableModels?: ModelDescriptor[];
+  /** Reports whether the main loop can accept live images after DAG model selection. */
+  onSteerImagesReady?: (allowed: boolean) => void;
   keepRecentTokens?: number;
   contextPolicy?: ContextPolicy;
   activeLeafId?: string | null;

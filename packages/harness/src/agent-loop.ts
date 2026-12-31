@@ -402,6 +402,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   }
 
   if (subagentDepth === 0) {
+    options.onSteerImagesReady?.(allowImages);
     await hooks.onTaskStart(prompt, messages);
     if (signal?.aborted) return finishAborted(0);
   }
