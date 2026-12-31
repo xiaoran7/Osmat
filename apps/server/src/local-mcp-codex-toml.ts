@@ -10,6 +10,7 @@
 
 const MCP_SERVERS_ROOT_RE = /^(?:mcp_servers|"mcp_servers"|'mcp_servers')$/;
 const MCP_SERVERS_PREFIX_RE = /^(?:mcp_servers|"mcp_servers"|'mcp_servers')(?:\s*\.|$)/;
+const MCP_SERVER_TABLE_RE = /^("[^"]+"|'[^']+'|[^.\s]+)(?:\s*\.\s*(["']?)(env|http_headers|headers)\2)?$/;
 const MCP_SERVERS_TOP_LEVEL_KEY_RE = /^(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*(?:=|\.)/;
 const TOML_BARE_KEY_RE = /^[A-Za-z0-9_-]+$/;
 
@@ -307,12 +308,13 @@ export function parseCodexTomlMcpServers(rawText: string): {
         inRootMcpTable = true;
         continue;
       }
-      const subMatch = headerMatch
-        ? /^mcp_servers\.(?:"([^"]+)"|'([^']+)'|([^.\s]+))(?:\.(env|http_headers|headers))?$/.exec(pathRaw)
+      const mcpPrefix = MCP_SERVERS_PREFIX_RE.exec(pathRaw);
+      const subMatch = headerMatch && mcpPrefix
+        ? MCP_SERVER_TABLE_RE.exec(pathRaw.slice(mcpPrefix[0].length).trimStart())
         : null;
       if (subMatch) {
-        const name = (subMatch[1] ?? subMatch[2] ?? subMatch[3] ?? '').trim();
-        const sub = (subMatch[4] as 'env' | 'http_headers' | 'headers' | undefined) ?? null;
+        const name = parseTomlInlineKey(subMatch[1]!)?.trim();
+        const sub = (subMatch[3] as 'env' | 'http_headers' | 'headers' | undefined) ?? null;
         if (name) {
           hasMcpDeclaration = true;
           currentServer = name;
@@ -325,7 +327,7 @@ export function parseCodexTomlMcpServers(rawText: string): {
           continue;
         }
       }
-      if (MCP_SERVERS_PREFIX_RE.test(pathRaw)) {
+      if (mcpPrefix) {
         hasMcpDeclaration = true;
         malformed = true;
       } else {
