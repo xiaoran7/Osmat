@@ -122,7 +122,7 @@ async function readSyncedTranscriptOutcome(
   );
   if (signal.aborted || paused) return { kind: 'pause' };
   if (!result) {
-    return failureStatus === 0 || (failureStatus !== undefined && failureStatus >= 500)
+    return failureStatus !== undefined && (failureStatus < 400 || failureStatus === 408 || failureStatus >= 499)
       ? { kind: 'pause' }
       : { kind: 'skip' };
   }
