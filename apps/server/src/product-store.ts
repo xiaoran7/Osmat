@@ -351,7 +351,11 @@ export class ProductStore {
     });
   }
 
-  getSession(id: string): PersistentChatSession | undefined {
+  getSession(id: string, options?: { summary?: boolean }): PersistentChatSession | undefined {
+    if (options?.summary) {
+      const meta = this.sessionMeta.get(id.trim());
+      return meta && summaryRowToSession(meta, [], true);
+    }
     const found = this.getOrLoadSessionRef(id.trim());
     return found ? cloneSession(found) : undefined;
   }
