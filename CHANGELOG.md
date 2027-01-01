@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- 修复 `GET /v1/skills` 与 `GET /v1/commands` 传入未注册 `workspacePath` 时静默回退全局列表并返回 HTTP 200 的问题：两处查询路由在 `workspacePath` 去空白后非空且未注册时改为 fail-closed 返回 HTTP 400（`error: "workspace_not_registered"`），与对应写路由及 `GET /v1/rules`、`GET /v1/hooks` 对齐；省略或纯空白 `workspacePath` 仍返回全局范围，已注册工作区仍返回分层项目结果，并补充回归单测。
+- 修复侧栏行对账 `areSubItemsEqual` 遗漏子代理 `model`、`depth` 与 `executionState` 比较，导致子代理模型水合后按模型名搜索漏命中、嵌套层级缩进滞旧及同徽标执行态未刷新的问题，同时保持未变更子代理轮询快照的行引用复用稳定。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。

@@ -109,6 +109,14 @@ export async function handleProductCommandsRoute(
   if (method === 'GET' && pathname === '/v1/commands') {
     const wsParam = reqUrl.searchParams.get('workspacePath')?.trim();
     const resolvedWs = wsParam ? resolveStrictRegisteredWorkspace(wsParam, options) : null;
+    if (wsParam && !resolvedWs) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'workspace_not_registered',
+        message: `Workspace path "${wsParam}" is not registered.`,
+      });
+      return true;
+    }
     const { commands } = await loadLayeredSlashCommandsAsync(resolveGlobalCommandsDir(options), resolvedWs);
     sendJson(res, 200, { ok: true, commands });
     return true;

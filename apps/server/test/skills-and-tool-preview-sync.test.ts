@@ -64,6 +64,78 @@ describe('workspace skills reload and plugin prompt cache invalidation', () => {
     }
   });
 
+  it('rejects unregistered workspacePath on GET /v1/skills with 400 while preserving global and registered scopes', async () => {
+    const dataDir = makeTempDir('osmat-skills-get-guard-data-');
+    const ws = makeTempDir('osmat-skills-get-guard-ws-');
+    const unregisteredWs = makeTempDir('osmat-skills-get-guard-unreg-');
+
+    mkdirSync(join(ws, '.Osmat', 'skills', 'proj-only-skill'), { recursive: true });
+    writeFileSync(
+      join(ws, '.Osmat', 'skills', 'proj-only-skill', 'SKILL.md'),
+      '---\nname: Project Only Skill\ndescription: Project scoped\n---\nProject body.\n',
+      'utf8',
+    );
+    mkdirSync(join(ws, '.Osmat', 'skills', 'layered-skill'), { recursive: true });
+    writeFileSync(
+      join(ws, '.Osmat', 'skills', 'layered-skill', 'SKILL.md'),
+      '---\nname: Project Layered Skill\ndescription: Project override\n---\nProject override body.\n',
+      'utf8',
+    );
+
+    const srv = createOsmatServer({ port: 0, workspaceDir: ws, dataDir, skipAdbProbe: true });
+    const { url: base } = await srv.start(0, '127.0.0.1');
+    try {
+      const seedRes = await fetch(`${base}/v1/skills`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'layered-skill',
+          name: 'Global Layered Skill',
+          summary: 'Global version',
+          content: '# Global\nGlobal body.',
+          enabled: true,
+        }),
+      });
+      expect(seedRes.status).toBe(200);
+
+      // Unregistered workspacePath fails closed with HTTP 400
+      const unregRes = await fetch(`${base}/v1/skills?workspacePath=${encodeURIComponent(unregisteredWs)}`);
+      expect(unregRes.status).toBe(400);
+      const unregJson = (await unregRes.json()) as { ok: boolean; error?: string; message?: string };
+      expect(unregJson).toMatchObject({
+        ok: false,
+        error: 'workspace_not_registered',
+        message: `Workspace path "${unregisteredWs}" is not registered.`,
+      });
+
+      // Omitted workspacePath returns HTTP 200 global scope
+      const omittedRes = await fetch(`${base}/v1/skills`);
+      expect(omittedRes.status).toBe(200);
+      const omittedJson = (await omittedRes.json()) as { ok: boolean; skills: Array<{ id: string; source?: string }> };
+      expect(omittedJson.ok).toBe(true);
+      expect(omittedJson.skills.find((s) => s.id === 'layered-skill')?.source).toBe('global');
+      expect(omittedJson.skills.find((s) => s.id === 'proj-only-skill')).toBeUndefined();
+
+      // Whitespace-only workspacePath trims to empty and returns HTTP 200 global scope
+      const blankRes = await fetch(`${base}/v1/skills?workspacePath=%20%20%20`);
+      expect(blankRes.status).toBe(200);
+      const blankJson = (await blankRes.json()) as { ok: boolean; skills: Array<{ id: string; source?: string }> };
+      expect(blankJson.ok).toBe(true);
+      expect(blankJson.skills.find((s) => s.id === 'layered-skill')?.source).toBe('global');
+      expect(blankJson.skills.find((s) => s.id === 'proj-only-skill')).toBeUndefined();
+
+      // Registered workspacePath returns HTTP 200 layered project skills
+      const regRes = await fetch(`${base}/v1/skills?workspacePath=${encodeURIComponent(ws)}`);
+      expect(regRes.status).toBe(200);
+      const regJson = (await regRes.json()) as { ok: boolean; skills: Array<{ id: string; source?: string }> };
+      expect(regJson.ok).toBe(true);
+      expect(regJson.skills.find((s) => s.id === 'proj-only-skill')?.source).toBe('project');
+      expect(regJson.skills.find((s) => s.id === 'layered-skill')?.source).toBe('project');
+    } finally {
+      await srv.close();
+    }
+  });
+
   it('guards /v1/skills write routes with workspacePath, rejects unregistered workspaces (400) and project overrides (409), and returns layered workspace skills', async () => {
     const dataDir = makeTempDir('osmat-skills-write-data-');
     const ws = makeTempDir('osmat-skills-write-ws-');
