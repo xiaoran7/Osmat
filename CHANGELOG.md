@@ -5,6 +5,7 @@
 ## [Unreleased]
 
 - 修复活跃流式会话在跨端审批后漏收 SSE `approval_resolved`、同一运行推进至后续审批或服务端已标记 `finished: true` 时审批卡片滞留的问题：`productRunStreamProcessor` 在收到 `approval_needed` 时写入快照栅栏，`reconcileActiveRunsApprovals` 将 `streamingSessionId` 豁免收窄为仅保护 `/v1/runs/active` 尚未上报该 `runId`（或无 `runId` 时的 `sessionId`）的启动竞态场景，并保留在途旧轮询防误删与跨会话隔离契约。
+- 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，按历史轮次的实测高度延后屏外排版。宽度、缩放或显示设置变化时重新测量。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。
 - Hub 搜索路径片段、百分号等无法用全文索引的内容时，按会话从最新消息向前查，命中即停。原生对话续发时减少重复读取历史，工具恢复和待办共用当前分支，模型消息和文件读取记录共用压缩后的上下文。
