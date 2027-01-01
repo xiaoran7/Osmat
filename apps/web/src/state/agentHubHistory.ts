@@ -452,7 +452,7 @@ function keepVisibleWindow(frame: RemoteEventEnvelope, items: HistoryItem[]) {
 export function mergeStreamFrames(
   cached: CachedRemoteSessionEntry | null | undefined, events: RemoteEventEnvelope[], incoming: RemoteEventEnvelope[],
 ) {
-  if (cached?.direct && events[0]?.cursor !== 0) return events;
+  if (cached?.direct && events.length > 0 && events[0]!.cursor !== 0) return events;
   let turn = finalAnswerTurn(events);
   const cursor = cached?.cursorMeta.cursor ?? 0;
   if (!turn && !incoming.some(frame => extractSnapshotItemsArray(frame))) return mergeTranscriptEvents(events, incoming, cursor);
@@ -506,7 +506,7 @@ export function mergeHistoryWithLiveEvents(
     return history;
   }
   if (live === history) return history;
-  if (previous?.direct && live[0]?.cursor !== 0) return history;
+  if (previous?.direct && live.length > 0 && live[0]!.cursor !== 0) return history;
   const merged = mergeTranscriptEvents(history, live, cursorMeta.cursor);
   if (truncatedReset) return merged;
   if (merged.length === 0 && hasTranscriptContent(live)) return null;
