@@ -215,25 +215,23 @@ class OnDeviceAgentRunner(
         var currentTodos: JsonArray = existingSession?.todos?.takeIf { it.isNotEmpty() }
             ?.let(OnDeviceAgentHelpers::toTodoJsonArray) ?: JsonArray(emptyList())
 
-        val sessionAllowedTools = LinkedHashSet<String>(existingSession?.allowedTools.orEmpty())
-        val grantedAllowedToolsInRun = LinkedHashSet<String>()
+        fun appendToSession(
+            messages: List<SecureConfigStore.StoredSessionMessage>,
+            allowedTools: List<String>? = null,
+        ): SessionAppendResult = configStore.appendStructuredMessages(
+            // An empty override keeps the session's current model under the store's write lock.
+            sessionId = params.sessionId, modelId = if (params.persistModel) resolvedModel else "", newMessages = messages,
+            todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
+            activeAccount = activeAgentHubAccount(), expectedEpoch = sessionEpoch, allowedTools = allowedTools,
+            generationParams = effectiveGenerationParams,
+            updateGenerationParams = params.persistModel && params.hasExplicitGenerationParams,
+            harnessMode = resolvedMode,
+        )
         val pendingPersist = ArrayList<SecureConfigStore.StoredSessionMessage>(8)
         fun flushPersistedMessages(abortOnFenced: Boolean = true): Throwable? {
             if (pendingPersist.isEmpty()) return null
             val batch = pendingPersist.toList()
-            val result = runCatching {
-                configStore.appendStructuredMessages(
-                    // An empty override keeps the session's current model under the store's write lock.
-                    sessionId = params.sessionId, modelId = if (params.persistModel) resolvedModel else "", newMessages = batch,
-                    todos = OnDeviceAgentHelpers.toStoredTodos(currentTodos), titleHint = effectivePrompt,
-                    activeAccount = activeAgentHubAccount(),
-                    expectedEpoch = sessionEpoch,
-                    allowedTools = grantedAllowedToolsInRun.takeIf { it.isNotEmpty() }?.toList(),
-                    generationParams = effectiveGenerationParams,
-                    updateGenerationParams = params.persistModel && params.hasExplicitGenerationParams,
-                    harnessMode = resolvedMode,
-                )
-            }
+            val result = runCatching { appendToSession(batch) }
             if (result.isSuccess) {
                 return when (result.getOrThrow()) {
                     is SessionAppendResult.Appended -> {
@@ -568,7 +566,8 @@ class OnDeviceAgentRunner(
                                 configStore.getSession(params.sessionId)?.messages.orEmpty() + pendingPersist
                             }
                         else -> runGuardedToolCall(
-                            params, resolvedPermissionPolicy, runControl, sessionAllowedTools, grantedAllowedToolsInRun, sessionEpoch, turn, call,
+                            params, resolvedPermissionPolicy, runControl, sessionEpoch, turn, call,
+                            createSessionWithAllowedTool = { toolName -> appendToSession(emptyList(), allowedTools = listOf(toolName)) },
                             expectedPcAccount = pcAccountBefore, activeAgentHubAccount = ::activeAgentHubAccount,
                             onTodoUpdated = { todos ->
                                 currentTodos = todos
@@ -716,9 +715,8 @@ class OnDeviceAgentRunner(
         params: AgentRunParams,
         resolvedPermissionPolicy: String,
         runControl: AgentRunControl?,
-        sessionAllowedTools: MutableSet<String>,
-        grantedAllowedToolsInRun: MutableSet<String>,
         sessionEpoch: Long, turn: Int, call: PhoneDirectWireClient.AgentToolCall,
+        createSessionWithAllowedTool: (String) -> SessionAppendResult,
         expectedPcAccount: AgentHubAccountScope?,
         activeAgentHubAccount: () -> AgentHubAccountScope?,
         onTodoUpdated: (JsonArray) -> Unit,
@@ -729,7 +727,8 @@ class OnDeviceAgentRunner(
             return OnDeviceToolCatalog.buildPlanModeBlockedResult(call.name)
         }
         val approvalReq = if (params.enableApprovals && runControl?.awaitApproval != null) {
-            OnDeviceAgentHelpers.evaluateToolApproval(call.name, call.arguments, resolvedPermissionPolicy, sessionAllowedTools)
+            val liveAllowedTools = OnDeviceToolPersistenceSupport.readLiveAllowedTools(configStore, params.sessionId, sessionEpoch)
+            OnDeviceAgentHelpers.evaluateToolApproval(call.name, call.arguments, resolvedPermissionPolicy, liveAllowedTools)
         } else null
         if (approvalReq != null) {
             val dec = runControl!!.awaitApproval!!.invoke(turn, call.id, call.name, call.arguments, approvalReq.code, approvalReq.reason, approvalReq.risk)
@@ -740,10 +739,10 @@ class OnDeviceAgentRunner(
             }
             OnDeviceToolPersistenceSupport.checkRemotePcAccountFence(call.name, expectedPcAccount, activeAgentHubAccount())?.let { return it }
             if (dec.allowInSession && approvalReq.code != "HIGH_RISK_SHELL_APPROVAL") {
-                sessionAllowedTools.add(call.name)
-                grantedAllowedToolsInRun.add(call.name)
                 runCatching {
-                    configStore.persistSessionAllowedTools(params.sessionId, grantedAllowedToolsInRun.toList(), sessionEpoch)
+                    OnDeviceToolPersistenceSupport.persistAllowedToolGrant(configStore, params.sessionId, call.name, sessionEpoch) {
+                        createSessionWithAllowedTool(call.name)
+                    }
                 }.onFailure { err ->
                     runCatching { Log.w(LOG_TAG, "Failed to persist allowedTools for ${params.sessionId}", err) }
                 }
