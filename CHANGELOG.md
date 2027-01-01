@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Remote v3 后台历史空页轮询推进全局 `serverCursor` 后误清实时 SSE 尾部消息（无快照会话永久丢尾、有快照会话误触 `missingStreamContent` 拒绝刷新）的问题：`mergeHistoryWithLiveEvents` 在非 `truncatedReset` 路径改用 `history` 实际送达的最大游标与 `cursorMeta.cursor` 的较小值作为合并水位，并在 `shouldRejectRegressiveBackgroundSnapshot` 补齐无快照会话丢弃更高游标正文事件或已有消息轮次/ID 的回退保护，同时保留空 `live` 有界空页扫描推进 `serverCursor` 与 `truncatedReset` 语义。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。

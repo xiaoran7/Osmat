@@ -507,7 +507,12 @@ export function mergeHistoryWithLiveEvents(
   }
   if (live === history) return history;
   if (previous?.direct && live[0]?.cursor !== 0) return history;
-  const merged = mergeTranscriptEvents(history, live, cursorMeta.cursor);
+  let historyMaxCursor = history.length > 0 ? 0 : (previous?.cursorMeta.cursor ?? 0);
+  for (const event of history) {
+    if (event.cursor > historyMaxCursor) historyMaxCursor = event.cursor;
+  }
+  const mergeAfter = truncatedReset ? cursorMeta.cursor : Math.min(cursorMeta.cursor, historyMaxCursor);
+  const merged = mergeTranscriptEvents(history, live, mergeAfter);
   if (truncatedReset) return merged;
   if (merged.length === 0 && hasTranscriptContent(live)) return null;
   const lastSnapshotIndex = merged.findLastIndex(event => extractSnapshotItemsArray(event));
