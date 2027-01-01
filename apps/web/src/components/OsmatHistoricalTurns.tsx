@@ -47,6 +47,7 @@ export interface NativeTurnSlice {
 
 export interface OsmatHistoricalTurnsProps {
   turns: readonly NativeTurnSlice[];
+  deferredHeights?: readonly number[];
   sessionModelId?: string;
   models: OsmatProductStore['models'];
   modelById: ReadonlyMap<string, OsmatProductStore['models'][number]>;
@@ -593,6 +594,7 @@ export const OsmatHistoricalTurnItem = memo(function OsmatHistoricalTurnItem({
 
 export const OsmatHistoricalTurns = memo(function OsmatHistoricalTurns({
   turns,
+  deferredHeights,
   sessionModelId,
   models,
   modelById,
@@ -643,10 +645,12 @@ export const OsmatHistoricalTurns = memo(function OsmatHistoricalTurns({
   return (
     <>
       {turns.map((turn, turnIdx) => {
-        const isLastTurn = turnIdx === turns.length - 1;
         const start = turn.items[0];
-        const hasComparison = compareSiblingMap?.size && turn.items.some((block) => block.kind === 'entry' && compareSiblingMap.has(block.entry.id));
         const turnKey = start?.kind === 'entry' ? start.entry.id : start?.id ?? turn.key;
+        const height = deferredHeights?.[turnIdx];
+        if (height) return <div key={turnKey} className="osmat-turn-group" data-turn-index={turn.turnIndex} data-turn-gap={turnIdx} aria-hidden="true" style={{ height }} />;
+        const isLastTurn = turnIdx === turns.length - 1;
+        const hasComparison = compareSiblingMap?.size && turn.items.some((block) => block.kind === 'entry' && compareSiblingMap.has(block.entry.id));
         const turnEditing = Boolean(editingEntryId && turnHasEntryId(turn, editingEntryId));
         const turnActiveFindMatch = activeFindMatch && turnHasBlockId(turn, activeFindMatch.blockId) ? activeFindMatch : null;
         const turnJumpTarget = activeJumpTarget && turnHasJumpTarget(turn, activeJumpTarget.entryId) ? activeJumpTarget : null;

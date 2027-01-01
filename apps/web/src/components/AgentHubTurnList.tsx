@@ -261,6 +261,7 @@ export const AgentHubTurnItem = memo(function AgentHubTurnItem({
 
 export interface AgentHubTurnListProps {
   turns: readonly CachedAgentHubTurn[];
+  deferredHeights?: readonly number[];
   isSubagent?: boolean;
   isRemoteRunning: boolean;
   waiting: boolean;
@@ -299,6 +300,7 @@ export interface AgentHubTurnListProps {
 
 export const AgentHubTurnList = memo(function AgentHubTurnList({
   turns,
+  deferredHeights,
   isSubagent,
   isRemoteRunning,
   waiting,
@@ -340,6 +342,8 @@ export const AgentHubTurnList = memo(function AgentHubTurnList({
       {turns.map((turn, turnIdx) => {
         const isLastTurn = turnIdx === lastIdx;
         const turnPrompt = turn.items.find((item) => item.kind === 'user');
+        const height = deferredHeights?.[turnIdx];
+        if (height) return <div key={turnPrompt?.id ?? turn.key} className="ah-turn-group" data-turn-index={turn.turnIndex} data-turn-gap={turnIdx} aria-hidden="true" style={{ height }} />;
         const continued = Boolean(turnPrompt?.turnId && turnPrompt.turnId === turns[turnIdx + 1]?.items[0]?.turnId);
         return (
           <AgentHubTurnItem

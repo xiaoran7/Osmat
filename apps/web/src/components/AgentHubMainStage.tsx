@@ -173,8 +173,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const lastItemLen = (activeItems.at(-1)?.text.length ?? 0) + (activeItems.at(-1)?.output?.length ?? 0);
   const contentVersion = `${activeItems.length}:${activePendingApprovals.length}:${activePendingQuestions.length}:${isRemoteRunning ? 1 : 0}:${effectiveShowToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
-  useTurnLayout(getScrollHost, findInChatOpen || isRemoteRunning ? undefined : activeItems,
-    `${sessionScopeKey}:${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length);
+  const deferredHeights = useTurnLayout(getScrollHost, findInChatOpen || isRemoteRunning ? undefined : activeItems,
+    sessionScopeKey, `${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length);
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost,
     getExternalDetailContainer,
@@ -607,6 +607,7 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
                 <AgentHubTurnList
                   isSubagent={Boolean(session.parentProviderSessionId)}
                   turns={turns}
+                  deferredHeights={deferredHeights}
                   isRemoteRunning={isRemoteRunning}
                   waiting={waiting}
                   waitingForReply={waitingForReply}

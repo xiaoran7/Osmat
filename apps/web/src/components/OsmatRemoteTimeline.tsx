@@ -284,8 +284,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     : '';
   const contentVersion = `${entries.length}:${activeTodos.length}:${isStreamingSession ? 1 : 0}:${liveCompareStatusKey}:${session?.activeLeafId ?? ''}:${windowPrefKey}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
-  useTurnLayout(getScrollContainer, store.findInChatOpen || activeJumpTarget || editingEntryId ? undefined : allEntries,
-    `${sessionScopeKey}:${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length);
+  const deferredHeights = useTurnLayout(getScrollContainer, store.findInChatOpen || activeJumpTarget || editingEntryId ? undefined : allEntries,
+    sessionScopeKey, `${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length);
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost: getScrollContainer,
     sessionScopeKey,
@@ -678,6 +678,7 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
 
         <OsmatHistoricalTurns
           turns={turns}
+          deferredHeights={deferredHeights}
           sessionModelId={session.modelId}
           models={store.models}
           modelById={modelById}
