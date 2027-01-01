@@ -5,6 +5,8 @@
 
 .remote-session-view { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; isolation: isolate; }
 .remote-main { --chat-width: clamp(760px, 66vw, 1000px); --chat-inset: 20px; }
+@property --chat-gutter { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --composer-overlap { syntax: "<length>"; inherits: false; initial-value: 0px; }
 .remote-scroll-area {
   flex: 1; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges;
   padding: 14px max(0px, calc(var(--chat-inset) - var(--chat-gutter, 0px))) var(--composer-overlap, 0px);
@@ -52,7 +54,7 @@
 @keyframes osmat-scroll-dot-pulse { 0%, 100% { opacity: 0.45; transform: scale(0.92); } 50% { opacity: 1; transform: scale(1.08); } }
 @media (prefers-reduced-motion: reduce) { .remote-scroll-bottom-live-dot { animation: none; opacity: 1; } }
 
-.remote-timeline, .ah-timeline-list { width: 100%; max-width: var(--chat-width); margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+.remote-timeline, .ah-timeline-list { width: 100%; max-width: var(--chat-width); margin: 0 auto; display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }
 .remote-message.user, .ah-user-bubble {
   align-self: flex-end; width: fit-content; max-width: min(86%, 620px);
   background: var(--remote-user-msg-bg); border: 1px solid var(--remote-user-msg-border);

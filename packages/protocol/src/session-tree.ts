@@ -276,11 +276,12 @@ export function resolveBranchTodos(
   entries: readonly SessionTreeEntry[],
   activeLeafId?: string | null,
   fallbackTodos?: readonly TodoChecklistItem[],
+  activeBranch?: readonly SessionTreeEntry[],
 ): TodoChecklistItem[] {
   if (!hasTodoWriteEntries(entries)) {
     return (fallbackTodos ?? []).map((t) => ({ ...t }));
   }
-  const branchEntries = projectActiveBranchEntries(entries, activeLeafId);
+  const branchEntries = activeBranch ?? projectActiveBranchEntries(entries, activeLeafId);
   for (let i = branchEntries.length - 1; i >= 0; i -= 1) {
     const entry = branchEntries[i]!;
     if (!isTodoWriteResultEntry(entry)) continue;

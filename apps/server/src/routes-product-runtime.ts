@@ -7,7 +7,7 @@
  * Author: Tanner
  */
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { classifyRunError, deriveBranchPromptKey, isReasoningEffort, isWebSearchMode, parseContextPolicy, resolveBranchTodos } from '@osmat/protocol';
+import { classifyRunError, deriveBranchPromptKey, isReasoningEffort, isWebSearchMode, parseContextPolicy } from '@osmat/protocol';
 import type {
   ExecutionPlane, HarnessMode, ModelDescriptor, ModelStrengthProfile,
   ResolvedHarnessMode, TerminalEngineKind, WebSearchMode,
@@ -291,9 +291,11 @@ export async function handleProductRuntimeRoute(
 
     const settings = productStore.getSettings();
     const requestedSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
-    let session = requestedSessionId ? productStore.getSession(requestedSessionId) : undefined;
+    const hasBranchParent = Object.hasOwn(body, 'branchParentId');
+    const truncateBefore = typeof body.truncateBeforeEntryId === 'string' ? body.truncateBeforeEntryId.trim() : '';
+    const needsHistory = hasBranchParent || body.activeLeafId !== undefined || !!truncateBefore;
+    let session = requestedSessionId ? productStore.getSession(requestedSessionId, { summary: !needsHistory }) : undefined;
     const autoTitle = effectivePrompt.replace(/\s+/g, ' ').slice(0, 64);
-
     const parsedGenParams = parseGenerationParamsFromBody(body);
     if (!parsedGenParams.ok) {
       sendJson(res, 400, { ok: false, error: 'invalid_generation_params', field: parsedGenParams.field, message: parsedGenParams.message });
@@ -321,9 +323,7 @@ export async function handleProductRuntimeRoute(
     const requestedPlane: ExecutionPlane = typeof body.executionPlane === 'string' ? (body.executionPlane as ExecutionPlane) : (session?.executionPlane ?? settings.defaultExecutionPlane);
     const requestedWsPath = resolveBinding(body.workspacePath, session?.workspacePath);
     if (requestedWsPath === null) return true;
-    const hasBranchParent = Object.hasOwn(body, 'branchParentId');
     const branchParent = typeof body.branchParentId === 'string' ? body.branchParentId.trim() : null;
-    const truncateBefore = typeof body.truncateBeforeEntryId === 'string' ? body.truncateBeforeEntryId.trim() : '';
     if (hasBranchParent && body.branchParentId !== null && !branchParent) {
       sendJson(res, 400, { ok: false, error: 'invalid_branch_parent', message: '分支父节点须为有效消息 ID 或 null。' });
       return true;
@@ -683,7 +683,7 @@ export async function handleProductRuntimeRoute(
             sessionId: cmOpts?.sessionId ?? session!.sessionId,
           }),
         endpointBase, apiKey, maxTurns,
-        priorEntries: session.entries, initialTodos: resolveBranchTodos(session.entries, effectiveActiveLeafId, session.todos),
+        priorEntries: session.entries, initialTodos: session.todos,
         conversationDate: conversationDate(session.createdAt),
         promptCache: productStore.promptCache, memoryStore: own.memoryStore, skillsRegistry: scopedSkills.registry,
         startInstruction: own.startInstruction, ...(coordinationContext ? { coordinationContext } : {}), agentsMdContent, hostCapabilities, hostHandlers,
