@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `server-hub` 模式下远程审批（`useAppNotifications`）派发通知漏传 `turnId` 且审批清除后未发送 `cancel_approval` 静默撤回推送的问题，并在服务端 `FcmPushService` 将 `cancel_approval` 去重键按 `sessionId` 与 `turnId` 隔离，补充 Web 与服务端回归测试。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。
