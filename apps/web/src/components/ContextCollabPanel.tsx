@@ -44,6 +44,10 @@ async function collabFetchJson<T>(
   return { ok: res.ok, status: res.status, data };
 }
 
+function formatMutationError(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
 function modeLabel(mode: string, t: MessageCatalog): string {
   if (mode === 'isolated_worktree') return t.collabModeIsolated;
   if (mode === 'readonly') return t.collabModeReadonly;
@@ -86,7 +90,7 @@ export function ContextCollabPanel({
 
   const [overview, setOverview] = useState<RepoCollabOverview | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
-  const [errorMsg, setErrorMsg] = useState<string>('');
+  const [loadError, setLoadError] = useState<string>('');
   const [taskTitle, setTaskTitle] = useState<string>('');
   const [intentSummary, setIntentSummary] = useState<string>('');
   const [linkNodeModules, setLinkNodeModules] = useState<boolean>(true);
@@ -96,13 +100,15 @@ export function ContextCollabPanel({
   const [slotDiffs, setSlotDiffs] = useState<Record<string, WorktreeSlotDiffPayload | 'loading' | { error: string }>>({});
   const [liveConflictIntents, setLiveConflictIntents] = useState<Record<string, WorktreeConflictIntent[]>>({});
   const [pendingDiscardSlot, setPendingDiscardSlot] = useState<WorktreeSlotRecord | null>(null);
+  const [actionError, setActionError] = useState<string>('');
 
   const discardDialogRef = useRef<HTMLDialogElement | null>(null);
   const discardTitleId = useId();
   const reqSeqRef = useRef<number>(0);
   const loadedWorkspaceRef = useRef<string>(workspacePath);
+  const prevRefreshRef = useRef<number>(refresh);
 
-  const refreshOverview = useCallback(async (opts?: { preserveError?: boolean; signal?: AbortSignal }) => {
+  const refreshOverview = useCallback(async (opts?: { clearActionError?: boolean; signal?: AbortSignal }) => {
     if (store.connectionMode !== 'server-hub') {
       setOverview(null);
       setLoading(false);
@@ -110,7 +116,10 @@ export function ContextCollabPanel({
     }
     const seq = ++reqSeqRef.current;
     setLoading(true);
-    if (!opts?.preserveError) setErrorMsg('');
+    if (opts?.clearActionError) {
+      setActionError('');
+      setLoadError('');
+    }
     try {
       const qs = workspacePath ? `?workspacePath=${encodeURIComponent(workspacePath)}` : '';
       const res = await collabFetchJson<{ ok: boolean; overview?: RepoCollabOverview; error?: string }>(
@@ -121,14 +130,15 @@ export function ContextCollabPanel({
       if (res.ok && res.data?.overview) {
         loadedWorkspaceRef.current = workspacePath;
         setOverview(res.data.overview);
+        setLoadError('');
       } else {
         if (loadedWorkspaceRef.current !== workspacePath) setOverview(null);
-        setErrorMsg(res.data?.error || t.collabLoadFailed);
+        setLoadError(res.data?.error || t.collabLoadFailed);
       }
     } catch (err) {
       if (opts?.signal?.aborted || seq !== reqSeqRef.current) return;
       if (loadedWorkspaceRef.current !== workspacePath) setOverview(null);
-      setErrorMsg(err instanceof Error ? err.message : t.collabRequestFailed);
+      setLoadError(formatMutationError(err, t.collabRequestFailed));
     } finally {
       if (seq === reqSeqRef.current) setLoading(false);
     }
@@ -139,14 +149,17 @@ export function ContextCollabPanel({
     setOverview(null);
     setSlotDiffs({});
     setLiveConflictIntents({});
-    setErrorMsg('');
+    setLoadError('');
+    setActionError('');
     setLoading(false);
   }, [workspacePath, store.connectionMode]);
 
   useEffect(() => {
     if (!active || store.connectionMode !== 'server-hub') return;
     const ctrl = new AbortController();
-    void refreshOverview({ signal: ctrl.signal });
+    const manualRefresh = refresh !== prevRefreshRef.current;
+    prevRefreshRef.current = refresh;
+    void refreshOverview({ signal: ctrl.signal, clearActionError: manualRefresh });
     const timer = globalThis.setInterval(() => {
       if (typeof document === 'undefined' || !document.hidden) {
         void refreshOverview({ signal: ctrl.signal });
@@ -162,9 +175,9 @@ export function ContextCollabPanel({
     const cleanTitle = taskTitle.trim();
     if (!cleanTitle || creating) return;
     setCreating(true);
-    setErrorMsg('');
+    setActionError('');
     try {
-      const res = await collabFetchJson<{ ok: boolean; slot?: WorktreeSlotRecord; message?: string }>(
+      const res = await collabFetchJson<{ ok: boolean; slot?: WorktreeSlotRecord; error?: string; message?: string }>(
         '/v1/collab/slots',
         {
           method: 'POST',
@@ -183,8 +196,10 @@ export function ContextCollabPanel({
         store.pushToast(t.collabSlotCreated(res.data.slot.branchName));
         await refreshOverview();
       } else {
-        setErrorMsg(res.data?.message || t.collabSlotCreateFailed);
+        setActionError(res.data?.message || res.data?.error || t.collabSlotCreateFailed);
       }
+    } catch (err) {
+      setActionError(formatMutationError(err, t.collabRequestFailed));
     } finally {
       setCreating(false);
     }
@@ -202,7 +217,7 @@ export function ContextCollabPanel({
   const handleMergeSlot = async (slot: WorktreeSlotRecord) => {
     if (mergingId) return;
     setMergingId(slot.slotId);
-    setErrorMsg('');
+    setActionError('');
     try {
       const res = await collabFetchJson<WorktreeMergeResult>(
         `/v1/collab/slots/${encodeURIComponent(slot.slotId)}/merge`,
@@ -230,9 +245,11 @@ export function ContextCollabPanel({
         if (nextIntents && nextIntents.length > 0) {
           setLiveConflictIntents((prev) => ({ ...prev, [slot.slotId]: nextIntents }));
         }
-        setErrorMsg(res.data?.error || t.collabMergeFailed);
-        await refreshOverview({ preserveError: true });
+        setActionError(res.data?.error || t.collabMergeFailed);
+        await refreshOverview();
       }
+    } catch (err) {
+      setActionError(formatMutationError(err, t.collabRequestFailed));
     } finally {
       setMergingId(null);
     }
@@ -254,21 +271,26 @@ export function ContextCollabPanel({
     setPendingDiscardSlot(null);
     if (choice !== 'discard' || !target) return;
 
-    const res = await collabFetchJson<{ ok: boolean; error?: string }>(
-      `/v1/collab/slots/${encodeURIComponent(target.slotId)}`,
-      { method: 'DELETE' },
-    );
-    if (res.ok) {
-      setLiveConflictIntents((prev) => {
-        if (!(target.slotId in prev)) return prev;
-        const next = { ...prev };
-        delete next[target.slotId];
-        return next;
-      });
-      store.pushToast(t.collabSlotCleaned(target.taskTitle));
-      await refreshOverview();
-    } else {
-      setErrorMsg(res.data?.error || t.collabSlotCleanFailed);
+    setActionError('');
+    try {
+      const res = await collabFetchJson<{ ok: boolean; error?: string; message?: string }>(
+        `/v1/collab/slots/${encodeURIComponent(target.slotId)}`,
+        { method: 'DELETE' },
+      );
+      if (res.ok && res.data?.ok !== false) {
+        setLiveConflictIntents((prev) => {
+          if (!(target.slotId in prev)) return prev;
+          const next = { ...prev };
+          delete next[target.slotId];
+          return next;
+        });
+        store.pushToast(t.collabSlotCleaned(target.taskTitle));
+        await refreshOverview();
+      } else {
+        setActionError(res.data?.error || res.data?.message || t.collabSlotCleanFailed);
+      }
+    } catch (err) {
+      setActionError(formatMutationError(err, t.collabRequestFailed));
     }
   };
 
@@ -291,7 +313,7 @@ export function ContextCollabPanel({
     } catch (err) {
       setSlotDiffs((prev) => ({
         ...prev,
-        [slotId]: { error: err instanceof Error ? err.message : t.collabRequestFailed },
+        [slotId]: { error: formatMutationError(err, t.collabRequestFailed) },
       }));
     }
   };
@@ -299,27 +321,43 @@ export function ContextCollabPanel({
   const handleAddDecision = async () => {
     const clean = decisionDraft.trim();
     if (!clean) return;
-    const res = await collabFetchJson<{ ok: boolean }>('/v1/collab/decisions', {
-      method: 'POST',
-      body: JSON.stringify({
-        workspacePath: workspacePath || undefined,
-        summary: clean,
-        doNotRevert: true,
-      }),
-    });
-    if (res.ok) {
-      setDecisionDraft('');
-      store.pushToast(t.collabDecisionRecorded);
-      await refreshOverview();
+    setActionError('');
+    try {
+      const res = await collabFetchJson<{ ok: boolean; error?: string; message?: string }>('/v1/collab/decisions', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspacePath: workspacePath || undefined,
+          summary: clean,
+          doNotRevert: true,
+        }),
+      });
+      if (res.ok && res.data?.ok !== false) {
+        setDecisionDraft('');
+        store.pushToast(t.collabDecisionRecorded);
+        await refreshOverview();
+      } else {
+        setActionError(res.data?.error || res.data?.message || t.collabDecisionRecordFailed);
+      }
+    } catch (err) {
+      setActionError(formatMutationError(err, t.collabRequestFailed));
     }
   };
 
   const handleRemoveDecision = async (decisionId: string) => {
-    const res = await collabFetchJson<{ ok: boolean }>(
-      `/v1/collab/decisions/${encodeURIComponent(decisionId)}`,
-      { method: 'DELETE' },
-    );
-    if (res.ok) await refreshOverview();
+    setActionError('');
+    try {
+      const res = await collabFetchJson<{ ok: boolean; error?: string; message?: string }>(
+        `/v1/collab/decisions/${encodeURIComponent(decisionId)}`,
+        { method: 'DELETE' },
+      );
+      if (res.ok && res.data?.ok !== false) {
+        await refreshOverview();
+      } else {
+        setActionError(res.data?.error || res.data?.message || t.collabDecisionRemoveFailed);
+      }
+    } catch (err) {
+      setActionError(formatMutationError(err, t.collabRequestFailed));
+    }
   };
 
   if (store.connectionMode !== 'server-hub') {
@@ -336,9 +374,11 @@ export function ContextCollabPanel({
   const leases = overview?.leases ?? [];
   const decisions = overview?.decisions ?? [];
 
+  const visibleError = actionError || loadError;
+
   const headerTitle = overview
     ? (overview.isGitRepo ? t.collabBranchLabel(overview.baseBranch ?? 'HEAD') : t.collabNonGitDir)
-    : (errorMsg ? t.collabLoadFailed : t.collabLoading);
+    : (loadError ? t.collabLoadFailed : t.collabLoading);
 
   return (
     <div className="ctx-panel-stack ctx-collab-stack">
@@ -353,7 +393,7 @@ export function ContextCollabPanel({
             className="ctx-host-refresh-btn"
             aria-label={t.collabRefreshAria}
             disabled={loading}
-            onClick={() => void refreshOverview()}
+            onClick={() => void refreshOverview({ clearActionError: true })}
           >
             <IconRefresh size={13} />
           </button>
@@ -376,15 +416,23 @@ export function ContextCollabPanel({
         ) : null}
       </div>
 
-      {errorMsg ? (
+      {visibleError ? (
         <div className="ctx-collab-alert is-danger" role="alert">
           <div className="ctx-card-row">
             <strong>{t.collabAlertTitle}</strong>
-            <button type="button" className="remote-search-clear" aria-label={t.collabDismissAlertAria} onClick={() => setErrorMsg('')}>
+            <button
+              type="button"
+              className="remote-search-clear"
+              aria-label={t.collabDismissAlertAria}
+              onClick={() => {
+                setActionError('');
+                setLoadError('');
+              }}
+            >
               <IconClose size={12} />
             </button>
           </div>
-          <p>{errorMsg}</p>
+          <p>{visibleError}</p>
         </div>
       ) : null}
 
