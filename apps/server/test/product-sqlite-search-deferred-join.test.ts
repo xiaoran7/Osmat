@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { ProductSqliteEngine, tryLoadNodeSqlite } from '../src/product-sqlite.js';
-import { initProductSqliteSchema } from '../src/product-sqlite-schema.js';
+import { initProductSqliteSchema, type SqliteDatabaseLike } from '../src/product-sqlite-schema.js';
 import {
   buildSearchSessionsFtsLikeSql,
   buildSessionSearchPlan,
@@ -67,6 +67,32 @@ afterEach(() => {
 });
 
 describe('FTS5 & FTS-LIKE deferred session_entries payload join', () => {
+  it('stops literal search at the newest match per session, including when its title also matches', () => {
+    const engine = new ProductSqliteEngine(makeTempDir('osmat-like-latest-'), { skipLegacyMigration: true });
+    activeEngines.push(engine);
+    const timestamp = '2026-12-01T00:00:00.000Z';
+    engine.scheduleCreateSession(makeSession({
+      sessionId: 'history', title: 'lib/', pinned: true,
+      entries: [
+        makeEntry('old', null, 'lib/old.ts', timestamp),
+        makeEntry('latest', 'old', 'LIB/latest.ts', timestamp),
+        makeEntry('other', 'latest', 'docs', timestamp),
+      ],
+    }));
+    engine.scheduleCreateSession(makeSession({ sessionId: 'title', title: 'lib/', entries: [] }));
+    engine.flushSync();
+    const { db } = engine as unknown as { db: SqliteDatabaseLike };
+    const inspected: string[] = [];
+    db.function!('unicode_lower', { deterministic: true }, value => {
+      inspected.push(String(value));
+      return String(value).toLowerCase();
+    });
+    expect(engine.searchSessions('lib/', 1)).toMatchObject([{ sessionId: 'history', entryId: 'latest', snippet: 'LIB/latest.ts' }]);
+    expect(inspected).toContain('LIB/latest.ts');
+    expect(inspected).not.toContain('lib/old.ts');
+    expect(engine.searchSessions('lib/', 1, 1)).toEqual([{ sessionId: 'title', title: 'lib/', updatedAt: timestamp, snippet: 'lib/' }]);
+  });
+
   it('preserves session ordering (pinned DESC, updated_at DESC, session_id ASC), entry preference, latest entry selection, and pagination', () => {
     const engine = new ProductSqliteEngine(makeTempDir('osmat-fts-order-'), { debounceMs: 0, skipLegacyMigration: true });
     activeEngines.push(engine);
