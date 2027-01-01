@@ -18,6 +18,7 @@ import {
 } from '../src/state/productSessionPagination';
 import { useSessionSearchJump } from '../src/state/useSessionSearchJump';
 import type { ActiveStreamingRun } from '../src/types/product';
+import { saveScrollPosition } from '../src/utils/experienceContinuity';
 import { makeLinearEntries, makeSession } from './sessionTailFixtures';
 
 interface HookHarness {
@@ -238,6 +239,36 @@ describe('tail-first session pagination client and store hydration', () => {
     runEpochRef.current++;
     expect(await next).toBeNull();
     expect(render().paginationBySession['sess-huge']).toBe(settled);
+
+    setSessions([snapshot!]);
+    saveScrollPosition('local:sess-huge', 1200, 0, { id: 'huge-50', offset: 10 });
+    try {
+      allEntries[1200] = { ...liveEntry, content: 'refreshed answer' };
+      const resumed = await render().loadHistory('sess-huge');
+      expect(resumed?.entries).toHaveLength(1201);
+      expect(resumed?.entries[49]?.id).toBe('huge-50');
+      expect(resumed?.entries.at(-1)?.content).toBe('refreshed answer');
+      expect(render().paginationBySession['sess-huge']).toMatchObject({ loadedOffset: 0, hasMoreOlder: false });
+      const unchanged = await render().loadHistory('sess-huge');
+      expect(unchanged?.entries).toBe(resumed?.entries);
+      allEntries[1200] = { ...allEntries[1200]!, toolInput: { path: 'example' } };
+      const changed = await render().loadHistory('sess-huge');
+      expect(changed?.entries.at(-1)?.toolInput).toEqual({ path: 'example' });
+      expect((await render().loadHistory('sess-huge'))?.entries).toBe(changed?.entries);
+
+      allEntries.push({ ...liveEntry, id: 'next-leaf', parentId: liveEntry.id });
+      const advanced = await render().loadHistory('sess-huge');
+      expect(advanced?.entries).toHaveLength(1202);
+      expect(advanced?.activeLeafId).toBe('next-leaf');
+
+      allEntries[1201] = { ...liveEntry, id: 'sibling-leaf', parentId: liveEntry.id };
+      const switched = await render().loadHistory('sess-huge');
+      expect(switched?.entries).toHaveLength(DEFAULT_SESSION_PAGE_LIMIT);
+      expect(switched?.activeLeafId).toBe('sibling-leaf');
+      expect(render().paginationBySession['sess-huge']).toMatchObject({ loadedOffset: 1102, hasMoreOlder: true });
+    } finally {
+      saveScrollPosition('local:sess-huge', null);
+    }
   });
 
   it('deduplicates overlapping entries in prependOlderSessionEntries and preserves order', () => {

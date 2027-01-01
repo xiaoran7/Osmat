@@ -75,6 +75,7 @@ fn main() {
     };
 
     match subcmd {
+        "--version" | "-V" => println!(concat!("osmat-win-driver ", env!("CARGO_PKG_VERSION"))),
         "doctor" => {
             let report = build_doctor_report(Some(false));
             emit_json(&report);
