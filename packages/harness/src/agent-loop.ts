@@ -6,14 +6,14 @@ import {
 import {
   classifyRunError, resolveBranchTodos, type DagNodeState, type FileCheckpointRecord,
   type LiveAgentLoopOptions, type LiveAgentLoopResult, type ModelDescriptor, type SessionTreeEntry,
-  type TodoChecklistItem, type WireConversationMessage, type WireImageAttachment,
+  type WireConversationMessage, type WireImageAttachment,
   type WireProtocol, type WireTokenUsage, type WireToolCall, type WireUserMessage,
 } from '@osmat/protocol';
 import { resolvePermissionPolicy } from './agent-loop-approval.js';
 import {
   ABORTED_LOOP_MESSAGE, buildEarlyAbortedLoopResult, buildToolExchangeRecords,
   formatWirePromptContent, mergeLoopHostHandlers, normalizeSteerMessagesForWire,
-  rehydratePriorReadState, resolveEffectiveLeafId, seedPriorMessages,
+  messagesFromProjection, readStateFromProjection, resolveEffectiveLeafId,
 } from './agent-loop-helpers.js';
 import { createLoopHooks, flushDeferredPostToolNotes } from './agent-loop-hooks.js';
 import {
@@ -32,7 +32,7 @@ import {
 import { dispatchWorkspaceOrCodemodeTool } from './agent-tools.js';
 import { DeclarativeMemoryStore, SkillsRegistry } from './memory-and-skills.js';
 import { cloneDagNodes, finalizeDagNodes } from './omo-dag.js';
-import { buildPiSystemDelta, estimateEntryTokens } from './pi-sovereign.js';
+import { buildPiSystemDelta, estimateEntryTokens, projectBranchEntries, sessionBranch } from './pi-sovereign.js';
 import { createBranchPromptSlotTracker } from './prompt-branch-slot.js';
 import { canResumeInterruptedTurn, describeTurnFailure, FINAL_REPORT_NUDGE, STREAM_RESUME_NUDGE } from './turn-continuation.js';
 import { SessionPromptCache } from './system-prompt-engine.js';
@@ -70,10 +70,11 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const memoryStore = options.memoryStore ?? new DeclarativeMemoryStore(options.initialMemory);
   const skillsRegistry = options.skillsRegistry ?? new SkillsRegistry(options.initialSkills);
 
-  let todos: TodoChecklistItem[] = resolveBranchTodos(options.priorEntries ?? [], options.activeLeafId, options.initialTodos);
   const checkpoints: FileCheckpointRecord[] = [];
   const entries: SessionTreeEntry[] = [...(options.priorEntries ?? [])];
   let lastEntryId: string | null = resolveEffectiveLeafId(entries, options.activeLeafId);
+  const priorBranch = sessionBranch(entries, lastEntryId);
+  let todos = resolveBranchTodos(entries, options.activeLeafId, options.initialTodos, priorBranch);
   loopEntryRunSeq += 1;
   const rawRunTag = options.runId ? options.runId.replace(/[^a-zA-Z0-9]/g, '').slice(-6) : '';
   const runTag = rawRunTag || `r${loopEntryRunSeq.toString(36)}`;
@@ -103,7 +104,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const readonlySubagent = subagentDepth > 0 && options.readonlySubagent === true;
 
   const { activeTools, deferredToolPool, toolSchemaMap, extraToolNames, extraToolAliases, hasCatchAllExtraExecutor, toolSurfaceMode } =
-    initializeLoopToolSurface({ options, decision, surface, adbConnected, subagentDepth, readonlySubagent, permissionPolicy });
+    initializeLoopToolSurface({ options, priorBranch, decision, surface, adbConnected, subagentDepth, readonlySubagent, permissionPolicy });
 
   const currentToolNames = (): string[] => activeTools.map((t) => t.name);
   let frozenMemory = memoryStore.getState();
@@ -153,8 +154,9 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   });
 
   let wirePromptContent = formatWirePromptContent(prompt, hasUserImages, allowImages, options.coordinationContext);
+  const { activeEntries } = projectBranchEntries(priorBranch);
   const messages: WireConversationMessage[] = [
-    ...seedPriorMessages(options.priorEntries, options.activeLeafId, allowImages),
+    ...messagesFromProjection(activeEntries, true, allowImages),
     { role: 'user', content: wirePromptContent, ...(validUserImages ? { images: validUserImages } : {}), ...(userDocs ? { documents: userDocs } : {}) },
   ];
   const totalUsage: WireTokenUsage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -172,7 +174,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
   const guardsTriggeredSet = new Set<string>();
   const workspaceFilesModified: string[] = [];
   const workspaceFilesModifiedSet = new Set<string>();
-  const priorRead = rehydratePriorReadState(options.priorEntries, options.activeLeafId);
+  const priorRead = readStateFromProjection(activeEntries);
   const readFilesSet = priorRead.readPaths;
   const readTokensByPath = priorRead.readTokens;
   const priorModifiedPaths = priorRead.modifiedPaths;

@@ -13,6 +13,8 @@ import {
   type SessionTreeEntry,
 } from '@osmat/protocol';
 import type { ActiveStreamingRun } from '../types/product';
+import { readHistoryStart } from '../utils/experienceContinuity';
+import { sameEventValue } from './agentHubEventCompare';
 import {
   fetchProductJson,
   fetchProductSession,
@@ -99,6 +101,42 @@ function parseSessionContextSummary(raw: unknown): SessionContextSummary | undef
 }
 
 export type CaptureRunPage = (sessionId: string) => (page: SessionPagePayload) => PersistentChatSession | null;
+
+function joinLoadedHistory(
+  page: SessionPagePayload,
+  session?: PersistentChatSession,
+  previous?: SessionPaginationState,
+) {
+  const prefixSize = previous ? page.offset - previous.loadedOffset : 0;
+  const parentId = page.session.entries[0]?.parentId;
+  let loaded = page.session;
+  let loadedOffset = page.offset;
+  let siblingBranches = page.siblingBranches;
+  if (parentId && session && previous && prefixSize > 0 && page.offset <= previous.totalEntries &&
+      session.entries[prefixSize - 1]?.id === parentId) {
+    const unchanged = !isHydratedEntriesStale(session.entries) && session.entries.length === prefixSize + page.session.entries.length &&
+      page.session.entries.every((entry, index) => sameEventValue(session.entries[prefixSize + index], entry));
+    const entries = unchanged ? session.entries : session.entries.slice(0, prefixSize).concat(page.session.entries);
+    loaded = { ...page.session, entries };
+    loadedOffset = previous.loadedOffset;
+    if (previous.siblingBranches) {
+      siblingBranches = { ...page.siblingBranches };
+      for (let index = 0; index < prefixSize; index++) {
+        const id = entries[index]!.id;
+        const info = previous.siblingBranches[id];
+        if (info) siblingBranches[id] = info;
+      }
+    }
+  }
+  return {
+    session: loaded,
+    pagination: {
+      totalEntries: page.totalEntries, loadedOffset, hasMoreOlder: loadedOffset === page.offset ? page.hasMore : loadedOffset > 0,
+      loadingOlder: false, siblingBranches,
+      ...(loadedOffset > 0 && page.contextSummary ? { contextSummary: page.contextSummary } : {}),
+    },
+  };
+}
 
 export async function fetchRunSnapshot(params: {
   sessionId: string;
@@ -344,28 +382,10 @@ export function useProductSessionPagination(deps: {
       const session = current();
       if (activeSessionIdRef.current === id && selection !== selectSessionSeqRef.current) return null;
       if (session?.activeLeafId !== leaf && session?.activeLeafId !== page.session.activeLeafId) return null;
-      const previous = paginationBySessionRef.current[id];
-      const prefixSize = previous ? page.offset - previous.loadedOffset : 0;
-      const prefix = session && previous && prefixSize > 0 && page.offset <= previous.totalEntries &&
-          session.entries[prefixSize - 1]?.id === page.session.entries[0]?.parentId
-        ? session.entries.slice(0, prefixSize) : [];
-      const siblings = { ...page.siblingBranches };
-      for (const entry of prefix) {
-        const info = previous?.siblingBranches?.[entry.id];
-        if (info) siblings[entry.id] = info;
-      }
-      const loadedOffset = page.offset - prefix.length;
-      const contextSummary = loadedOffset > 0 ? page.contextSummary : undefined;
+      const joined = joinLoadedHistory(page, session, paginationBySessionRef.current[id]);
       if (activeSessionIdRef.current === id) olderLoadSeqRef.current += 1;
-      updatePagination((prev) => ({
-        ...prev,
-        [id]: {
-          totalEntries: page.totalEntries, loadedOffset, hasMoreOlder: loadedOffset > 0,
-          loadingOlder: false, siblingBranches: siblings,
-          ...(contextSummary ? { contextSummary } : {}),
-        },
-      }));
-      return prefix.length ? { ...page.session, entries: [...prefix, ...page.session.entries] } : page.session;
+      updatePagination((prev) => ({ ...prev, [id]: joined.pagination }));
+      return joined.session;
     };
   }, [activeSessionIdRef, gatewayScopeSeqRef, selectSessionSeqRef, sessionsRef, updatePagination]);
 
@@ -436,14 +456,10 @@ export function useProductSessionPagination(deps: {
       setHistory({ id, state: 'failed' });
       return null;
     }
-    return commitLoadedSession(id, page.session, before, {
-      totalEntries: page.totalEntries,
-      loadedOffset: page.offset,
-      hasMoreOlder: page.hasMore,
-      loadingOlder: false,
-      ...(page.siblingBranches ? { siblingBranches: page.siblingBranches } : {}),
-      ...(page.contextSummary ? { contextSummary: page.contextSummary } : {}),
-    });
+    const resume = !expectedLeafId && before?.activeLeafId && !isHydratedEntriesStale(before.entries) &&
+      readHistoryStart(`local:${id}`) !== undefined && page.session.entries.some(entry => entry.id === before.activeLeafId);
+    const joined = joinLoadedHistory(page, resume ? before : undefined, paginationBySessionRef.current[id]);
+    return commitLoadedSession(id, joined.session, before, joined.pagination);
   }, [activeSessionIdRef, commitLoadedSession, deletedSessionIdsRef, selectSessionSeqRef, sessionsRef, setHistory]);
 
   const loadHistory = useCallback((id: string, expectedLeafId?: string) => {
