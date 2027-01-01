@@ -12,10 +12,14 @@ import {
   parseRemoteSessionsSnapshotData,
 } from '../src/lib/agenthubRemoteClient';
 import type { RemoteRunnerInfo } from '../src/lib/agenthubRemoteFold';
+import { buildAgentHubSidebarModel } from '../src/lib/agenthubSessionTree';
 import {
+  mergeSlimRunnersWithoutFlash,
   sanitizeColdCachedRunners as reExportedSanitizeColdCachedRunners,
   selectOnlineRunners as reExportedSelectOnlineRunners,
 } from '../src/state/agentHubDiff';
+import { reconcileSnapshotInterventions } from '../src/state/agentHubInterventions';
+import { selectRunnersNeedingHello } from '../src/state/agentHubRunnerHello';
 import {
   COLD_CACHE_LIVE_BADGE_TTL_MS,
   sanitizeColdCachedRunners,
@@ -94,23 +98,26 @@ describe('cold-cache runner sanitization and onlineRunners selector', () => {
 });
 
 describe('parseRemoteSessionsSnapshotData runner deduplication', () => {
-  it('collapses duplicate runner_id entries preferring online > controlConnected > hasFullDiscovery and merges labels/candidates', () => {
+  it('collapses same-generation partial online duplicates preferring controlConnected > hasFullDiscovery and merges metadata/candidates', () => {
     const snapshot = parseRemoteSessionsSnapshotData({
       cursor: 42,
       runners: [
         {
           runner_id: 'runner-dup-1',
-          online: false,
-          control_connected: true,
-          host_generation: 'gen-old',
-          device_name: 'Old Name',
+          online: true,
+          control_connected: false,
+          local_direct: true,
+          host_generation: 'gen-same',
+          device_name: 'Fallback Name',
           hello: {
             workspaces: ['ws-a', 'ws-b'],
             workspace_labels: { 'ws-a': 'Workspace A', 'ws-b': '' },
+            available_agents: [{ id: 'codex', label: 'Codex', available: true, launchable: true }],
             discovery: {
+              has_more: true,
               candidates: [
-                { provider_session_id: 'ps-shared', agent: 'codex', workspace_path: 'ws-a', title: 'Stale' },
-                { provider_session_id: 'ps-only-old', agent: 'claude', workspace_path: 'ws-a', title: 'Old Only' },
+                { provider_session_id: 'ps-shared', provider: 'codex', workspace_path: 'ws-a', title: 'Secondary' },
+                { provider_session_id: 'ps-only-secondary', provider: 'claude', workspace_path: 'ws-a', title: 'Secondary Only' },
               ],
             },
           },
@@ -118,15 +125,16 @@ describe('parseRemoteSessionsSnapshotData runner deduplication', () => {
         {
           runner_id: 'runner-dup-1',
           online: true,
-          control_connected: false,
-          host_generation: 'gen-new',
+          control_connected: true,
+          host_generation: 'gen-same',
           device_name: 'Fresh Host',
           hello: {
             workspaces: ['ws-b'],
             workspace_labels: { 'ws-b': 'Workspace B' },
             discovery: {
+              has_more: true,
               candidates: [
-                { provider_session_id: 'ps-shared', agent: 'codex', workspace_path: 'ws-b', title: 'Fresh' },
+                { provider_session_id: 'ps-shared', provider: 'codex', workspace_path: 'ws-b', title: 'Fresh' },
               ],
             },
           },
@@ -150,19 +158,344 @@ describe('parseRemoteSessionsSnapshotData runner deduplication', () => {
     expect(snapshot.runners).toHaveLength(2);
     const dup = snapshot.runners.find((r) => r.id === 'runner-dup-1')!;
     expect(dup.online).toBe(true);
+    expect(dup.controlConnected).toBe(true);
+    expect(dup.localDirect).toBe(true);
     expect(dup.deviceName).toBe('Fresh Host');
-    expect(dup.hostGeneration).toBe('gen-new');
+    expect(dup.hostGeneration).toBe('gen-same');
     expect(dup.workspaces).toEqual(['ws-b', 'ws-a']);
     expect(dup.workspaceLabels).toEqual({
       'ws-a': 'Workspace A',
       'ws-b': 'Workspace B',
     });
-    expect(dup.candidates.map((c) => c.providerSessionId)).toEqual(['ps-shared', 'ps-only-old']);
+    expect(dup.availableAgents?.map((a) => a.id)).toEqual(['codex']);
+    expect(dup.candidates.map((c) => c.providerSessionId)).toEqual(['ps-shared', 'ps-only-secondary']);
     expect(dup.candidates.find((c) => c.providerSessionId === 'ps-shared')?.title).toBe('Fresh');
+    expect(dup.hasFullDiscovery).toBe(false);
 
     const tie = snapshot.runners.find((r) => r.id === 'runner-tie')!;
     expect(tie.online).toBe(true);
     expect(tie.controlConnected).toBe(true);
+  });
+
+  it('keeps authoritative empty catalog and does not resurrect stale running candidates, approvals, or questions from offline or older-generation duplicates', () => {
+    const snapshot = parseRemoteSessionsSnapshotData({
+      cursor: 100,
+      runners: [
+        {
+          runner_id: 'runner-auth',
+          online: false,
+          control_connected: true,
+          host_generation: 'gen-1',
+          device_name: 'Old Alias',
+          hello: {
+            workspaces: ['ws-a'],
+            workspace_labels: { 'ws-a': 'Workspace A' },
+            discovery: {
+              candidates: [
+                {
+                  provider_session_id: 'stale-running-1',
+                  provider: 'codex',
+                  workspace_path: 'ws-a',
+                  title: 'Ended Run',
+                  execution_state: 'running',
+                  desktop_active: true,
+                },
+              ],
+            },
+            pending_approvals: [
+              {
+                approval_id: 'appr-stale',
+                hub_session_id: 'hub-1',
+                host_generation: 'gen-1',
+                turn_id: 'turn-1',
+                tool_name: 'shell',
+              },
+            ],
+            pending_questions: [
+              {
+                question_id: 'q-stale',
+                hub_session_id: 'hub-1',
+                host_generation: 'gen-1',
+                turn_id: 'turn-1',
+                prompt: 'Old question?',
+              },
+            ],
+          },
+        },
+        {
+          runner_id: 'runner-auth',
+          online: true,
+          control_connected: false,
+          host_generation: 'gen-2',
+          device_name: 'Fresh Host',
+          hello: {
+            workspaces: ['ws-b'],
+            workspace_labels: { 'ws-b': 'Workspace B' },
+            discovery: { candidates: [] },
+            pending_approvals: [],
+            pending_questions: [],
+          },
+        },
+      ],
+      sessions: [],
+    });
+
+    expect(snapshot.runners).toHaveLength(1);
+    const runner = snapshot.runners[0]!;
+    expect(runner.online).toBe(true);
+    expect(runner.hostGeneration).toBe('gen-2');
+    expect(runner.hasFullDiscovery).toBe(true);
+    expect(runner.workspaces).toEqual(['ws-b', 'ws-a']);
+    expect(runner.workspaceLabels).toEqual({ 'ws-a': 'Workspace A', 'ws-b': 'Workspace B' });
+    expect(runner.candidates).toEqual([]);
+    expect(runner.pendingApprovals).toEqual([]);
+    expect(runner.pendingQuestions).toEqual([]);
+
+    const reconciledApprovals = reconcileSnapshotInterventions(
+      {},
+      [],
+      snapshot.runners,
+      snapshot.runners,
+      { snapshotStale: false, gatewayPartial: false },
+      (r) =>
+        (r.pendingApprovals ?? []).map((a) => [
+          `${r.id}:${a.approvalId}`,
+          { runnerId: r.id, hostGeneration: a.hostGeneration, turnId: a.turnId },
+        ]),
+    );
+    expect(reconciledApprovals).toEqual({});
+
+    const sidebar = buildAgentHubSidebarModel({
+      runners: snapshot.runners,
+      sessions: [],
+      selectedRunnerId: 'runner-auth',
+      selectedAgentId: 'all',
+      searchQuery: '',
+      pendingCountForSession: () => 0,
+    });
+    expect(sidebar.items).toEqual([]);
+    expect(sidebar.activeCount).toBe(0);
+  });
+
+  it('does not promote hasFullDiscovery or wipe active sessions when an online partial primary merges with an offline full secondary', () => {
+    const prevRunner = makeRunner({
+      id: 'runner-partial',
+      online: true,
+      hostGeneration: 'gen-2',
+      hasFullDiscovery: true,
+      candidates: [
+        {
+          providerSessionId: 'live-session-a',
+          provider: 'codex',
+          workspacePath: 'ws-1',
+          title: 'Live A',
+          executionState: 'idle',
+        },
+        {
+          providerSessionId: 'live-session-b',
+          provider: 'codex',
+          workspacePath: 'ws-1',
+          title: 'Live B',
+          executionState: 'running',
+        },
+      ],
+    });
+
+    const snapshot = parseRemoteSessionsSnapshotData({
+      cursor: 55,
+      runners: [
+        {
+          runner_id: 'runner-partial',
+          online: true,
+          local_direct: true,
+          gateway_pending: true,
+          host_generation: 'gen-2',
+          hello: {
+            workspaces: ['ws-1'],
+            models: { providers: [] },
+            discovery: {
+              has_more: true,
+              candidates: [
+                {
+                  provider_session_id: 'live-session-a',
+                  provider: 'codex',
+                  workspace_path: 'ws-1',
+                  title: 'Live A',
+                },
+              ],
+            },
+          },
+        },
+        {
+          runner_id: 'runner-partial',
+          online: false,
+          host_generation: 'gen-1',
+          hello: {
+            workspaces: ['ws-1'],
+            discovery: { candidates: [] },
+            pending_approvals: [
+              {
+                approval_id: 'appr-old',
+                hub_session_id: 'hub-old',
+                host_generation: 'gen-1',
+                turn_id: 'turn-old',
+              },
+            ],
+          },
+        },
+      ],
+      sessions: [],
+    });
+
+    expect(snapshot.runners).toHaveLength(1);
+    const merged = snapshot.runners[0]!;
+    expect(merged.hasFullDiscovery).toBe(false);
+    expect(merged.pendingApprovals).toEqual([]);
+
+    const nextRunners = mergeSlimRunnersWithoutFlash([prevRunner], snapshot.runners);
+    expect(nextRunners[0]?.candidates.map((c) => c.providerSessionId)).toEqual(['live-session-a', 'live-session-b']);
+
+    const needHello = selectRunnersNeedingHello(
+      snapshot.runners,
+      { isStale: () => false },
+      1_000,
+      false,
+      false,
+    );
+    expect(needHello).toEqual(['runner-partial']);
+
+    // Local-direct primary without discovery array must keep discoveryPending=true when paired with offline full secondary
+    const pendingSnapshot = parseRemoteSessionsSnapshotData({
+      cursor: 56,
+      runners: [
+        {
+          runner_id: 'runner-local-pending',
+          online: true,
+          local_direct: true,
+          host_generation: 'gen-2',
+          hello: { workspaces: ['ws-1'] },
+        },
+        {
+          runner_id: 'runner-local-pending',
+          online: false,
+          host_generation: 'gen-1',
+          hello: { workspaces: ['ws-1'], discovery: { candidates: [] } },
+        },
+      ],
+      sessions: [],
+    });
+    expect(pendingSnapshot.runners[0]?.hasFullDiscovery).toBe(false);
+    expect(pendingSnapshot.runners[0]?.discoveryPending).toBe(true);
+  });
+
+  it('deduplicates providerSessionId case-insensitively across same-generation partial duplicates', () => {
+    const snapshot = parseRemoteSessionsSnapshotData({
+      cursor: 70,
+      runners: [
+        {
+          runner_id: 'runner-case',
+          online: true,
+          control_connected: true,
+          host_generation: 'gen-3',
+          hello: {
+            workspaces: ['ws-1'],
+            discovery: {
+              has_more: true,
+              candidates: [
+                {
+                  provider_session_id: 'Thread-ABC',
+                  provider: 'codex',
+                  workspace_path: 'ws-1',
+                  title: 'Primary Title',
+                },
+              ],
+            },
+          },
+        },
+        {
+          runner_id: 'runner-case',
+          online: true,
+          control_connected: false,
+          host_generation: 'gen-3',
+          hello: {
+            workspaces: ['ws-1'],
+            discovery: {
+              has_more: true,
+              candidates: [
+                {
+                  provider_session_id: ' thread-abc ',
+                  provider: 'codex',
+                  workspace_path: 'ws-1',
+                  title: 'Duplicate Lowercase',
+                },
+                {
+                  provider_session_id: 'thread-def',
+                  provider: 'codex',
+                  workspace_path: 'ws-1',
+                  title: 'Distinct Thread',
+                },
+              ],
+            },
+          },
+        },
+      ],
+      sessions: [],
+    });
+
+    expect(snapshot.runners).toHaveLength(1);
+    const candidates = snapshot.runners[0]!.candidates;
+    expect(candidates.map((c) => c.providerSessionId)).toEqual(['Thread-ABC', 'thread-def']);
+    expect(candidates[0]?.title).toBe('Primary Title');
+  });
+
+  it('strips executionState and desktopActive when merging offline-to-offline fallback candidates', () => {
+    const snapshot = parseRemoteSessionsSnapshotData({
+      cursor: 80,
+      runners: [
+        {
+          runner_id: 'runner-offline',
+          online: false,
+          host_generation: 'gen-2',
+          hello: {
+            workspaces: ['ws-1'],
+            discovery: {
+              has_more: true,
+              candidates: [
+                { provider_session_id: 'off-1', provider: 'codex', workspace_path: 'ws-1', title: 'Primary Offline' },
+              ],
+            },
+          },
+        },
+        {
+          runner_id: 'runner-offline',
+          online: false,
+          host_generation: 'gen-1',
+          hello: {
+            workspaces: ['ws-1'],
+            discovery: {
+              has_more: true,
+              candidates: [
+                {
+                  provider_session_id: 'off-2',
+                  provider: 'codex',
+                  workspace_path: 'ws-1',
+                  title: 'Secondary Offline',
+                  execution_state: 'running',
+                  desktop_active: true,
+                },
+              ],
+            },
+          },
+        },
+      ],
+      sessions: [],
+    });
+
+    expect(snapshot.runners).toHaveLength(1);
+    const merged = snapshot.runners[0]!;
+    expect(merged.candidates.map((c) => c.providerSessionId)).toEqual(['off-1', 'off-2']);
+    expect(merged.candidates[1]?.executionState).toBeUndefined();
+    expect(merged.candidates[1]?.desktopActive).toBeUndefined();
   });
 });
 

@@ -229,6 +229,9 @@ function shouldPreferRunner(candidate: RemoteRunnerInfo, current: RemoteRunnerIn
 
 function mergeDuplicateRunners(existing: RemoteRunnerInfo, incoming: RemoteRunnerInfo): RemoteRunnerInfo {
   const [primary, secondary] = shouldPreferRunner(incoming, existing) ? [incoming, existing] : [existing, incoming];
+  const sameLiveGen =
+    secondary.online === primary.online &&
+    (!primary.hostGeneration || !secondary.hostGeneration || primary.hostGeneration === secondary.hostGeneration);
   const workspaces = [...primary.workspaces];
   const workspaceSet = new Set(workspaces);
   for (const ws of secondary.workspaces) {
@@ -245,15 +248,23 @@ function mergeDuplicateRunners(existing: RemoteRunnerInfo, incoming: RemoteRunne
     if (v && v.trim()) workspaceLabels[k] = v;
   }
   const candidates = [...primary.candidates];
-  const seenCandidates = new Set(
-    candidates.map((c) => c.providerSessionId).filter((pid): pid is string => Boolean(pid)),
-  );
-  for (const cand of secondary.candidates) {
-    if (cand.providerSessionId && seenCandidates.has(cand.providerSessionId)) continue;
-    if (cand.providerSessionId) seenCandidates.add(cand.providerSessionId);
-    candidates.push(cand);
+  if (!primary.hasFullDiscovery && (primary.online ? sameLiveGen : true) && secondary.candidates.length > 0) {
+    const seenCandidates = new Set(
+      candidates
+        .map((c) => c.providerSessionId?.trim().toLowerCase())
+        .filter((pid): pid is string => Boolean(pid)),
+    );
+    for (const cand of secondary.candidates) {
+      const key = cand.providerSessionId?.trim().toLowerCase();
+      if (key && seenCandidates.has(key)) continue;
+      if (key) seenCandidates.add(key);
+      candidates.push(
+        primary.online ? cand : { ...cand, executionState: undefined, desktopActive: undefined },
+      );
+    }
   }
-  const hasFullDiscovery = Boolean(primary.hasFullDiscovery || secondary.hasFullDiscovery);
+  const hasFullDiscovery = Boolean(primary.hasFullDiscovery || (secondary.hasFullDiscovery && sameLiveGen));
+  const allowSecondaryInterventions = !primary.hasFullDiscovery && sameLiveGen;
   return {
     ...primary,
     ...(primary.localDirect || secondary.localDirect ? { localDirect: true } : {}),
@@ -270,12 +281,12 @@ function mergeDuplicateRunners(existing: RemoteRunnerInfo, incoming: RemoteRunne
     ...(primary.models ? { models: primary.models } : secondary.models ? { models: secondary.models } : {}),
     ...(primary.pendingApprovals?.length
       ? { pendingApprovals: primary.pendingApprovals }
-      : secondary.pendingApprovals?.length
+      : allowSecondaryInterventions && secondary.pendingApprovals?.length
         ? { pendingApprovals: secondary.pendingApprovals }
         : {}),
     ...(primary.pendingQuestions?.length
       ? { pendingQuestions: primary.pendingQuestions }
-      : secondary.pendingQuestions?.length
+      : allowSecondaryInterventions && secondary.pendingQuestions?.length
         ? { pendingQuestions: secondary.pendingQuestions }
         : {}),
     hasFullDiscovery,

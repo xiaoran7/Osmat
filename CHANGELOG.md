@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `mergeDuplicateRunners` 合并重复 `runner_id` 条目时从离线或旧代次条目复活过期运行态候选、已处理审批/提问、误标 `hasFullDiscovery` 及大小写重复候选的问题：按 `hasFullDiscovery`、`online` 与 `hostGeneration` 同代次边界门禁候选、待办与完整目录标记合并，离线回退合并剥离 `executionState`/`desktopActive`，并将 `providerSessionId` 去重键归一化为 `.trim().toLowerCase()`，补充回归单测。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。
