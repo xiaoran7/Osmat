@@ -210,7 +210,7 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
 
     // Disclosure click selectors include summary/aria-expanded, while scroll excludes them.
     expect(DETAIL_CLICK_SELECTOR).toContain('summary');
-    expect(DETAIL_CLICK_SELECTOR).toContain('button[aria-expanded]');
+    expect(DETAIL_CLICK_SELECTOR).toContain('button[aria-expanded]:not([aria-haspopup])');
     expect(DETAIL_SCROLL_SELECTOR).toContain('.md-code-card');
     expect(DETAIL_SCROLL_SELECTOR).toContain('.ah-activity-unified');
     expect(DETAIL_SCROLL_SELECTOR).toContain('.cds-thinking');
@@ -229,20 +229,22 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     }
 
     const matchesSimple = (node: MockNode, simple: string): boolean => {
-      const tagMatch = simple.match(/^[a-zA-Z0-9-]+/);
+      for (const neg of simple.matchAll(/:not\(([^)]+)\)/g)) {
+        if (matchesSimple(node, neg[1].trim())) return false;
+      }
+      const base = simple.replace(/:not\([^)]+\)/g, '');
+      const tagMatch = base.match(/^[a-zA-Z0-9-]+/);
       if (tagMatch && node.tag.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
-      for (const cls of simple.match(/\.[a-zA-Z0-9_-]+/g) ?? []) {
+      for (const cls of base.match(/\.[a-zA-Z0-9_-]+/g) ?? []) {
         if (!(node.classes ?? []).includes(cls.slice(1))) return false;
       }
-      for (const attr of simple.match(/\[[^\]]+\]/g) ?? []) {
+      for (const attr of base.match(/\[[^\]]+\]/g) ?? []) {
         const eq = attr.indexOf('=');
         if (eq === -1) {
-          const key = attr.slice(1, -1);
-          if (!node.attrs || !(key in node.attrs)) return false;
+          if (!node.attrs || !(attr.slice(1, -1) in node.attrs)) return false;
         } else {
-          const key = attr.slice(1, eq);
           const val = attr.slice(eq + 1, -1).replace(/^["']|["']$/g, '');
-          if (node.attrs?.[key] !== val) return false;
+          if (node.attrs?.[attr.slice(1, eq)] !== val) return false;
         }
       }
       return true;
@@ -280,7 +282,7 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
     const bgTasksBlock: MockNode = { tag: 'div', classes: ['remote-bg-tasks-block'] };
 
     // Positive: disclosure controls, tool activity tabs, and branch pagers (including nested child spans/SVGs) pause follow.
-    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button, .ah-activity-progressive-btn, .ah-diff-more-row button, button[data-code-preview-toggle], .ah-tool-output-reveal-btn, .compare-expand-btn, .compare-layout-btn, .compare-mobile-tab, .compare-fold-btn, .compare-promote-btn');
+    expect(DETAIL_CLICK_SELECTOR).toBe('summary, button[aria-expanded]:not([aria-haspopup]), .ah-activity-unified [role="tab"], .msg-branch-pager button, .ah-activity-progressive-btn, .ah-diff-more-row button, button[data-code-preview-toggle], .ah-tool-output-reveal-btn, .compare-expand-btn, .compare-layout-btn, .compare-mobile-tab, .compare-fold-btn, .compare-promote-btn');
     expect(shouldPauseFollowForClick(makeEl({ tag: 'summary' }))).toBe(true);
     expect(shouldPauseFollowForClick(makeEl({
       tag: 'span',
@@ -304,8 +306,11 @@ describe('@osmat/web Chat Viewport Stage & Scroll Pacing', () => {
       tag: 'span',
       parent: { tag: 'button', classes: ['ah-activity-subtab'], attrs: { role: 'tab', 'aria-selected': 'false' }, parent: activityCard },
     }))).toBe(true);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'button', classes: ['msg-translation-toggle'], attrs: { 'aria-expanded': 'false' } }))).toBe(true);
 
-    // Negative: non-disclosure actions and inert content inside cards must keep live follow active.
+    // Negative: popup menu triggers (aria-haspopup), non-disclosure actions, and inert content keep live follow active.
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'button', classes: ['msg-action-btn'], attrs: { 'aria-expanded': 'false', 'aria-haspopup': 'menu' } }))).toBe(false);
+    expect(shouldPauseFollowForClick(makeEl({ tag: 'svg', parent: { tag: 'button', classes: ['msg-action-btn'], attrs: { 'aria-expanded': 'true', 'aria-haspopup': 'menu' } } }))).toBe(false);
     expect(shouldPauseFollowForClick(makeEl({
       tag: 'span',
       parent: { tag: 'button', classes: ['remote-card-mini-copy'], parent: codeCard },
