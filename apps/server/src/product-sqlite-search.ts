@@ -135,20 +135,18 @@ export function buildSearchSessionsLikeSql(lowerFn: 'unicode_lower' | 'lower' = 
     s.updated_at,
     s.last_preview,
     m.entry_id AS matched_entry_id,
-    m.matched_content
+    json_extract(m.payload_json, '$.content') AS matched_content
   FROM sessions s
-  LEFT JOIN (
-    SELECT
-      e.session_id,
-      e.entry_id,
-      ${SAFE_ENTRY_CONTENT_SQL} AS matched_content,
-      ROW_NUMBER() OVER (PARTITION BY e.session_id ORDER BY e.seq DESC) AS rn
+  LEFT JOIN session_entries m ON m.row_id = (
+    SELECT e.row_id
     FROM session_entries e
-    WHERE ${lowerFn}(coalesce(${SAFE_ENTRY_CONTENT_SQL}, '')) LIKE ? ESCAPE '\\'
-  ) m ON m.session_id = s.session_id AND m.rn = 1
+    WHERE e.session_id = s.session_id
+      AND ${lowerFn}(coalesce(${SAFE_ENTRY_CONTENT_SQL}, '')) LIKE ? ESCAPE '\\'
+    ORDER BY e.seq DESC LIMIT 1
+  )
   WHERE ${lowerFn}(s.title) LIKE ? ESCAPE '\\'
      OR ${lowerFn}(s.last_preview) LIKE ? ESCAPE '\\'
-     OR m.session_id IS NOT NULL
+     OR m.row_id IS NOT NULL
   ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id ASC
   LIMIT ? OFFSET ?
 `;
