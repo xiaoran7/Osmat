@@ -171,6 +171,27 @@ export interface LocalSessionRestoreResolution {
   keepPending: boolean;
 }
 
+export function shouldApplyBootstrapSkills(params: {
+  startSkillsSeq: number;
+  currentSkillsSeq: number;
+  startConnectionMode: ConnectionRuntimeMode;
+  bootConnectionMode: ConnectionRuntimeMode;
+  selectedWorkspacePath: string;
+  hydratedWorkspacePath: string | null;
+}): boolean {
+  if (params.bootConnectionMode !== params.startConnectionMode) return true;
+  if (params.currentSkillsSeq !== params.startSkillsSeq) return false;
+  const activeWorkspace = params.selectedWorkspacePath.trim();
+  if (
+    params.bootConnectionMode === 'server-hub'
+    && activeWorkspace.length > 0
+    && params.hydratedWorkspacePath === activeWorkspace
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function resolveBootstrapLocalSession(params: {
   sessions: readonly PersistentChatSession[];
   querySessionId?: string | null;
@@ -500,6 +521,7 @@ export function useProductStoreAux(params: {
   connectionModeRef.current = connectionMode;
   const selectedWorkspacePathRef = useRef(selectedWorkspacePath);
   selectedWorkspacePathRef.current = selectedWorkspacePath;
+  const workspaceSkillsHydratedRef = useRef<string | null>(null);
   const skillMutations = useMemo(
     () =>
       createProductSkillMutations({
@@ -526,11 +548,19 @@ export function useProductStoreAux(params: {
 
   useEffect(() => {
     skillMutations.syncScope();
-    if (connectionMode !== 'server-hub') return;
+    if (connectionMode !== 'server-hub') {
+      workspaceSkillsHydratedRef.current = null;
+      return;
+    }
+    const trimmedWorkspace = selectedWorkspacePath.trim();
+    if (!trimmedWorkspace || workspaceSkillsHydratedRef.current !== trimmedWorkspace) {
+      workspaceSkillsHydratedRef.current = null;
+    }
     const seq = ++skillsSyncSeqRef.current;
     const ctrl = new AbortController();
-    void fetchProductSkills(selectedWorkspacePath || undefined, ctrl.signal).then((scoped) => {
+    void fetchProductSkills(trimmedWorkspace || undefined, ctrl.signal).then((scoped) => {
       if (seq !== skillsSyncSeqRef.current || ctrl.signal.aborted || !scoped) return;
+      if (trimmedWorkspace) workspaceSkillsHydratedRef.current = trimmedWorkspace;
       setSkills(skillMutations.reconcileSkills(scoped));
     });
     return () => {
@@ -655,7 +685,7 @@ export function useProductStoreAux(params: {
   return {
     agents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
-    memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, selectedWorkspacePathRef, workspaceSkillsHydratedRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     rulesSummary, refreshRules, createRule, patchRule, deleteRule,
     hooksSummary, refreshHooks, createHook, patchHook, deleteHook, trustHook,

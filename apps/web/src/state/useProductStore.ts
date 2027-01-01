@@ -47,7 +47,7 @@ import { lastUsageBySession, getComposerText, setComposerTextValue } from './eph
 import { prepareLocalQueuedEdit } from '../lib/composerQueueEdit';
 import {
   mergeBootstrapSessionsPreservingEntries, registerWakeFreshnessListeners, resolveActiveQueuedPrompt,
-  resolveBootstrapLocalSession, resolveInitialProductBootDefaults, useDesktopLocalHubWakeup,
+  resolveBootstrapLocalSession, resolveInitialProductBootDefaults, shouldApplyBootstrapSkills, useDesktopLocalHubWakeup,
   useProductLayoutState, useProductStoreAux, useProductToasts,
 } from './useProductStoreAux';
 import { handoffActiveRunsSnapshot, pollActiveRunsApprovals, useBackgroundApprovalRefresh, useNativeApprovalState } from './nativeApprovalStore';
@@ -210,7 +210,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
   const {
     agents: rawAgents, setAgents, workspaces, setWorkspaces, switchSessionBranchLeaf,
     refreshAgentHub, selectWorkspacePath, refreshWorkspaceGit, browseWorkspaceDir, listWorkspaceTree, readWorkspaceFile,
-    memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
+    memory, setMemory, mutateMemory, skills, setSkills, skillsSyncSeqRef, connectionModeRef, selectedWorkspacePathRef, workspaceSkillsHydratedRef, reconcileSkills, toggleSkill, createSkill, patchSkill, deleteSkill,
     commands, refreshCommands, createCommand, patchCommand, deleteCommand,
     rulesSummary, refreshRules, createRule, patchRule, deleteRule, hooksSummary, refreshHooks, createHook, patchHook, deleteHook, trustHook,
     terminalEngine, setTerminalEngine, terminalCwd, setTerminalCwd, terminalBusy, terminalHistory,
@@ -292,7 +292,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
       }));
     }
     setMemory(boot.memory);
-    if (skillsSyncSeqRef.current === startSkillsSeq || boot.connectionMode !== startConnectionMode) {
+    if (shouldApplyBootstrapSkills({ startSkillsSeq, currentSkillsSeq: skillsSyncSeqRef.current, startConnectionMode, bootConnectionMode: boot.connectionMode, selectedWorkspacePath: selectedWorkspacePathRef.current, hydratedWorkspacePath: workspaceSkillsHydratedRef.current })) {
       setSkills(reconcileSkills(boot.skills));
     }
     setBootstrapSeq((n) => n + 1);
@@ -410,7 +410,7 @@ export function useProductStore(options?: UseProductStoreOptions): OsmatProductS
       pushToast(getActiveStoreMessages().toastBootstrapFallbackLocal);
       return { ok: false, models: [] };
     }
-  }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef, syncActiveSessionConfig]);
+  }, [applyRestoredSessionConfig, connectionModeRef, loadHistory, pushToast, reconcileSkills, restoreComposer, selectedWorkspacePathRef, setActiveSessionId, setPendingRestoreSessionId, skillsSyncSeqRef, syncActiveSessionConfig, workspaceSkillsHydratedRef]);
   useEffect(() => { void refreshBootstrap(); }, [refreshBootstrap]);
   useDesktopLocalHubWakeup(connectionMode, refreshBootstrap);
 
