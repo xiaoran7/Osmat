@@ -49,6 +49,7 @@ function shouldSkipSystemDeltaHydration(entry: SessionTreeEntry): boolean {
 
 export function initializeLoopToolSurface(params: {
   options: Pick<LiveAgentLoopOptions, 'tieredTools' | 'allowedToolNames' | 'extraTools' | 'extraToolExecutor' | 'priorEntries' | 'activeLeafId' | 'webSearchMode'>;
+  priorBranch?: readonly SessionTreeEntry[];
   decision: HarnessDecision;
   surface: 'desktop' | 'android';
   adbConnected: boolean;
@@ -141,8 +142,7 @@ export function initializeLoopToolSurface(params: {
       activeTools.push(schema);
       toolSchemaMap.set(name, schema);
     };
-    const leaf = resolveEffectiveLeafId(options.priorEntries, options.activeLeafId);
-    const branch = sessionBranch(options.priorEntries, leaf);
+    const branch = params.priorBranch ?? sessionBranch(options.priorEntries, resolveEffectiveLeafId(options.priorEntries, options.activeLeafId));
     for (let i = 0; i < branch.length; i += 1) {
       const entry = branch[i]!;
       if (entry.kind === 'system_delta') {

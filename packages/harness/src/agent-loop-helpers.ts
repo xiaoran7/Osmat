@@ -420,20 +420,17 @@ export function messagesFromProjection(
 }
 
 export function rehydratePriorReadState(
-  priorEntries?: SessionTreeEntry[],
+  priorEntries: SessionTreeEntry[] = [],
   activeLeafId?: string | null,
-): {
-  readPaths: Set<string>;
-  readTokens: Map<string, string>;
-  modifiedPaths: Set<string>;
-} {
+) {
+  const leafId = resolveEffectiveLeafId(priorEntries, activeLeafId);
+  return readStateFromProjection(projectSessionBranch(priorEntries, leafId).activeEntries);
+}
+
+export function readStateFromProjection(activeEntries: readonly SessionTreeEntry[]) {
   const readPaths = new Set<string>();
   const readTokens = new Map<string, string>();
   const modifiedPaths = new Set<string>();
-  if (!priorEntries || priorEntries.length === 0) return { readPaths, readTokens, modifiedPaths };
-  const leafId = resolveEffectiveLeafId(priorEntries, activeLeafId);
-  if (leafId === null) return { readPaths, readTokens, modifiedPaths };
-  const { activeEntries } = projectSessionBranch(priorEntries, leafId);
 
   for (const entry of activeEntries) {
     if (entry.compaction) {

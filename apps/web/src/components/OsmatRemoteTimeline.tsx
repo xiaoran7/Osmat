@@ -19,6 +19,7 @@ import { countChatFindMatches } from '../utils/chatFindMatch';
 import { EMPTY_NATIVE_WINDOW_PIN, resolveStableHistoryStart, type NativeWindowPinState } from '../utils/chatViewportAnchors';
 import { readHistoryStart } from '../utils/experienceContinuity';
 import { useBranchPagerFocusRestore } from '../utils/readingControlFocus';
+import { useTurnLayout } from '../utils/turnLayout';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
 import { LiveTurnProgress } from './LiveTurnProgress';
 import { IconClose } from './Icons';
@@ -283,6 +284,8 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     : '';
   const contentVersion = `${entries.length}:${activeTodos.length}:${isStreamingSession ? 1 : 0}:${liveCompareStatusKey}:${session?.activeLeafId ?? ''}:${windowPrefKey}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
+  useTurnLayout(getScrollContainer, store.findInChatOpen || activeJumpTarget || editingEntryId ? undefined : allEntries,
+    `${sessionScopeKey}:${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length);
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost: getScrollContainer,
     sessionScopeKey,
