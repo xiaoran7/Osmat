@@ -4,9 +4,16 @@
  */
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import type { WorktreeSlotRecord } from '@osmat/protocol';
+import type {
+  CollabWriteLease,
+  FileChangeLedgerEntry,
+  OverlapConflictAlert,
+  OverlapConflictHolder,
+  WorktreeSlotRecord,
+} from '@osmat/protocol';
 import type { SqliteDatabaseLike } from './product-sqlite-schema.js';
 import type { RepoArbiter } from './repo-arbiter.js';
+import { normalizeWorkspacePath } from './repo-arbiter-schema.js';
 import {
   execGit,
   IN_PROGRESS_GIT_MARKERS,
@@ -219,4 +226,98 @@ export function restoreSlotLink(slot: WorktreeSlotRecord): boolean {
   if (existsSync(join(slot.worktreePath, 'node_modules'))) return true;
   slot.linkedNodeModules = tryLinkNodeModules(slot.mainRepoPath, slot.worktreePath);
   return slot.linkedNodeModules;
+}
+
+export interface BuildOverlapAlertsInput {
+  repoRoot: string;
+  baseBranch?: string;
+  mainDirtyFiles: readonly string[];
+  activeSlots: readonly WorktreeSlotRecord[];
+  activeSharedLeases: readonly CollabWriteLease[];
+  recentChanges: readonly FileChangeLedgerEntry[];
+}
+
+export function buildOverlapConflictAlerts(input: BuildOverlapAlertsInput): OverlapConflictAlert[] {
+  const byFile = new Map<string, OverlapConflictHolder[]>();
+  const addHolder = (relPath: string, holder: OverlapConflictHolder) => {
+    if (!relPath) return;
+    const list = byFile.get(relPath) ?? [];
+    if (!list.some((h) => h.kind === holder.kind && h.id === holder.id)) {
+      list.push(holder);
+      byFile.set(relPath, list);
+    }
+  };
+
+  const mainWorkspacePath = normalizeWorkspacePath(input.repoRoot);
+  const isMainTreeWorkspace = (workspacePath?: string | null): boolean => {
+    const norm = normalizeWorkspacePath(workspacePath);
+    return !norm || norm === mainWorkspacePath;
+  };
+
+  const mainSharedLeases = input.activeSharedLeases.filter(
+    (lease) => lease.mode === 'scoped_shared' && isMainTreeWorkspace(lease.workspacePath),
+  );
+  const leaseByRun = new Map(mainSharedLeases.map((lease) => [lease.runId, lease]));
+  const attributedMainFiles = new Set<string>();
+  const mainLeaseHolders: Array<{ relPath: string; holder: OverlapConflictHolder }> = [];
+
+  if (leaseByRun.size > 0) {
+    for (const chg of input.recentChanges) {
+      if (!chg.relPath || !isMainTreeWorkspace(chg.workspacePath)) continue;
+      const lease = leaseByRun.get(chg.authorRunId);
+      if (!lease) continue;
+      attributedMainFiles.add(chg.relPath);
+      mainLeaseHolders.push({
+        relPath: chg.relPath,
+        holder: {
+          kind: 'lease',
+          id: lease.runId,
+          label: `${lease.agentLabel} · ${lease.taskTitle}`,
+          intentSummary: lease.intentSummary,
+        },
+      });
+    }
+  }
+
+  for (const f of input.mainDirtyFiles) {
+    if (!f || attributedMainFiles.has(f)) continue;
+    addHolder(f, {
+      kind: 'main',
+      id: 'main',
+      label: `主工作树 (${input.baseBranch ?? 'HEAD'})`,
+      branch: input.baseBranch,
+    });
+  }
+
+  for (const slot of input.activeSlots) {
+    for (const f of slot.changedFiles) {
+      addHolder(f, {
+        kind: 'worktree',
+        id: slot.slotId,
+        label: `${slot.agentId || 'osmat'} · ${slot.taskTitle}`,
+        branch: slot.branchName,
+        intentSummary: slot.intentSummary,
+      });
+    }
+  }
+
+  for (const { relPath, holder } of mainLeaseHolders) {
+    addHolder(relPath, holder);
+  }
+
+  const overlaps: OverlapConflictAlert[] = [];
+  for (const [relPath, holders] of byFile.entries()) {
+    if (holders.length < 2) continue;
+    const workingTrees = new Set<string>();
+    for (const holder of holders) {
+      workingTrees.add(holder.kind === 'worktree' ? `worktree:${holder.id}` : 'main');
+    }
+    overlaps.push({
+      relPath,
+      severity: workingTrees.size >= 2 ? 'critical' : 'warning',
+      holders,
+    });
+  }
+  overlaps.sort((a, b) => (a.severity === b.severity ? a.relPath.localeCompare(b.relPath) : a.severity === 'critical' ? -1 : 1));
+  return overlaps;
 }

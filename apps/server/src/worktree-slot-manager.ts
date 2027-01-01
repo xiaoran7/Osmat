@@ -11,7 +11,7 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type {
-  OverlapConflictAlert, OverlapConflictHolder, WorkspaceDecisionRecord,
+  OverlapConflictAlert, WorkspaceDecisionRecord,
   WorktreeMergeResult, WorktreeSlotDiffPayload, WorktreeSlotRecord,
 } from '@osmat/protocol';
 import { closeSqliteWithWalTruncate, openSqliteWithCorruptRecovery, tryLoadNodeSqlite, type SqliteDatabaseLike } from './product-sqlite-schema.js';
@@ -37,7 +37,7 @@ import {
 } from './worktree-git-helpers.js';
 import { isSlotManagedLocalPath } from './worktree-include-guard.js';
 import {
-  cleanupRemovedWorktreeSlots, reconcileInterruptedMerges, restoreSlotLink,
+  buildOverlapConflictAlerts, cleanupRemovedWorktreeSlots, reconcileInterruptedMerges, restoreSlotLink,
   safeAbortGitOperation, scheduleInterruptedSlotCleanup, verifyMainBaseMatch, verifyMainRepoGitState,
 } from './worktree-merge-helpers.js';
 
@@ -396,61 +396,20 @@ export class WorktreeSlotManager {
     );
     const activeSlots = visibleSlots.filter((s) => s.status !== 'error' && s.status !== 'merged');
 
-    const byFile = new Map<string, OverlapConflictHolder[]>();
-    const addHolder = (relPath: string, holder: OverlapConflictHolder) => {
-      if (!relPath) return;
-      const list = byFile.get(relPath) ?? [];
-      if (!list.some((h) => h.kind === holder.kind && h.id === holder.id)) {
-        list.push(holder);
-        byFile.set(relPath, list);
-      }
-    };
-
-    for (const f of mainDirtyFiles) {
-      addHolder(f, { kind: 'main', id: 'main', label: `主工作树 (${baseBranch ?? 'HEAD'})`, branch: baseBranch });
-    }
-    for (const slot of activeSlots) {
-      for (const f of slot.changedFiles) {
-        addHolder(f, {
-          kind: 'worktree',
-          id: slot.slotId,
-          label: `${slot.agentId || 'osmat'} · ${slot.taskTitle}`,
-          branch: slot.branchName,
-          intentSummary: slot.intentSummary,
-        });
-      }
-    }
-
-    // Also include active shared-tree leases that have modified files in the ledger
     const activeSharedLeases = this.arbiter
       .listActiveLeases(identity.repoKey)
       .filter((l) => l.mode === 'scoped_shared');
-    if (activeSharedLeases.length > 0) {
-      const recent = this.arbiter.listRecentChanges(identity.repoKey, undefined, 100);
-      const leaseByRun = new Map(activeSharedLeases.map((l) => [l.runId, l]));
-      for (const chg of recent) {
-        const lease = leaseByRun.get(chg.authorRunId);
-        if (!lease) continue;
-        addHolder(chg.relPath, {
-          kind: 'lease',
-          id: lease.runId,
-          label: `${lease.agentLabel} · ${lease.taskTitle}`,
-          intentSummary: lease.intentSummary,
-        });
-      }
-    }
-
-    const overlaps: OverlapConflictAlert[] = [];
-    for (const [relPath, holders] of byFile.entries()) {
-      if (holders.length < 2) continue;
-      const hasMultiTree = holders.filter((h) => h.kind === 'worktree' || h.kind === 'main').length >= 2;
-      overlaps.push({
-        relPath,
-        severity: hasMultiTree ? 'critical' : 'warning',
-        holders,
-      });
-    }
-    overlaps.sort((a, b) => (a.severity === b.severity ? a.relPath.localeCompare(b.relPath) : a.severity === 'critical' ? -1 : 1));
+    const recentChanges = activeSharedLeases.length > 0
+      ? this.arbiter.listRecentChanges(identity.repoKey, undefined, 100)
+      : [];
+    const overlaps = buildOverlapConflictAlerts({
+      repoRoot: identity.repoRoot,
+      baseBranch,
+      mainDirtyFiles,
+      activeSlots,
+      activeSharedLeases,
+      recentChanges,
+    });
 
     return {
       repoKey: identity.repoKey,
