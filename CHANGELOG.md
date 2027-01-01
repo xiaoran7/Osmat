@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Magpie 代理路由（`/v1/plugins/magpie/*`）在插件停用、卸载或重装时未中止在途上游请求且缺少 `await` 后生命周期栅栏的问题：为 `MagpieCloudClient` 的 `refreshQuotas`、`queryUsageRequests` 与 `getSessionRoute` 补充可选 `AbortSignal`；为内置适配器补齐 `abortInFlight()`、单请求与共享生命周期 `AbortController` 跟踪，并从内置与官方 ACP 适配器透传 `signal` 与 `lifecycleSignal` 至 `handleMagpiePluginRoute`；为 `/probe`、`/dashboard`（并发去重采用共享 `lifecycleSignal` 防单客断连连坐误杀，并在写缓存前校验实例与启用态）、`/models` 及全部 14 个细粒度代理端点透传取消信号并在每次 `await` 后执行 `ensureLifecycleActiveAfterAwait`，新增回归测试 `magpie-proxy-lifecycle-abort.test.ts`。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，按历史轮次的实测高度延后屏外排版。宽度、缩放或显示设置变化时重新测量。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。

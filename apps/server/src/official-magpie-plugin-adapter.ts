@@ -485,7 +485,11 @@ export function createOfficialMagpiePluginAdapter(
   };
 
   const activeControllers = new Set<AbortController>();
+  let lifecycleController = new AbortController();
   const abortInFlight = (): void => {
+    const prevLifecycle = lifecycleController;
+    lifecycleController = new AbortController();
+    prevLifecycle.abort();
     for (const controller of Array.from(activeControllers)) {
       controller.abort();
     }
@@ -623,6 +627,8 @@ export function createOfficialMagpiePluginAdapter(
         magpiePluginStore: store,
         getCurrentStore: routeOptions?.getCurrentStore,
         fetchImpl: routeOptions?.fetchImpl,
+        signal: controller.signal,
+        lifecycleSignal: lifecycleController.signal,
         onConfigChanged: () => {
           if (!store.getRawConfig().enabled) abortInFlight();
           routeOptions?.onConfigChanged?.();

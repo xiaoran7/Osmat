@@ -386,9 +386,9 @@ export class MagpieCloudClient {
     };
   }
 
-  public async refreshQuotas(): Promise<MagpieQuotaCardsResponse> {
-    await this.requestRaw('POST', '/v1/magpie/quotas/refresh', { body: {} });
-    return this.getQuotaCards();
+  public async refreshQuotas(signal?: AbortSignal): Promise<MagpieQuotaCardsResponse> {
+    await this.requestRaw('POST', '/v1/magpie/quotas/refresh', { body: {}, signal });
+    return this.getQuotaCards(signal);
   }
 
   public async getAccounts(signal?: AbortSignal): Promise<MagpieAccountEntry[]> {
@@ -448,8 +448,8 @@ export class MagpieCloudClient {
     };
   }
 
-  public async queryUsageRequests(body: Record<string, unknown>): Promise<MagpieUsageLedgerPage> {
-    const res = await this.requestRaw('POST', '/v1/magpie/usage/requests', { body });
+  public async queryUsageRequests(body: Record<string, unknown>, signal?: AbortSignal): Promise<MagpieUsageLedgerPage> {
+    const res = await this.requestRaw('POST', '/v1/magpie/usage/requests', { body, signal });
     const o = asObj(res.json);
     const rawList = Array.isArray(res.json)
       ? res.json
@@ -494,9 +494,10 @@ export class MagpieCloudClient {
     };
   }
 
-  public async getSessionRoute(sessionId: string): Promise<MagpieSessionRouteResponse> {
+  public async getSessionRoute(sessionId: string, signal?: AbortSignal): Promise<MagpieSessionRouteResponse> {
     const res = await this.requestRaw('GET', `/v1/magpie/route?session=${encodeURIComponent(sessionId)}`, {
       timeoutMs: Math.min(this.timeoutMs, 4_000),
+      signal,
     });
     const o = asObj(res.json);
     return {

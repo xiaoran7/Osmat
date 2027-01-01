@@ -31,6 +31,8 @@ export interface MagpiePluginRouteContext {
   magpiePluginStore: MagpiePluginStore;
   getCurrentStore?: () => MagpiePluginStore | undefined;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
+  lifecycleSignal?: AbortSignal;
   onConfigChanged?: () => void;
   probeTransport?: (target: MagpiePluginProbeTarget) => Promise<MagpiePluginTransportResponse>;
   modelsTransport?: (connection: MagpieEffectiveConnection) => Promise<MagpiePluginTransportResponse>;
@@ -286,10 +288,10 @@ export async function handleMagpiePluginRoute(
         fetchImpl: createProxyAwareServerFetch(ctx.fetchImpl),
       });
       const probeResults = await Promise.allSettled([
-        client.probeHello(),
-        client.getKeyLimit(),
-        client.getStatusline(),
-        client.listModels({ timeoutMs: 6_000 }),
+        client.probeHello(ctx.signal),
+        client.getKeyLimit(ctx.signal),
+        client.getStatusline(ctx.signal),
+        client.listModels({ timeoutMs: 6_000, signal: ctx.signal }),
       ]);
       if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: requireEnabledForProbe, disabledMessage: PROBE_DISABLED_MESSAGE })) {
         return true;
@@ -346,6 +348,9 @@ export async function handleMagpiePluginRoute(
     return true;
   }
 
+  const ensureProxyActive = (): boolean =>
+    ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: true, disabledMessage: ROUTE_DISABLED_MESSAGE });
+
   try {
     const activeConnection = ctx.magpiePluginStore.resolveEffectiveConnection();
     if (activeConnection.baseUrl && !activeConnection.originBound) {
@@ -383,7 +388,9 @@ export async function handleMagpiePluginRoute(
         }
         const pending = state.inFlight.get(cacheKey);
         if (pending) {
-          sendJson(res, 200, await pending);
+          const data = await pending;
+          if (!ensureProxyActive()) return true;
+          sendJson(res, 200, data);
           return true;
         }
       } else {
@@ -392,12 +399,20 @@ export async function handleMagpiePluginRoute(
         state.inFlight.delete(cacheKey);
       }
       const capturedGeneration = state.generation;
+      const dashboardSignal = ctx.lifecycleSignal ?? ctx.signal;
       const client = createConfiguredClient(ctx);
       const tracked = client
-        .fetchDashboardSnapshot(window)
+        .fetchDashboardSnapshot(window, dashboardSignal)
         .then((snapshot) => {
           const payload: Record<string, unknown> = { ...snapshot, enabled: rawCfg.enabled };
-          if (payload.ok && state.generation === capturedGeneration) {
+          const stillCurrent = !ctx.getCurrentStore || ctx.getCurrentStore() === ctx.magpiePluginStore;
+          if (
+            payload.ok &&
+            state.generation === capturedGeneration &&
+            stillCurrent &&
+            ctx.magpiePluginStore.getRawConfig().enabled &&
+            !dashboardSignal?.aborted
+          ) {
             state.cache.set(cacheKey, { at: Date.now(), data: payload });
             if (state.cache.size > 8) {
               const oldest = state.cache.keys().next().value;
@@ -410,7 +425,9 @@ export async function handleMagpiePluginRoute(
           if (state.inFlight.get(cacheKey) === tracked) state.inFlight.delete(cacheKey);
         });
       state.inFlight.set(cacheKey, tracked);
-      sendJson(res, 200, await tracked);
+      const data = await tracked;
+      if (!ensureProxyActive()) return true;
+      sendJson(res, 200, data);
       return true;
     }
 
@@ -418,17 +435,13 @@ export async function handleMagpiePluginRoute(
     if (method === 'GET' && pathname === '/v1/plugins/magpie/models') {
       if (ctx.modelsTransport) {
         const result = await ctx.modelsTransport(activeConnection);
-        if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: true, disabledMessage: ROUTE_DISABLED_MESSAGE })) {
-          return true;
-        }
+        if (!ensureProxyActive()) return true;
         sendJson(res, result.status, result.body);
         return true;
       }
       const client = createConfiguredClient(ctx);
-      const models = await client.listModels();
-      if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: true, disabledMessage: ROUTE_DISABLED_MESSAGE })) {
-        return true;
-      }
+      const models = await client.listModels({ signal: ctx.signal });
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, { ok: true, count: models.length, models });
       return true;
     }
@@ -436,33 +449,38 @@ export async function handleMagpiePluginRoute(
     const client = createConfiguredClient(ctx);
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/statusline') {
-      const statusline = await client.getStatusline();
+      const statusline = await client.getStatusline(ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, { ok: true, statusline });
       return true;
     }
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/quotas') {
-      const quotas = await client.getQuotaCards();
+      const quotas = await client.getQuotaCards(ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, quotas);
       return true;
     }
 
     if (method === 'POST' && pathname === '/v1/plugins/magpie/quotas/refresh') {
-      const quotas = await client.refreshQuotas();
+      const quotas = await client.refreshQuotas(ctx.signal);
+      if (!ensureProxyActive()) return true;
       invalidateMagpieDashboardCache(ctx.magpiePluginStore);
       sendJson(res, 200, quotas);
       return true;
     }
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/accounts') {
-      const accounts = await client.getAccounts();
+      const accounts = await client.getAccounts(ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, { ok: true, accounts });
       return true;
     }
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/usage') {
       const window = searchParams.get('window')?.trim() || '24h';
-      const usage = await client.getUsage(window);
+      const usage = await client.getUsage(window, ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, usage);
       return true;
     }
@@ -471,27 +489,31 @@ export async function handleMagpiePluginRoute(
       const limit = Number(searchParams.get('limit') ?? 30) || 30;
       const cursor = searchParams.get('cursor') ?? undefined;
       const model = searchParams.get('model') ?? undefined;
-      const page = await client.getUsageRequests({ limit, cursor, model });
+      const page = await client.getUsageRequests({ limit, cursor, model, signal: ctx.signal });
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, page);
       return true;
     }
 
     if (method === 'POST' && pathname === '/v1/plugins/magpie/usage/requests') {
       const body = await readJsonBody(req);
-      if (!ensureCurrentStore(res, ctx)) return true;
-      const page = await client.queryUsageRequests(body);
+      if (!ensureProxyActive()) return true;
+      const page = await client.queryUsageRequests(body, ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, page);
       return true;
     }
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/concurrency') {
-      const concurrency = await client.getConcurrency();
+      const concurrency = await client.getConcurrency(ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, concurrency);
       return true;
     }
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/limit') {
-      const limit = await client.getKeyLimit();
+      const limit = await client.getKeyLimit(ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, limit);
       return true;
     }
@@ -502,33 +524,36 @@ export async function handleMagpiePluginRoute(
         sendJson(res, 400, { ok: false, error: 'missing_session', message: 'Query parameter `session` is required.' });
         return true;
       }
-      const route = await client.getSessionRoute(session);
+      const route = await client.getSessionRoute(session, ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, route);
       return true;
     }
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/trace') {
       const limit = Number(searchParams.get('limit') ?? 30) || 30;
-      const trace = await client.getTrace(limit);
+      const trace = await client.getTrace(limit, ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, trace);
       return true;
     }
 
     if (method === 'GET' && pathname === '/v1/plugins/magpie/mcp') {
-      const servers = await client.listMcpServers();
+      const servers = await client.listMcpServers(ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, 200, { ok: true, servers });
       return true;
     }
 
     if (method === 'POST' && pathname === '/v1/plugins/magpie/mcp/tools') {
       const body = await readJsonBody(req);
-      if (!ensureCurrentStore(res, ctx)) return true;
+      if (!ensureProxyActive()) return true;
       const server = typeof body.server === 'string' ? body.server.trim() : '';
       if (!server) {
         sendJson(res, 400, { ok: false, error: 'invalid_mcp_server', message: 'Field `server` is required.' });
         return true;
       }
-      if (!rawCfg.enabledMcpServers.includes(server)) {
+      if (!ctx.magpiePluginStore.getRawConfig().enabledMcpServers.includes(server)) {
         sendJson(res, 403, {
           ok: false,
           code: 'MAGPIE_MCP_SERVER_NOT_ENABLED',
@@ -537,14 +562,15 @@ export async function handleMagpiePluginRoute(
         });
         return true;
       }
-      const listed = await client.listMcpTools(server);
+      const listed = await client.listMcpTools(server, ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, listed.ok ? 200 : 502, listed);
       return true;
     }
 
     if (method === 'POST' && pathname === '/v1/plugins/magpie/mcp/call') {
       const body = await readJsonBody(req);
-      if (!ensureCurrentStore(res, ctx)) return true;
+      if (!ensureProxyActive()) return true;
       const server = typeof body.server === 'string' ? body.server.trim() : '';
       const tool = typeof body.tool === 'string' ? body.tool.trim() : '';
       const args = body.arguments && typeof body.arguments === 'object' && !Array.isArray(body.arguments)
@@ -554,7 +580,7 @@ export async function handleMagpiePluginRoute(
         sendJson(res, 400, { ok: false, error: 'invalid_mcp_call', message: 'Fields `server` and `tool` are required.' });
         return true;
       }
-      if (!rawCfg.enabledMcpServers.includes(server)) {
+      if (!ctx.magpiePluginStore.getRawConfig().enabledMcpServers.includes(server)) {
         sendJson(res, 403, {
           ok: false,
           code: 'MAGPIE_MCP_SERVER_NOT_ENABLED',
@@ -563,14 +589,13 @@ export async function handleMagpiePluginRoute(
         });
         return true;
       }
-      const result = await client.callMcpTool(server, tool, args);
+      const result = await client.callMcpTool(server, tool, args, ctx.signal);
+      if (!ensureProxyActive()) return true;
       sendJson(res, result.ok ? 200 : 502, result);
       return true;
     }
   } catch (err) {
-    if (!ensureLifecycleActiveAfterAwait(res, ctx, { requireEnabled: true, disabledMessage: ROUTE_DISABLED_MESSAGE })) {
-      return true;
-    }
+    if (!ensureProxyActive()) return true;
     sendMagpieError(res, err);
     return true;
   }
