@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复重叠冲突雷达（`WorktreeSlotManager.scanOverlapRadar`）将主工作树单会话与非重叠 `scoped_shared` 编辑误报为冲突的问题：将重叠归因与严重级别聚合抽离至 `apps/server/src/worktree-merge-helpers.ts` 的纯函数 `buildOverlapConflictAlerts`，按主工作树路径（兼容旧版空 `workspacePath`）过滤并按 `lease.runId` 去重活跃共享租约台账，当主工作树脏文件已归属至活跃主树租约时不再重复追加通用 `main` 占位（保留未归属手工改动与已完成会话的 `main` 占位），并按独立工作树数量（`>= 2` 为 `critical`，同主树多租约为 `warning`）计算严重级别，补充行为回归单测。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。

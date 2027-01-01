@@ -9,7 +9,10 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SqliteDatabaseLike } from '../src/product-sqlite-schema.js';
 import { RepoArbiter } from '../src/repo-arbiter.js';
+import { CollabRuntime } from '../src/routes-collab.js';
+import { NodeWorkspaceOperations } from '../src/workspace-ops.js';
 import { applySlotProbeUpdates, mapWithConcurrency, parseNumstatZ, probeSlotChanges } from '../src/worktree-git-helpers.js';
+import { buildOverlapConflictAlerts } from '../src/worktree-merge-helpers.js';
 import { WorktreeSlotManager } from '../src/worktree-slot-manager.js';
 
 const tempDirs: string[] = [];
@@ -367,5 +370,197 @@ describe('WorktreeSlotManager overlap radar batching, write skipping, and parity
     // Because guarded UPDATE affected 0 rows, missing-slot cleanup must not delete the retained merged branch
     const retainedBranch = execFileSync('git', ['branch', '--list', slot.branchName], { cwd: repo, encoding: 'utf8' }).trim();
     expect(retainedBranch).toContain(slot.branchName);
+  });
+});
+
+describe('WorktreeSlotManager overlap radar main-tree lease attribution', () => {
+  function initAuthBillingRepo(): string {
+    const repo = makeTempDir('osmat-radar-lease-repo-');
+    const git = (args: string[]) => execFileSync('git', args, { cwd: repo, windowsHide: true, stdio: 'pipe' });
+    git(['init']);
+    git(['config', 'user.email', 'test@osmat.dev']);
+    git(['config', 'user.name', 'Osmat Test']);
+    mkdirSync(join(repo, 'src'), { recursive: true });
+    writeFileSync(join(repo, 'src', 'auth.ts'), 'export const AUTH = 1;\n', 'utf8');
+    writeFileSync(join(repo, 'src', 'billing.ts'), 'export const BILLING = 1;\n', 'utf8');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+    return repo;
+  }
+
+  it('does not flag solo ordinary chat or disjoint parallel main-tree sessions as overlap conflicts', async () => {
+    const repo = initAuthBillingRepo();
+    const dataDir = makeTempDir('osmat-radar-lease-data-');
+    const baseWs = new NodeWorkspaceOperations(repo);
+    const runtime = new CollabRuntime({ workspace: baseWs, dataDir });
+    closables.push(runtime);
+
+    // 1. Solo ordinary chat editing src/auth.ts -> 0 overlaps
+    const runA = runtime.prepareRunWorkspace({
+      runId: 'run-solo-auth',
+      sessionId: 'sess-solo-auth',
+      workspaceRoot: repo,
+      baseWorkspace: baseWs,
+      agentLabel: 'Osmat',
+      taskTitle: 'Update auth',
+    });
+    expect(runA.ok).toBe(true);
+    expect((await runA.workspace.readFile({ path: 'src/auth.ts' })).ok).toBe(true);
+    expect((await runA.workspace.writeFile({ path: 'src/auth.ts', content: 'export const AUTH = 2;\n' })).ok).toBe(true);
+
+    const soloOverview = await runtime.getOverview(repo);
+    expect(soloOverview.ok).toBe(true);
+    expect(soloOverview.overview!.mainDirtyFiles).toEqual(['src/auth.ts']);
+    expect(soloOverview.overview!.overlaps).toEqual([]);
+
+    // 2. Second parallel session editing disjoint src/billing.ts -> still 0 overlaps
+    const runB = runtime.prepareRunWorkspace({
+      runId: 'run-disjoint-billing',
+      sessionId: 'sess-disjoint-billing',
+      workspaceRoot: repo,
+      baseWorkspace: baseWs,
+      agentLabel: 'Osmat',
+      taskTitle: 'Update billing',
+    });
+    expect(runB.ok).toBe(true);
+    expect((await runB.workspace.readFile({ path: 'src/billing.ts' })).ok).toBe(true);
+    expect((await runB.workspace.writeFile({ path: 'src/billing.ts', content: 'export const BILLING = 2;\n' })).ok).toBe(true);
+
+    const disjointOverview = await runtime.getOverview(repo);
+    expect(disjointOverview.ok).toBe(true);
+    expect(disjointOverview.overview!.mainDirtyFiles.sort()).toEqual(['src/auth.ts', 'src/billing.ts']);
+    expect(disjointOverview.overview!.overlaps).toEqual([]);
+
+    // 3. Second session also edits src/auth.ts -> 1 warning with 2 lease holders and no main holder; src/billing.ts has 0 overlaps
+    expect((await runB.workspace.readFile({ path: 'src/auth.ts' })).ok).toBe(true);
+    expect((await runB.workspace.writeFile({ path: 'src/auth.ts', content: 'export const AUTH = 3;\n' })).ok).toBe(true);
+
+    const sharedOverview = await runtime.getOverview(repo);
+    expect(sharedOverview.ok).toBe(true);
+    expect(sharedOverview.overview!.overlaps).toHaveLength(1);
+    const authOverlap = sharedOverview.overview!.overlaps[0]!;
+    expect(authOverlap.relPath).toBe('src/auth.ts');
+    expect(authOverlap.severity).toBe('warning');
+    expect(authOverlap.holders.map((h) => `${h.kind}:${h.id}`).sort()).toEqual([
+      'lease:run-disjoint-billing',
+      'lease:run-solo-auth',
+    ]);
+    expect(authOverlap.holders.some((h) => h.kind === 'main')).toBe(false);
+
+    runA.release();
+    runB.release();
+  });
+
+  it('reports critical overlap for active main-tree lease + worktree and preserves main + worktree for unattributed edits', async () => {
+    const repo = initAuthBillingRepo();
+    const dataDir = makeTempDir('osmat-radar-wt-lease-data-');
+    const worktreesRoot = makeTempDir('osmat-radar-wt-lease-slots-');
+    const baseWs = new NodeWorkspaceOperations(repo);
+    const runtime = new CollabRuntime({ workspace: baseWs, dataDir, worktreesRoot });
+    closables.push(runtime);
+
+    // Active main-tree scoped_shared lease edits src/auth.ts
+    const mainRun = runtime.prepareRunWorkspace({
+      runId: 'run-main-auth',
+      sessionId: 'sess-main-auth',
+      workspaceRoot: repo,
+      baseWorkspace: baseWs,
+      agentLabel: 'Osmat',
+      taskTitle: 'Main auth edit',
+    });
+    expect(mainRun.ok).toBe(true);
+    expect((await mainRun.workspace.readFile({ path: 'src/auth.ts' })).ok).toBe(true);
+    expect((await mainRun.workspace.writeFile({ path: 'src/auth.ts', content: 'export const AUTH = 10;\n' })).ok).toBe(true);
+
+    // Unattributed manual edit in main working tree on src/billing.ts
+    writeFileSync(join(repo, 'src', 'billing.ts'), 'export const BILLING = 99;\n', 'utf8');
+
+    // Isolated worktree slot edits both src/auth.ts and src/billing.ts
+    const slot = (await runtime.slots.createSlot({ repoPath: repo, taskTitle: 'Isolated Slot' })).slot!;
+    writeFileSync(join(slot.worktreePath, 'src', 'auth.ts'), 'export const AUTH = 20;\n', 'utf8');
+    writeFileSync(join(slot.worktreePath, 'src', 'billing.ts'), 'export const BILLING = 20;\n', 'utf8');
+
+    const radar = await runtime.slots.scanOverlapRadar(repo);
+    expect(radar.overlaps).toHaveLength(2);
+
+    const authAlert = radar.overlaps.find((o) => o.relPath === 'src/auth.ts')!;
+    expect(authAlert.severity).toBe('critical');
+    expect(authAlert.holders.map((h) => `${h.kind}:${h.id}`).sort()).toEqual([
+      'lease:run-main-auth',
+      `worktree:${slot.slotId}`,
+    ]);
+
+    const billingAlert = radar.overlaps.find((o) => o.relPath === 'src/billing.ts')!;
+    expect(billingAlert.severity).toBe('critical');
+    expect(billingAlert.holders.map((h) => `${h.kind}:${h.id}`).sort()).toEqual([
+      'main:main',
+      `worktree:${slot.slotId}`,
+    ]);
+
+    mainRun.release();
+  });
+
+  it('scopes ledger matching to main tree or legacy empty workspacePath and deduplicates repeated lease edits', () => {
+    const repo = initAuthBillingRepo();
+    const otherTree = makeTempDir('osmat-radar-other-tree-');
+    const now = new Date().toISOString();
+    const lease = {
+      leaseId: 'lease-1',
+      runId: 'run-1',
+      repoKey: 'repo-1',
+      workspacePath: repo,
+      mode: 'scoped_shared' as const,
+      agentLabel: 'Osmat',
+      taskTitle: 'Main task',
+      intentSummary: 'Edit auth',
+      writeScope: { allowGlobs: ['**'] },
+      createdAt: now,
+      updatedAt: now,
+      expiresAt: now,
+    };
+
+    const slotOther = {
+      slotId: 'slot-other',
+      repoKey: 'repo-1',
+      mainRepoPath: repo,
+      worktreePath: otherTree,
+      branchName: 'osmat/slot/other',
+      baseBranch: 'main',
+      taskTitle: 'Other slot',
+      intentSummary: 'Edit other',
+      status: 'active' as const,
+      portOffset: 0,
+      linkedNodeModules: false,
+      copiedIncludes: [],
+      changedFiles: ['src/other.ts'],
+      additions: 1,
+      deletions: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const alerts = buildOverlapConflictAlerts({
+      repoRoot: repo,
+      baseBranch: 'main',
+      mainDirtyFiles: ['src/auth.ts', 'src/legacy.ts', 'src/other.ts'],
+      activeSlots: [slotOther],
+      activeSharedLeases: [lease],
+      recentChanges: [
+        // Duplicate edits by the same run on main tree -> deduplicated to 1 holder, no self-conflict
+        { id: 'c1', repoKey: 'repo-1', workspacePath: repo, relPath: 'src/auth.ts', prevHash: 'a', nextHash: 'b', authorRunId: 'run-1', authorLabel: 'Osmat', taskTitle: 'Main task', intentSummary: 'Edit 1', additions: 1, deletions: 0, createdAt: now },
+        { id: 'c2', repoKey: 'repo-1', workspacePath: repo, relPath: 'src/auth.ts', prevHash: 'b', nextHash: 'c', authorRunId: 'run-1', authorLabel: 'Osmat', taskTitle: 'Main task', intentSummary: 'Edit 2', additions: 1, deletions: 0, createdAt: now },
+        // Legacy empty workspacePath row -> attributed to main tree, no self-conflict
+        { id: 'c3', repoKey: 'repo-1', workspacePath: '', relPath: 'src/legacy.ts', prevHash: 'a', nextHash: 'b', authorRunId: 'run-1', authorLabel: 'Osmat', taskTitle: 'Main task', intentSummary: 'Legacy edit', additions: 1, deletions: 0, createdAt: now },
+        // Change recorded on a different workspacePath -> ignored for main-tree attribution, so main+worktree still collides on src/other.ts
+        { id: 'c4', repoKey: 'repo-1', workspacePath: otherTree, relPath: 'src/other.ts', prevHash: 'a', nextHash: 'b', authorRunId: 'run-1', authorLabel: 'Osmat', taskTitle: 'Main task', intentSummary: 'Other tree edit', additions: 1, deletions: 0, createdAt: now },
+      ],
+    });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]!.relPath).toBe('src/other.ts');
+    expect(alerts[0]!.severity).toBe('critical');
+    expect(alerts[0]!.holders.map((h) => `${h.kind}:${h.id}`).sort()).toEqual([
+      'main:main',
+      'worktree:slot-other',
+    ]);
   });
 });
