@@ -187,6 +187,34 @@ describe('O(1) incremental active-leaf append fast path', () => {
     expect(reopened.getSession('s_init')?.todos).toEqual([{ id: 'init-1', title: 'Seeded todo', status: 'completed' }]);
   });
 
+  it('skips tree indexing at the linear tip but respects rewind, explicit root and subsequent forks', () => {
+    const store = new ProductStore();
+    cleanups.push(async () => { store.close(); });
+    const todos: TodoChecklistItem[] = [{ id: 'task', title: 'Review', status: 'pending' }];
+    const { sessionId } = store.createSession({ entries: [
+      mkEntry('root', null, 'user', 'start'),
+      mkEntry('first', 'root', 'assistant', 'first answer'),
+      mkTodoWrite('todo', 'first', todos),
+      mkEntry('tip', 'todo', 'assistant', 'end'),
+    ] });
+    const read = () => store.getSessionPage(sessionId, { activeBranchOnly: true, tail: true, limit: 1 })!;
+    const project = vi.spyOn(protocol, 'projectActiveBranchEntries');
+    const siblings = vi.spyOn(protocol, 'indexSiblingBranches');
+    expect(read()).toMatchObject({ totalEntries: 4, session: { entries: [{ id: 'tip' }], todos }, siblingBranches: {} });
+    expect(project).not.toHaveBeenCalled();
+    expect(siblings).not.toHaveBeenCalled();
+
+    store.updateSession(sessionId, { activeLeafId: null });
+    expect(read()).toMatchObject({ totalEntries: 0, session: { entries: [], todos: [] } });
+    store.updateSession(sessionId, { activeLeafId: 'root' });
+    expect(read()).toMatchObject({ totalEntries: 1, session: { entries: [{ id: 'root' }], todos: [] } });
+    store.appendSessionEntriesFast(sessionId, [mkEntry('other', 'root', 'assistant', 'other answer')]);
+    expect(read()).toMatchObject({
+      totalEntries: 2, session: { entries: [{ id: 'other' }], todos: [] },
+      siblingBranches: { other: { total: 2, prevLeafId: 'tip' } },
+    });
+  });
+
   it('does not fall back to full-tree rescans on qualifying active-leaf appends onto a large session', () => {
     const store = new ProductStore();
     cleanups.push(async () => { store.close(); });
