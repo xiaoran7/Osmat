@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复远程会话从本地直连缓存（`direct: true`）升级为网关历史期间，前台多页加载（`useAgentHubStore.refreshActiveHistory`）与后台预加载（`agentHubPreload.fetchAndCommit`）沿用 `await` 前陈旧缓存元数据导致已收到的实时 SSE 尾消息/增量被抹除，以及空直连缓存（`direct: true, events: []`）在 `mergeStreamFrames` 中丢弃全部实时 SSE 帧的问题：对账与回归快照校验改为读取 `await` 后最新缓存元数据（`peekRemoteSession(target) ?? cachedHit` / `latest ?? cached`），并将 `mergeStreamFrames` / `mergeHistoryWithLiveEvents` 的直连早退守卫限定在非空事件数组上，补充行为回归单元测试。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。

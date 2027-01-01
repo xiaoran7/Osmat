@@ -539,8 +539,9 @@ export function createRemotePreloader(
     if (!result || signal.aborted || epoch !== cacheEpoch) return false;
     const latest = peekRemoteSession(target);
     const live = latest?.previewEvents?.length ? filterOutPreviewEvents(latest.events, latest.previewEvents) : (latest?.events ?? []);
-    const events = mergeHistoryWithLiveEvents(result, cached, live);
-    if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || cached?.direct))) return false;
+    const latestCached = latest ?? cached;
+    const events = mergeHistoryWithLiveEvents(result, latestCached, live);
+    if (!events || (!result.truncatedReset && shouldRejectRegressiveBackgroundSnapshot(live, events, result.direct || latestCached?.direct))) return false;
     settleHistoryFailure(source, target, events);
     const detailCursor = normalizePositiveCursor(result.detail?.cursor);
     const bindingSnapshot: CachedRemoteBindingSnapshot | undefined = result.detail?.binding

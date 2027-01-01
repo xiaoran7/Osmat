@@ -503,7 +503,7 @@ export function useAgentHubStore(params: {
       const { detail, commands: nextCommands, cursorMeta } = result;
       const current = currentSession();
       const { bindingUpdate, nextEvents: merged } = reconcileHistoryRefresh({
-        result, cachedHit, liveEvents: activeEventsRef.current, previewEvents: peekRemoteSession(target)?.previewEvents, isBackground, currentSession: current, detailRequestedAt, runnerId: target.runnerId,
+        result, cachedHit: peekRemoteSession(target) ?? cachedHit, liveEvents: activeEventsRef.current, previewEvents: peekRemoteSession(target)?.previewEvents, isBackground, currentSession: current, detailRequestedAt, runnerId: target.runnerId,
       });
       settleHistoryFailure(historySource, target, result.events);
       if (bindingUpdate) applyBindings([bindingUpdate], detailRequestedAt);
