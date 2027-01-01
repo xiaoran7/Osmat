@@ -146,9 +146,13 @@ export function getSendPromptBlockReason(
   hostGen: string,
   sessionLocked: boolean,
   desktopOccupied = false,
+  inFlightControlMode?: 'acquire' | 'release' | null,
 ): string | null {
-  if (executionState === 'releasing_control') {
+  if (inFlightControlMode === 'release' || executionState === 'releasing_control') {
     return '会话正在释放控制权，请稍候重试';
+  }
+  if (inFlightControlMode === 'acquire') {
+    return '会话正在接管控制权，请稍候重试';
   }
   if (desktopOccupied) {
     return 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送';
