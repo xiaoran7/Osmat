@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Android Shizuku 执行器 `scroll`、`type`、`key` 动作绕过前台上下文漂移守卫的问题：在 `ShizukuStepExecutor.runSingleAction` 的三个分支统一前置调用 `rejectIfObservedScreenDrifted(..., allowSameActivityResize = true)`（`type` 分支先于 `isDirectAsciiSafe` 与 `setClipboardText`），批前或批中发生跨显示/跨应用/跨 Activity 切换时 fail-closed 返回 `STALE_ELEMENT` 且零输入派发、零剪贴板污染，同时保留同 Activity 横竖屏旋转连续性与 `CashierHardFence` 优先拦截，并补充独立 JVM 回归单元测试。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。
