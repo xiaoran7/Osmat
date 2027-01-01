@@ -535,11 +535,13 @@ describe('Live turn anti-flicker stability', () => {
     const a = { id: 'm1', kind: 'assistant' as const, text: 'hello' };
     const b = { id: 'm2', kind: 'tool' as const, text: '', title: 'read_file' };
     const prev = [a, b];
-    const next = [
-      { id: 'm1', kind: 'assistant' as const, text: 'hello' },
-      { id: 'm2', kind: 'tool' as const, text: '', title: 'read_file' },
-    ];
+    const next = [{ ...a }, { ...b }];
     expect(stabilizeTranscriptItems(prev, next)).toBe(prev);
+    const other = [{ id: 'other', kind: 'assistant' as const, text: 'different session' }];
+    expect(stabilizeTranscriptItems(other, next)).toBe(next);
+    const appended = [...next, ...other];
+    expect(stabilizeTranscriptItems(prev, appended)[0]).toBe(a);
+    expect(appended[0]).not.toBe(a);
   });
 });
 
