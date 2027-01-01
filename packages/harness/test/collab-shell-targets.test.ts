@@ -86,6 +86,12 @@ describe('shell directory-target expansion and static mutating-target extraction
     expect(extractStaticShellMutatingTargets('sed -n "w package.json" src/a.ts')).toEqual(['package.json']);
     expect(extractStaticShellMutatingTargets('sed -n "1,2W src/out.ts" src/a.ts')).toEqual(['src/out.ts']);
     expect(extractStaticShellMutatingTargets('sed -i "s/a/b/w src/out.ts" src/a.ts')).toEqual(['src/a.ts', 'src/out.ts']);
+    expect(extractStaticShellMutatingTargets("sed 's[a[marker[w out.txt' input.txt")).toEqual(['out.txt']);
+    expect(extractStaticShellMutatingTargets("sed '\\[a[w out.txt' input.txt")).toEqual(['out.txt']);
+    expect(extractStaticShellMutatingTargets("sed 's[a\\[b[c[w out.txt' input.txt")).toEqual(['out.txt']);
+    expect(extractStaticShellMutatingTargets("sed 's/[/]/x/w out.txt' input.txt")).toEqual(['out.txt']);
+    expect(extractStaticShellMutatingTargets("sed 's[a[b[' input.txt")).toEqual([]);
+    expect(extractStaticShellMutatingTargets("sed 's/[/]/x/' input.txt")).toEqual([]);
     expect(extractStaticShellMutatingTargets('sed -n "w /dev/null" src/a.ts')).toEqual([]);
     expect(
       extractStaticShellMutatingTargets('(cd apps/server && cp ../tmp/a.ts src/) && touch root.ts'),

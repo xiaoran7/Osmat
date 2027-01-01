@@ -732,4 +732,31 @@ describe('collab shell & git guard edge cases (eval, heredoc, case in command su
       expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `safe: ${cmd}`).toBe(false);
     }
   });
+
+  it('checks active delimiter before bracket expressions in sed scripts so [ delimiters cannot hide w/e commands', () => {
+    const blockedCmds = [
+      "sed 's[a[marker[w out.txt' input.txt",
+      "sed 's[a[echo marker[e' input.txt",
+      "sed '\\[a[w out.txt' input.txt",
+      "sed '\\[a[e echo marker' input.txt",
+      "sed 's[a\\[b[c[w out.txt' input.txt",
+      "sed 's/[/]/x/w out.txt' input.txt",
+    ];
+    for (const cmd of blockedCmds) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    for (const cmd of ["sed 's[a[b[' input.txt", "sed 's/[/]/x/' input.txt"]) {
+      for (const mode of ['isolated_worktree', 'readonly', 'scoped_shared'] as const) {
+        const res = detectDestructiveGitCommand(cmd, mode, mode === 'scoped_shared' ? srcScope : undefined);
+        expect(res.blocked, `${mode}: ${cmd}`).toBe(false);
+      }
+    }
+  });
 });
