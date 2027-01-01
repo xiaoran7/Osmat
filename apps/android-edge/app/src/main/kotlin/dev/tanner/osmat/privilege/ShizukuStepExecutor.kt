@@ -390,12 +390,14 @@ class ShizukuStepExecutor(
                     "right" -> listOf((screenW * 0.20).roundToInt(), screenH / 2, (screenW * 0.80).roundToInt(), screenH / 2)
                     else -> return errorJson("INVALID_ACTION", "Unsupported scroll direction '$dir'", recoverable = true)
                 }
+                rejectIfObservedScreenDrifted(batchBaselineScreen, currentScreen, displayId, actionLine, allowSameActivityResize = true)?.let { return it }
                 dispatchInput(displayId, listOf("swipe", coords[0].toString(), coords[1].toString(), coords[2].toString(), coords[3].toString(), "340"), stepIndex, actionLine, stepLogs, onMutated)
             }
 
             lower.startsWith("type ") -> {
                 val rawText = unquoteActionArg(actionLine.substring(5).trim())
                 if (rawText.isEmpty()) return errorJson("INVALID_ACTION", "type text must not be empty", recoverable = true)
+                rejectIfObservedScreenDrifted(batchBaselineScreen, currentScreen, displayId, actionLine, allowSameActivityResize = true)?.let { return it }
                 if (isDirectAsciiSafe(rawText)) {
                     val escaped = rawText.replace(" ", "%s")
                     dispatchInput(displayId, listOf("text", escaped), stepIndex, actionLine, stepLogs, onMutated)
@@ -412,6 +414,7 @@ class ShizukuStepExecutor(
                 val keyName = actionLine.substring(4).trim().lowercase(Locale.ROOT)
                 val keyCode = KEY_MAP[keyName] ?: keyName.toIntOrNull()
                     ?: return errorJson("INVALID_ACTION", "Unsupported key '$keyName'", recoverable = true)
+                rejectIfObservedScreenDrifted(batchBaselineScreen, currentScreen, displayId, actionLine, allowSameActivityResize = true)?.let { return it }
                 dispatchInput(displayId, listOf("keyevent", keyCode.toString()), stepIndex, actionLine, stepLogs, onMutated)
             }
 
