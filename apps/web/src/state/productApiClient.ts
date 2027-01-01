@@ -3,7 +3,7 @@
  * Author: Tanner
  */
 import {
-  resolveBranchTodos,
+  normalizeGenerationParams, resolveBranchTodos,
   type CompiledSystemPrompt, type DeclarativeMemoryState, type EmbeddedAgentDescriptor, type ExecutionPlane,
   type FileCheckpointRecord, type HarnessMode,
   type ModelDescriptor, type ModelStrengthProfile, type NativeShizukuLiveStatus, type NativeTermuxLiveStatus,
@@ -536,14 +536,19 @@ export async function createProductSession(opts?: {
     return res.ok && res.data?.session ? (res.data.session as PersistentChatSession) : null;
   }
   if (mode === 'android-standalone') {
+    const normalizedGenParams = normalizeGenerationParams(generationParams);
     const res = await fetchJson(resolveHubApiUrl('/v1/sessions'), jsonPost('POST', {
-      id: sessionId, title, modelId, effort, harnessMode, executionPlane, strengthProfile,
+      id: sessionId, title, modelId, effort,
+      ...(normalizedGenParams ? { generationParams: normalizedGenParams } : {}),
+      harnessMode, executionPlane, strengthProfile,
     }));
     if (!res.ok || !res.data?.session) return null;
     if (!canPersist()) return mapAndroidRecordToSession(res.data.session as Record<string, unknown>, {});
     const overlay = patchAndroidSessionOverlay(sessionId, {
       title, workspacePath, agentId, ...sessionOptions,
-      ...(modelId ? { modelId } : {}), harnessMode, executionPlane, strengthProfile,
+      ...(modelId ? { modelId } : {}),
+      ...(normalizedGenParams ? { generationParams: normalizedGenParams } : {}),
+      harnessMode, executionPlane, strengthProfile,
     });
     const mapped = mapAndroidRecordToSession(res.data.session as Record<string, unknown>, overlay);
     syncAndroidSessionOverlay(mapped);

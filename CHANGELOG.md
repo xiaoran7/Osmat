@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 独立模式（`android-standalone`）下会话 `generationParams` 在新建、更新、清空、重载与分支后被静默丢弃的问题：在 `productAndroidBridge.ts` 的 `AndroidSessionOverlay`、`mapAndroidRecordToSession` 与 `syncAndroidSessionOverlay` 中接入 `normalizeGenerationParams` 映射与清空持久化，并在 `productApiClient.ts` 的 `createProductSession` Android 分支透传规范化后的 `generationParams` 至 `POST /v1/sessions` 与本地 overlay，补充回归单测。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。
