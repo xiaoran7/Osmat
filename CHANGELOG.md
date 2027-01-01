@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复桌面端（`min-width: 701px` 且 `pointer: fine`）Markdown 内联预览（`.md-code-preview`，涵盖 Mermaid 与 SVG 预览）滚轮触界后穿透滚动外层对话时间线的问题：在桌面细指针媒体查询内补齐 `overscroll-behavior-y: contain`，保持移动端触屏 `overscroll-behavior-y: auto` 行为不变，并补充回归测试。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。

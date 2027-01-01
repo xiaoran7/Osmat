@@ -632,6 +632,13 @@ dialog.osmat-dialog:has(.session-link-detail) {
   overscroll-behavior-y: auto;
 }
 
+/* Touch readers chain vertically over inline previews; desktop mouse wheels stay contained. */
+@media (min-width: 701px) and (pointer: fine) {
+  .md-code-preview {
+    overscroll-behavior-y: contain;
+  }
+}
+
 .md-code-preview-mermaid svg,
 .md-code-preview-svg svg {
   display: block;

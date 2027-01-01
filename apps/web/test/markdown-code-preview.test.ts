@@ -3,6 +3,7 @@
  * (`markdown-code-preview.test.ts`).
  * Author: Tanner
  */
+import { readFileSync } from 'node:fs';
 import { createElement, type ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -554,5 +555,23 @@ describe('Mermaid config and lazy singleton loader', () => {
     const third = await ensureMermaidLoaded();
     expect(third).toBe(fakeMermaid);
     expect(attempts).toBe(2);
+  });
+});
+
+describe('markdown.css .md-code-preview overscroll contract', () => {
+  it('keeps base overscroll-behavior-y: auto for touch and enables desktop pointer: fine containment', () => {
+    const markdownCss = readFileSync(new URL('../src/styles/markdown.css', import.meta.url), 'utf8');
+
+    const basePreviewMatch = markdownCss.match(/\.md-code-preview\s*\{([^}]*)\}/);
+    expect(basePreviewMatch).not.toBeNull();
+    const basePreviewBlock = basePreviewMatch?.[1] ?? '';
+    expect(basePreviewBlock).toContain('overflow-y: auto;');
+    expect(basePreviewBlock).toContain('overscroll-behavior-x: contain;');
+    expect(basePreviewBlock).toContain('overscroll-behavior-y: auto;');
+    expect(basePreviewBlock).not.toContain('overscroll-behavior-y: contain;');
+
+    expect(markdownCss).toMatch(
+      /@media\s*\(min-width:\s*701px\)\s+and\s+\(pointer:\s*fine\)\s*\{\s*\.md-code-preview\s*\{[^}]*overscroll-behavior-y:\s*contain;/s,
+    );
   });
 });
