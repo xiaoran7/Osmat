@@ -106,8 +106,12 @@ class FakeElement {
       }
       return false;
     }
-    const attrMatches = [...trimmed.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)];
-    const withoutAttrs = trimmed.replace(/\[[^\]]+\]/g, '');
+    for (const neg of trimmed.matchAll(/:not\(([^)]+)\)/g)) {
+      if (this.matchesSingle(neg[1].trim())) return false;
+    }
+    const base = trimmed.replace(/:not\([^)]+\)/g, '');
+    const attrMatches = [...base.matchAll(/\[([^=\]]+)(?:="([^"]*)")?\]/g)];
+    const withoutAttrs = base.replace(/\[[^\]]+\]/g, '');
     const classMatches = [...withoutAttrs.matchAll(/\.([a-zA-Z0-9_-]+)/g)].map((m) => m[1]);
     const tagPart = withoutAttrs.replace(/\.[a-zA-Z0-9_-]+/g, '').trim().toLowerCase();
     if (tagPart && this.tagName !== tagPart) return false;

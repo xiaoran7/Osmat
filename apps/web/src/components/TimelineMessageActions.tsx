@@ -147,7 +147,7 @@ export function MessageMoreMenu({
   return (
     <div className="msg-more-wrap">
       <button ref={button} type="button" className={`${buttonClass}${anchor ? ' is-active' : ''}`}
-        aria-label={isEn ? 'More message actions' : '更多消息操作'} aria-expanded={Boolean(anchor)}
+        aria-label={isEn ? 'More message actions' : '更多消息操作'} aria-haspopup="menu" aria-expanded={Boolean(anchor)}
         onClick={event => setAnchor(anchor ? null : event.currentTarget.getBoundingClientRect())}>
         <IconMoreHorizontal size={17} />
       </button>

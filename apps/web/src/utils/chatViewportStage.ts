@@ -34,7 +34,7 @@ export function clearProgrammaticScrollTop(host: EventTarget | null | undefined)
 }
 
 export const DETAIL_CLICK_SELECTOR =
-  'summary, button[aria-expanded], .ah-activity-unified [role="tab"], .msg-branch-pager button, .ah-activity-progressive-btn, .ah-diff-more-row button, button[data-code-preview-toggle], .ah-tool-output-reveal-btn, .compare-expand-btn, .compare-layout-btn, .compare-mobile-tab, .compare-fold-btn, .compare-promote-btn';
+  'summary, button[aria-expanded]:not([aria-haspopup]), .ah-activity-unified [role="tab"], .msg-branch-pager button, .ah-activity-progressive-btn, .ah-diff-more-row button, button[data-code-preview-toggle], .ah-tool-output-reveal-btn, .compare-expand-btn, .compare-layout-btn, .compare-mobile-tab, .compare-fold-btn, .compare-promote-btn';
 
 export const DETAIL_SCROLL_SELECTOR =
   '.ah-activity-unified, .ah-tool-card, .cds-thinking, .md-code-card, .remote-bg-tasks-block, .remote-md-table-wrapper, .ah-swarm-board-list, .ah-swarm-body, .approval-details, .ah-output-pre, .ah-code-pre, .compare-card-body';
@@ -51,8 +51,8 @@ export function resolveBottomEpsilon(zoom = 1): number {
   return Math.max(BOTTOM_EPSILON_PX, Math.ceil(2 / zoom));
 }
 
-// Only disclosure controls, code preview toggles, tool activity tabs, and branch pagers pause live follow on click;
-// non-disclosure actions (Copy, Wrap, Quote, inert text) inside cards keep following.
+// Only inline disclosure controls, code preview toggles, tool activity tabs, and branch pagers pause live follow on click;
+// popup menu triggers (aria-haspopup) and non-disclosure actions (Copy, Wrap, Quote, inert text) inside cards keep following.
 export function shouldPauseFollowForClick(target: Pick<Element, 'closest'> | null | undefined): boolean {
   return Boolean(target?.closest(DETAIL_CLICK_SELECTOR));
 }
