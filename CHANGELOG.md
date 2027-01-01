@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 - 修复跨模型切换至 Gemini 3 及以上模型续跑未签名工具调用历史时因首条 `functionCall` 缺少 `thoughtSignature` 触发 HTTP 400 的问题：在 `@osmat/plugins`（`wire-gemini.ts`）与 Android 端（`PhoneWireGeminiAndPayloads.kt`）新增 `requiresGeminiThoughtSignature` 与 `skip_thought_signature_validator` 哨兵常量，仅在 Gemini 3+ 且当轮全部 `functionCall` 均无真实签名时为首条 `functionCall` 注入哨兵（保留已有真实签名、不污染同轮后续并行调用且保持 Gemini 2.5 行为不变），并补充 TypeScript 与 Android JVM 回归单元测试。
+- 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
+- 切回已展开的原生和 AgentHub 长会话时，按历史轮次的实测高度延后屏外排版。宽度、缩放或显示设置变化时重新测量。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
+- 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。
+- Hub 搜索路径片段、百分号等无法用全文索引的内容时，按会话从最新消息向前查，命中即停。原生对话续发时减少重复读取历史，工具恢复和待办共用当前分支，模型消息和文件读取记录共用压缩后的上下文。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。
