@@ -112,6 +112,40 @@ export function chatReadingHeight(host: HTMLElement, zoom = 1): number {
   return Math.max(0, host.clientHeight - chatComposerOverlap(host, zoom));
 }
 
+function rowCards(row: Element) {
+  const cards = Array.from(row.querySelectorAll<HTMLElement>('[data-message-id]'));
+  if (row.matches('[data-message-id]')) cards.unshift(row as HTMLElement);
+  return cards;
+}
+
+function* viewportCards(host: HTMLElement, top: number, bottom: number) {
+  const rows = host.querySelector('.remote-timeline, .ah-timeline-list')?.children;
+  if (!rows?.length) {
+    yield* host.querySelectorAll<HTMLElement>('[data-message-id]');
+    return;
+  }
+  let start = 0;
+  let end = rows.length;
+  while (start < end) {
+    const middle = Math.floor((start + end) / 2);
+    if (rows[middle]!.getBoundingClientRect().bottom <= top) start = middle + 1;
+    else end = middle;
+  }
+  for (let index = start - 1; index >= 0; index--) {
+    const stable = rowCards(rows[index]!).findLast(card =>
+      card.dataset.messageId && !isVolatileAnchorId(card.dataset.messageId) && card.offsetHeight);
+    if (stable) {
+      yield stable;
+      break;
+    }
+  }
+  for (let index = start; index < rows.length; index++) {
+    const row = rows[index]!;
+    if (row.getBoundingClientRect().top >= bottom) break;
+    yield* rowCards(row);
+  }
+}
+
 /**
  * Captures an ordered list of visible `[data-message-id]` anchors from the scroll host:
  * 1. Primary: the first visible card intersecting the viewport.
@@ -133,7 +167,7 @@ export function captureVisibleAnchors(
   const visibleVolatile: ViewportAnchorCandidate[] = [];
   const seen = new Set<string>();
 
-  for (const card of host.querySelectorAll<HTMLElement>('[data-message-id]')) {
+  for (const card of viewportCards(host, top, bottom)) {
     const id = card.dataset.messageId;
     if (!id) continue;
     const rect = card.getBoundingClientRect();

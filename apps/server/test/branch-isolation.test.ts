@@ -181,6 +181,7 @@ describe('Server branch isolation (prompt cache, memory, todos & legacy SQLite f
     expect(r2.status).toBe(200);
     parseSseData(await r2.text());
 
+    const sessionReads = vi.spyOn(server.productStore, 'getSession');
     const rCompact = await fetch(`${url}/v1/runs/stream`, {
       method: 'POST',
       headers: JSON_HEADERS,
@@ -197,6 +198,8 @@ describe('Server branch isolation (prompt cache, memory, todos & legacy SQLite f
     });
     expect(rCompact.status).toBe(200);
     parseSseData(await rCompact.text());
+    expect(sessionReads.mock.results.some(result => result.type === 'return' && result.value?.entries.length)).toBe(false);
+    sessionReads.mockRestore();
     const afterBranchA = server.productStore.getSession(sessionId)!;
     const branchALeafId = afterBranchA.activeLeafId!;
     expect(afterBranchA.todos.map((t) => t.id)).toEqual(['t-branch-a-1', 't-branch-a-2']);
