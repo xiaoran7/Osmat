@@ -258,6 +258,39 @@ describe('@osmat/web chatViewportAnchors & preference toggle stability', () => {
     expect(chain[1]!.offset).toBe(210);
   });
 
+  it('skips offscreen turns while retaining the preceding stable card and standalone live row', () => {
+    const measured = vi.fn();
+    const rows = Array.from({ length: 1000 }, (_, index) => {
+      const top = (index - 998) * 200;
+      const live = index === 999;
+      const card = {
+        dataset: { messageId: index === 997 || index === 998 ? `tool:${index}` : `entry-${index}` },
+        offsetHeight: 200,
+        getBoundingClientRect: () => {
+          measured();
+          return { top, bottom: top + 200, height: 200 };
+        },
+      };
+      return {
+        ...card,
+        matches: () => live,
+        querySelectorAll: () => live ? [] : [card],
+      };
+    });
+    let viewportTop = 0;
+    const host = {
+      querySelector: () => ({ children: rows }),
+      getBoundingClientRect: () => ({ top: viewportTop, bottom: viewportTop + 200 }),
+    } as unknown as HTMLElement;
+    expect(captureVisibleAnchors(host, 1.25)).toEqual([
+      { id: 'tool:998', offset: 0 },
+      { id: 'entry-996', offset: -320 },
+    ]);
+    expect(measured.mock.calls.length).toBeLessThan(20);
+    viewportTop = 200;
+    expect(captureVisibleAnchors(host)).toEqual([{ id: 'entry-999', offset: 0 }]);
+  });
+
   it('captures the closest preceding non-volatile card when only volatile cards intersect the viewport', () => {
     const host = createMockScrollHost({
       clientHeight: 600,
