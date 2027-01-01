@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `exec_shell` 在输出被字节、行数或环形缓冲截断时静默丢弃 `truncated` 标记的问题：`dispatchWorkspaceOrCodemodeTool` 在 `res.truncated` 为真时于输出头部追加 `truncated=true`（与 `timedOut=true` 兼容），非截断输出保持字节级不变，并补充 harness、HTTP `/v1/runs/stream` 与 ACP `session/prompt` 回归单测。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。
