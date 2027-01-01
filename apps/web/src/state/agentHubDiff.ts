@@ -483,16 +483,17 @@ export function stabilizeTranscriptItems(
   const prevById = new Map<string, MergedRemoteTranscriptItem>();
   for (const it of prev) prevById.set(it.id, it);
   let allSame = prev.length === next.length;
-  const out = next.map((it, idx) => {
+  let out: MergedRemoteTranscriptItem[] | undefined;
+  next.forEach((it, idx) => {
     const old = prevById.get(it.id);
     if (old && transcriptItemEqual(old, it)) {
       if (prev[idx] !== old) allSame = false;
-      return old;
+      if (it !== old) { out ??= next.slice(); out[idx] = old; }
+    } else {
+      allSame = false;
     }
-    allSame = false;
-    return it;
   });
-  return allSame ? prev : out;
+  return allSame ? prev : out ?? next;
 }
 
 export function stabilizeCommands(

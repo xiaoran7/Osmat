@@ -5,6 +5,9 @@
 ## [Unreleased]
 
 - 修复 Android 独立模式（`android-standalone`）下会话 `generationParams` 在新建、更新、清空、重载与分支后被静默丢弃的问题：在 `productAndroidBridge.ts` 的 `AndroidSessionOverlay`、`mapAndroidRecordToSession` 与 `syncAndroidSessionOverlay` 中接入 `normalizeGenerationParams` 映射与清空持久化，并在 `productApiClient.ts` 的 `createProductSession` Android 分支透传规范化后的 `generationParams` 至 `POST /v1/sessions` 与本地 overlay，补充回归单测。
+- 切回已展开的原生和 AgentHub 长会话时，按历史轮次的实测高度延后屏外排版。宽度、缩放或显示设置变化时重新测量。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
+- 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。
+- Hub 搜索路径片段、百分号等无法用全文索引的内容时，按会话从最新消息向前查，命中即停。原生对话续发时减少重复读取历史，工具恢复和待办共用当前分支，模型消息和文件读取记录共用压缩后的上下文。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。
