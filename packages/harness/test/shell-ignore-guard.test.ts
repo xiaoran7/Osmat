@@ -124,6 +124,50 @@ describe('shell-ignore-guard (extractShellIgnoreTargets)', () => {
       expect.objectContaining({ path: 'script.awk', kind: 'read', source: 'awk' }),
       expect.objectContaining({ path: 'secrets/data.csv', kind: 'read', source: 'awk' }),
     ]);
+
+    expect(extractShellIgnoreTargets('gawk \'@include "secret.awk"\nBEGIN { print "ok" }\'').targets).toEqual([
+      expect.objectContaining({ path: 'secret.awk', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(
+      extractShellIgnoreTargets('gawk -e \'@include "secrets/lib.awk"\' -e \'{ print }\' input.txt').targets,
+    ).toEqual([
+      expect.objectContaining({ path: 'secrets/lib.awk', kind: 'read', source: 'awk' }),
+      expect.objectContaining({ path: 'input.txt', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(
+      extractShellIgnoreTargets('gawk --source=\'@ include \\\n "secrets/lib.awk"\nBEGIN { print }\' .env').targets,
+    ).toEqual([
+      expect.objectContaining({ path: 'secrets/lib.awk', kind: 'read', source: 'awk' }),
+      expect.objectContaining({ path: '.env', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('cd secrets && gawk \'@include "helper.awk"\nBEGIN { print }\'').targets).toEqual([
+      expect.objectContaining({ path: 'secrets/helper.awk', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk \'@include "inplace"\n{ print }\' target.txt').targets).toEqual([
+      expect.objectContaining({ path: 'target.txt', kind: 'write', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk \'@include "INPLACE.AWK"\n{ print }\' k=v .env').targets).toEqual([
+      expect.objectContaining({ path: '.env', kind: 'write', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk -e \'@include "inplace"\' -e \'{ print }\' .osmatignore').targets).toEqual([
+      expect.objectContaining({ path: '.osmatignore', kind: 'write', source: 'awk' }),
+    ]);
+
+    expect(
+      extractShellIgnoreTargets(
+        'gawk \'{ # @include "inplace"\n print "@include \\"secret.awk\\"" }\' input.txt',
+      ).targets,
+    ).toEqual([expect.objectContaining({ path: 'input.txt', kind: 'read', source: 'awk' })]);
+
+    expect(extractShellIgnoreTargets('gawk \'/@include "secret.awk"/ { print $0 }\' input.txt').targets).toEqual([
+      expect.objectContaining({ path: 'input.txt', kind: 'read', source: 'awk' }),
+    ]);
   });
 
   it('extracts shell input and output redirections', () => {
