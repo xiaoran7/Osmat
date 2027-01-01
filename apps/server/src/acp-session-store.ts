@@ -140,6 +140,29 @@ function rowToMetadata(row: Record<string, unknown>): AcpSessionMetadata {
   };
 }
 
+function parseStoredJsonObject<T>(
+  raw: unknown,
+  table: 'acp_session_entries' | 'acp_session_history',
+  sessionId: string,
+  seq: unknown,
+): T {
+  if (typeof raw !== 'string') {
+    throw new Error(`Corrupt ACP SQLite row in ${table} (sessionId=${sessionId}, seq=${String(seq)}): expected JSON string`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Corrupt ACP SQLite row in ${table} (sessionId=${sessionId}, seq=${String(seq)}): invalid JSON (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Corrupt ACP SQLite row in ${table} (sessionId=${sessionId}, seq=${String(seq)}): expected JSON object`);
+  }
+  return parsed as T;
+}
+
 export interface AcpTurnPreSnapshot {
   prevTitle: string;
   prevModelId: string;
@@ -424,12 +447,12 @@ export class AcpSessionStore {
       WHERE session_id = ?
     `);
     this.stmtGetEntries = this.db.prepare(`
-      SELECT entry_json FROM acp_session_entries
+      SELECT seq, entry_json FROM acp_session_entries
       WHERE session_id = ?
       ORDER BY seq ASC
     `);
     this.stmtGetHistory = this.db.prepare(`
-      SELECT item_json FROM acp_session_history
+      SELECT seq, item_json FROM acp_session_history
       WHERE session_id = ?
       ORDER BY seq ASC
     `);
@@ -492,15 +515,16 @@ export class AcpSessionStore {
     const meta = rowToMetadata(row);
     const entries: SessionTreeEntry[] = [];
     for (const r of this.stmtGetEntries.all(meta.sessionId)) {
-      try {
-        entries.push(JSON.parse(String(r.entry_json ?? '{}')) as SessionTreeEntry);
-      } catch { /* skip malformed row */ }
+      entries.push(parseStoredJsonObject<SessionTreeEntry>(r.entry_json, 'acp_session_entries', meta.sessionId, r.seq));
     }
     const history: AcpHistoryItem[] = [];
     for (const r of this.stmtGetHistory.all(meta.sessionId)) {
-      try {
-        history.push(JSON.parse(String(r.item_json ?? '{}')) as AcpHistoryItem);
-      } catch { /* skip malformed row */ }
+      history.push(parseStoredJsonObject<AcpHistoryItem>(r.item_json, 'acp_session_history', meta.sessionId, r.seq));
+    }
+    if (history.length !== meta.historyCount) {
+      throw new Error(
+        `Corrupt ACP SQLite session in acp_session_history (sessionId=${meta.sessionId}): expected ${meta.historyCount} rows, found ${history.length}`,
+      );
     }
     return {
       ...meta,

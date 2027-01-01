@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `AcpSessionStore.loadSession` 遇到损坏或非对象 JSON 行时静默跳过并截断会话状态导致后续 `commitTurn` 永久失败与缓存抖动的问题：查询 `acp_session_entries` 与 `acp_session_history` 时同步读取 `seq`，通过共享解析校验严格要求合法 JSON 对象并在损坏或 `history_count` 失配时抛出包含 `sessionId`、表名与行号/计数的显式错误，保持 `OsmatAcpServer` 透传 JSON-RPC `-32603` 且不污染或驱逐健康会话缓存，补充独立 SQLite 回归测试。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。
