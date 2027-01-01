@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `server-hub` 模式下选中含 `.Osmat/skills/` 的工作区后，常规 `refreshBootstrap()` 用仅含全局/内置技能的 `boot.skills` 覆盖当前工作区技能导致项目技能瞬时消失、同名覆盖技能回退为可编辑全局开关且后续 `/v1/skills` 失败时无法恢复的问题：在 `useProductStoreAux` 新增纯判定 `shouldApplyBootstrapSkills` 与工作区技能已水合跟踪引用，在 `refreshBootstrap` 中跳过已水合活跃工作区的 `boot.skills` 覆盖并保留 `bootstrapSeq` 触发的分层 `/v1/skills` 原子刷新（冷启动、空工作区与模式切换仍应用 `boot.skills`），并补充行为回归单元测试。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。

@@ -5,7 +5,7 @@
  * Author: Tanner
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { PersistentChatEntry, PersistentChatSession } from '@osmat/protocol';
+import type { PersistentChatEntry, PersistentChatSession, SkillDocument } from '@osmat/protocol';
 import type { OsmatProductStore } from '../src/types/product';
 
 interface HookHarness {
@@ -89,6 +89,8 @@ import {
   mergeBootstrapSessionsPreservingEntries,
   shouldReloadActiveSessionAfterBootstrap,
 } from '../src/state/sessionPatchMerge';
+import { setStoredGatewayBaseUrl } from '../src/state/productApiClient';
+import { shouldApplyBootstrapSkills } from '../src/state/useProductStoreAux';
 import { useProductStore } from '../src/state/useProductStore';
 
 const origFetch = globalThis.fetch;
@@ -184,7 +186,7 @@ function installBrowserStubs(): void {
   });
 }
 
-function makeBootstrapBody(sessions: PersistentChatSession[]) {
+function makeBootstrapBody(sessions: PersistentChatSession[], overrides: Record<string, unknown> = {}) {
   return {
     ok: true,
     version: '2.11.2',
@@ -197,7 +199,12 @@ function makeBootstrapBody(sessions: PersistentChatSession[]) {
     agents: [],
     checkpoints: [],
     hostCapabilities: { platform: 'linux', workspaceRoot: '/ws/a' },
+    ...overrides,
   };
+}
+
+function makeSkill(id: string, source: 'builtin' | 'global' | 'project', summary = id): SkillDocument {
+  return { id, name: id, category: 'general', summary, content: `# ${id}`, enabled: true, autoLoad: false, source, updatedAt: '2026-12-25T00:00:00Z' };
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 15));
@@ -674,6 +681,110 @@ describe('useProductStore refreshBootstrap preserves active entries and reloads 
     expect(store.sessions.map((s) => s.sessionId)).toEqual(['sess_new', 'sess_1']);
     expect(store.activeSession?.sessionId).toBe('sess_new');
 
+    for (const eff of h.effects) eff.cleanup?.();
+  });
+});
+
+describe('useProductStore refreshBootstrap preserves active workspace skills', () => {
+  it('evaluates shouldApplyBootstrapSkills across hydrated workspace, cold boot, empty workspace, and mode switches', () => {
+    const base = { startSkillsSeq: 2, currentSkillsSeq: 2, startConnectionMode: 'server-hub' as const, bootConnectionMode: 'server-hub' as const, selectedWorkspacePath: '/ws/a', hydratedWorkspacePath: '/ws/a' };
+    expect(shouldApplyBootstrapSkills(base)).toBe(false);
+    expect(shouldApplyBootstrapSkills({ ...base, hydratedWorkspacePath: null })).toBe(true);
+    expect(shouldApplyBootstrapSkills({ ...base, hydratedWorkspacePath: '/ws/other' })).toBe(true);
+    expect(shouldApplyBootstrapSkills({ ...base, selectedWorkspacePath: '   ' })).toBe(true);
+    expect(shouldApplyBootstrapSkills({ ...base, bootConnectionMode: 'android-standalone' })).toBe(true);
+    expect(shouldApplyBootstrapSkills({ ...base, bootConnectionMode: 'browser-local' })).toBe(true);
+    expect(shouldApplyBootstrapSkills({ ...base, hydratedWorkspacePath: null, currentSkillsSeq: 3 })).toBe(false);
+  });
+
+  it('applies boot.skills on cold boot, preserves project skills during refreshBootstrap and /v1/skills 500, refreshes on recovery, and applies on mode switch', async () => {
+    installBrowserStubs();
+    const globalShared = makeSkill('shared-skill', 'global', 'global');
+    const projectShared = makeSkill('shared-skill', 'project', 'project override');
+    const projectOnly = makeSkill('proj-a-only', 'project', 'project only');
+    const projectAdded = makeSkill('proj-a-extra', 'project', 'added later');
+    let skillsReq = 0;
+    let serverUp = true;
+    let deferredSkills: { resolve: (res: Response) => void } | null = null;
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        return serverUp ? Response.json(makeBootstrapBody([], { skills: [globalShared] })) : Response.json({ ok: false }, { status: 503 });
+      }
+      if (url.includes('/v1/skills')) {
+        skillsReq += 1;
+        if (skillsReq === 1 || skillsReq === 2) return await new Promise<Response>((resolve) => { deferredSkills = { resolve }; });
+        return Response.json({ ok: true, skills: [projectShared, projectOnly, projectAdded] });
+      }
+      return Response.json({ ok: true, runs: [] });
+    }));
+    const h = createHarness();
+    let store = renderStore(h);
+    await flush();
+    store = renderStore(h);
+    expect(store.skills).toEqual([globalShared]);
+    expect(skillsReq).toBe(1);
+    deferredSkills!.resolve(Response.json({ ok: true, skills: [projectShared, projectOnly] }));
+    deferredSkills = null;
+    await flush();
+    store = renderStore(h);
+    expect(store.skills.map((s) => `${s.id}:${s.source}`)).toEqual(['shared-skill:project', 'proj-a-only:project']);
+    await store.refreshBootstrap();
+    store = renderStore(h);
+    expect(store.skills.map((s) => `${s.id}:${s.source}`)).toEqual(['shared-skill:project', 'proj-a-only:project']);
+    expect(skillsReq).toBe(2);
+    deferredSkills!.resolve(Response.json({ ok: false, error: 'boom' }, { status: 500 }));
+    await flush();
+    store = renderStore(h);
+    expect(store.skills.map((s) => `${s.id}:${s.source}`)).toEqual(['shared-skill:project', 'proj-a-only:project']);
+    await store.refreshBootstrap();
+    store = renderStore(h);
+    await flush();
+    store = renderStore(h);
+    expect(store.skills.map((s) => `${s.id}:${s.source}`)).toEqual(['shared-skill:project', 'proj-a-only:project', 'proj-a-extra:project']);
+    serverUp = false;
+    await store.refreshBootstrap();
+    store = renderStore(h);
+    expect(store.connectionMode).toBe('browser-local');
+    expect(store.skills.some((s) => s.id === 'proj-a-only')).toBe(false);
+    for (const eff of h.effects) eff.cleanup?.();
+  });
+
+  it('still applies boot.skills when selectedWorkspacePath is empty or transitioning to android-standalone', async () => {
+    installBrowserStubs();
+    setStoredGatewayBaseUrl('http://127.0.0.1:4391');
+    let bootSkills = [makeSkill('global-v1', 'global')];
+    let serverUp = true;
+    const androidSkill = makeSkill('android-skill', 'global');
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/v1/product/bootstrap')) {
+        return serverUp
+          ? Response.json(makeBootstrapBody([], { skills: bootSkills, workspaces: [], hostCapabilities: { platform: 'linux', workspaceRoot: '' } }))
+          : Response.json({ ok: false }, { status: 503 });
+      }
+      if (url.includes('/v1/android/status')) return Response.json({ ok: true, version: '2.11.7', config: {} });
+      if (url.includes('/v1/skills')) return serverUp ? Response.json({ ok: false }, { status: 500 }) : Response.json({ ok: true, skills: [androidSkill] });
+      if (url.includes('/v1/sessions')) return Response.json({ ok: true, sessions: [] });
+      if (url.includes('/v1/memory')) return Response.json({ ok: true, memoryMd: '', userMd: '' });
+      return Response.json({ ok: true, runs: [] });
+    }));
+    const h = createHarness();
+    let store = renderStore(h);
+    await flush();
+    store = renderStore(h);
+    expect(store.selectedWorkspacePath).toBe('');
+    expect(store.skills.map((s) => s.id)).toEqual(['global-v1']);
+    bootSkills = [makeSkill('global-v2', 'global')];
+    await store.refreshBootstrap();
+    store = renderStore(h);
+    expect(store.skills.map((s) => s.id)).toEqual(['global-v2']);
+    serverUp = false;
+    await store.refreshBootstrap();
+    store = renderStore(h);
+    expect(store.connectionMode).toBe('android-standalone');
+    expect(store.skills.map((s) => s.id)).toEqual(['android-skill']);
+    setStoredGatewayBaseUrl('');
     for (const eff of h.effects) eff.cleanup?.();
   });
 });
