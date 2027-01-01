@@ -437,7 +437,13 @@ export function reconcileActiveRunsApprovals(
   tracker.settled.set(UNFILTERED_APPROVAL_SCOPE, snapshotId);
 
   const desired = new Map<string, PendingRuntimeApproval>();
+  const reportedRunIds = new Set<string>();
+  const reportedSessionIds = new Set<string>();
   for (const run of runs) {
+    const runId = run.runId?.trim() ?? '';
+    if (runId) reportedRunIds.add(runId);
+    const sessionId = run.sessionId?.trim() ?? '';
+    if (sessionId) reportedSessionIds.add(sessionId);
     if (run.finished || !run.sessionId || deletedSessionIds.has(run.sessionId) || !run.pendingApproval) continue;
     const approval = toPendingRuntimeApproval(run.runId, run.sessionId, run.pendingApproval);
     const key = nativeApprovalKey(approval);
@@ -451,7 +457,12 @@ export function reconcileActiveRunsApprovals(
   let next: NativeApprovalMap = removeNativeApprovalWhere(prev, (item, key) => {
     if (item.sessionId && deletedSessionIds.has(item.sessionId)) return true;
     if (desired.has(key)) return false;
-    if (streamingSessionId && item.sessionId === streamingSessionId) return false;
+    const itemRunId = item.runId?.trim() ?? '';
+    const itemSessionId = item.sessionId?.trim() ?? '';
+    const isAuthoritativelyReported = itemRunId
+      ? reportedRunIds.has(itemRunId)
+      : Boolean(itemSessionId && reportedSessionIds.has(itemSessionId));
+    if (streamingSessionId && item.sessionId === streamingSessionId && !isAuthoritativelyReported) return false;
     const settledByKey = tracker.settled.get(key) ?? 0;
     const settledBySession = item.sessionId ? (tracker.settled.get(item.sessionId) ?? 0) : 0;
     if (snapshotId < settledByKey || snapshotId < settledBySession) return false;

@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复活跃流式会话在跨端审批后漏收 SSE `approval_resolved`、同一运行推进至后续审批或服务端已标记 `finished: true` 时审批卡片滞留的问题：`productRunStreamProcessor` 在收到 `approval_needed` 时写入快照栅栏，`reconcileActiveRunsApprovals` 将 `streamingSessionId` 豁免收窄为仅保护 `/v1/runs/active` 尚未上报该 `runId`（或无 `runId` 时的 `sessionId`）的启动竞态场景，并保留在途旧轮询防误删与跨会话隔离契约。
 - 调整 390 像素以下 Magpie 仪表盘标签的横向留白，窄屏仍可看到四个中文标签，长译文保留横向滚动。
 - SQLite 冷启动排序回归用例固定三次创建会话的时间，避免同一毫秒写入时误报排序错误。
 - 修复最后一条会话归档后无法管理空分组的问题。搜索无匹配或置顶为空时仍显示空状态。
