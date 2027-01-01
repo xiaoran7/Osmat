@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `useAgentHubActions` 在会话控制权交接（`changeSessionControl` 发起 `release_control` / `takeOverIdleCodex`）收到首个回执前缺少按会话写围栏的问题：在 `codexControlView.ts` 抽离按 `${runnerId}::${hubSessionId}` 隔离的 `createControlTransitionFence` 与 `getControlTransitionBlockReason`，扩展 `getSendPromptBlockReason` / `getLiveSessionWriteBlockReason` / `resolveLivePromptWriteGuard` / `getLiveSessionPromptBlockReason` 支持 `inFlightControlMode`；`changeSessionControl` 入口防重入并在 `finally` 按令牌与连接代次安全释放，`sendOptimisticPrompt`、`retryOptimisticPrompt`、`sendSessionCommand('interrupt')`、`resolveApproval` 与 `answerQuestion` 在交接进行中立即以准确中文提示拦截并保留草稿与重试状态，同时保持跨会话隔离并补充回归单测。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。

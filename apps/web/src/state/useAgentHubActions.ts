@@ -17,37 +17,21 @@ import {
 } from '../lib/agenthubRemoteClient';
 import { releaseSessionControl, takeOverIdleCodex, type ConfirmedControlSession, type ControlProgress } from '../lib/codexTakeover';
 import {
-  commitConfirmedControl, getLiveSessionPromptBlockReason, getLiveSessionWriteBlockReason,
-  isSameActiveRemoteTarget, migrateNativeWriterBusyPrompts, resolveControlPhaseAfterCancel,
-  resolveLivePromptWriteGuard,
+  commitConfirmedControl, createControlTransitionFence, getControlTransitionBlockReason,
+  getLiveSessionPromptBlockReason, getLiveSessionWriteBlockReason, isSameActiveRemoteTarget,
+  migrateNativeWriterBusyPrompts, resolveControlPhaseAfterCancel, resolveLivePromptWriteGuard,
 } from '../lib/codexControlView';
 import {
-  applyLaunchDispatchOutcomeToOptimisticPrompt,
-  buildLaunchWorkspaceCommands,
-  canApplyTurnStart,
-  canInterruptAfterStart,
-  createUnknownOutcomeRetryCallbacks,
-  createUnknownOutcomeRetryFences,
-  executeUnknownOutcomeRetry,
-  findRemoteSession,
-  getOrCreateApprovalCmdId,
-  hasPendingAsyncStart,
-  isNonAtomicConnectOnlyRetry,
-  isUnknownOutcomeError,
-  resolveLiveRetryHostGeneration,
-  resolveRetryPromptOptions,
-  retainUnreconciled,
-  settleApprovalDispatch,
+  applyLaunchDispatchOutcomeToOptimisticPrompt, buildLaunchWorkspaceCommands, canApplyTurnStart,
+  canInterruptAfterStart, createUnknownOutcomeRetryCallbacks, createUnknownOutcomeRetryFences,
+  executeUnknownOutcomeRetry, findRemoteSession, getOrCreateApprovalCmdId, hasPendingAsyncStart,
+  isNonAtomicConnectOnlyRetry, isUnknownOutcomeError, resolveLiveRetryHostGeneration,
+  resolveRetryPromptOptions, retainUnreconciled, settleApprovalDispatch,
 } from '../lib/remoteCommandRetry';
 import {
-  createOptimisticCandidateSession,
-  executeCandidateConnect,
-  migrateCandidateHubWithDockHandoff,
-  migrateRemoteHubIdentityState,
-  prunePendingCandidateSessions,
-  resolvePendingCandidatePlan,
-  upsertCandidateSession,
-  type PendingCandidateConnect,
+  createOptimisticCandidateSession, executeCandidateConnect, migrateCandidateHubWithDockHandoff,
+  migrateRemoteHubIdentityState, prunePendingCandidateSessions, resolvePendingCandidatePlan,
+  upsertCandidateSession, type PendingCandidateConnect,
 } from '../lib/remoteCandidateConnect';
 import { clearDirectPromptFromList } from '../lib/remoteInFlightJournal';
 import { dispatchRemotePrompt, settleRemotePromptDispatch } from './agentHubSendPrompt';
@@ -93,6 +77,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
   const [resolvingIds, setResolvingIds] = useState<Set<string>>(() => new Set());
   const retryingPromptIdsRef = useRef<Set<string>>(new Set());
   const sendingPromptSessionsRef = useRef<Set<string>>(new Set());
+  const controlTransitionRef = useRef(createControlTransitionFence());
   const queuedPrompt = useRef<{ id: string; runnerId: string; hubSessionId: string; epoch: number; connEpoch: number; hostGen: string } | null>(null);
   const promptCancelRef = useRef(createPromptCancelRegistry());
   const approvalCmdIdsRef = useRef<Map<string, string>>(new Map());
@@ -114,6 +99,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     setLaunchingKey(null);
     retryingPromptIdsRef.current.clear();
     sendingPromptSessionsRef.current.clear();
+    controlTransitionRef.current.clear();
     queuedPrompt.current = null;
     promptCancelRef.current.clear();
     approvalCmdIdsRef.current.clear();
@@ -383,6 +369,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     const connEpoch = activeConnectionEpochRef.current;
     const epoch = navigationEpochRef.current;
     const { runnerId, hubSessionId } = activeSession;
+    const fenceToken = controlTransitionRef.current.begin(runnerId, hubSessionId, mode);
     setControlPhase(p => transitionControlFsm(p, { type: mode === 'release' ? 'BEGIN_RELEASE' : 'BEGIN_ACQUIRE' }));
     try {
       const applyControl = (item: ConfirmedControlSession) => commitConfirmedControl(sessionsRef, setSessions, runnerId, item);
@@ -410,9 +397,18 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       }
       throw error;
     } finally {
-      if (connEpoch === activeConnectionEpochRef.current) void refreshSnapshot({ silent: true, forceHello: true });
+      if (connEpoch === activeConnectionEpochRef.current) {
+        controlTransitionRef.current.end(fenceToken);
+        void refreshSnapshot({ silent: true, forceHello: true });
+      }
     }
   }, [activeConnectionEpochRef, activeRunner, activeSession, draftScope, migrateAttachments, navigationEpochRef, refreshSnapshot, sessionsRef, setControlPhase, setOptimisticPrompts, setSessions]);
+
+  const notifyWriteBlock = useCallback((reason: string | null): boolean => {
+    if (!reason) return false;
+    onToastRef.current(reason);
+    return true;
+  }, [onToastRef]);
 
   const sendSessionCommand = useCallback(
     async (command: Record<string, unknown>, label: string, hostGenOverride?: string) => {
@@ -423,7 +419,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const liveSession = sessionsRef.current.find(s => s.runnerId === runnerId && s.hubSessionId === hubSessionId) ?? activeSession;
       const startingSent = hasPendingAsyncStart(liveSession, optimisticPrompts);
       if (interrupt) {
-        if (liveSession.executionState === 'releasing_control') return false;
+        const transitionBlock = getControlTransitionBlockReason(controlTransitionRef.current.getMode(runnerId, hubSessionId));
+        if (notifyWriteBlock(transitionBlock) || liveSession.executionState === 'releasing_control') return false;
         const cancelledPrompt = promptCancelRef.current.abort(`${runnerId}::${hubSessionId}`);
         if (queuedPrompt.current?.runnerId === runnerId && queuedPrompt.current.hubSessionId === hubSessionId) {
           queuedPrompt.current = null;
@@ -496,14 +493,8 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         }
       }
     },
-    [activeConnectionEpochRef, activeRunner?.hostGeneration, activeSession, dispatch, idempotencyRef, navigationEpochRef, onToastRef, optimisticPrompts, refreshActiveHistory, refreshSnapshot, sessionsRef, setControlPhase, start, timersRef],
+    [activeConnectionEpochRef, activeRunner?.hostGeneration, activeSession, dispatch, idempotencyRef, navigationEpochRef, notifyWriteBlock, onToastRef, optimisticPrompts, refreshActiveHistory, refreshSnapshot, sessionsRef, setControlPhase, start, timersRef],
   );
-
-  const notifyWriteBlock = useCallback((reason: string | null): boolean => {
-    if (!reason) return false;
-    onToastRef.current(reason);
-    return true;
-  }, [onToastRef]);
 
   const sendOptimisticPrompt = useCallback(
     async (rawText: string, acquireOrOpts: boolean | SendRemotePromptOptions = true, target = activeSession, recovery?: OptimisticRemotePrompt) => {
@@ -516,6 +507,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const sessionLockKey = `${runnerId}::${hubSessionId}`;
       const { session: liveTarget, runner, hostGen, blockReason } = resolveLivePromptWriteGuard(
         sessionsRef.current, target, runners, sendingPromptSessionsRef.current.has(sessionLockKey),
+        controlTransitionRef.current.getMode(runnerId, hubSessionId),
       );
       if (notifyWriteBlock(blockReason)) return false;
       const connEpoch = activeConnectionEpochRef.current;
@@ -586,7 +578,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
           found.runnerId, runners, activeRunner, liveSession.hostGeneration, found.retryCommand?.hostGeneration,
         );
         const blockReason = getLiveSessionPromptBlockReason(
-          sessionsRef.current, found.runnerId, found.hubSessionId, runners, hostGen, sendingPromptSessionsRef.current.has(sessionLockKey), liveSession,
+          sessionsRef.current, found.runnerId, found.hubSessionId, runners, hostGen,
+          sendingPromptSessionsRef.current.has(sessionLockKey), liveSession,
+          controlTransitionRef.current.getMode(found.runnerId, found.hubSessionId),
         );
         if (notifyWriteBlock(blockReason)) return false;
         const connEpoch = activeConnectionEpochRef.current;
@@ -608,6 +602,7 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
             refreshActiveHistory, isConnectionCurrent, canRefreshActiveHistory,
             getResendBlockReason: () => getLiveSessionPromptBlockReason(
               sessionsRef.current, found.runnerId, found.hubSessionId, runners, hostGen, false,
+              undefined, controlTransitionRef.current.getMode(found.runnerId, found.hubSessionId),
             ),
             dispatchCommand: dispatch, onHaptic: triggerTactileFeedback,
             onToast: (message) => onToastRef.current(message), onResentAccepted, onReconciled,
@@ -669,7 +664,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         void refreshSnapshot({ silent: true, forceHello: true });
         return false;
       }
-      if (notifyWriteBlock(getLiveSessionWriteBlockReason(sessionsRef.current, rid, approval.hubSessionId, runner))) return false;
+      if (notifyWriteBlock(getLiveSessionWriteBlockReason(
+        sessionsRef.current, rid, approval.hubSessionId, runner, controlTransitionRef.current.getMode(rid, approval.hubSessionId),
+      ))) return false;
       const key = approvalAttemptKey(rid, approval);
       const approvalBlock = getApprovalDispatchBlockReason(sessionsRef.current, rid, approval, approved);
       if (approvalBlock) {
@@ -731,7 +728,9 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
         onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
         return 'failed';
       }
-      if (notifyWriteBlock(getLiveSessionWriteBlockReason(sessionsRef.current, rid, question.hubSessionId, runner))) return 'failed';
+      if (notifyWriteBlock(getLiveSessionWriteBlockReason(
+        sessionsRef.current, rid, question.hubSessionId, runner, controlTransitionRef.current.getMode(rid, question.hubSessionId),
+      ))) return 'failed';
       if (getQuestionDispatchBlockReason(sessionsRef.current, rid, question)) {
         deleteQuestionDraft(guardKey);
         setGlobalQuestions(prev => removeQuestion(prev, rid, question.questionId, q => questionAttemptKey(rid, q) === guardKey));

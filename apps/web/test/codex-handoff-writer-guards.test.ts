@@ -71,9 +71,11 @@ vi.mock('react', async (importOriginal) => {
 });
 
 import {
+  ACQUIRING_CONTROL_BLOCK_REASON_ZH,
   applyConfirmedControlToSessions,
   applyConfirmedControlWithOutcome,
   DESKTOP_OCCUPIED_BLOCK_REASON_ZH,
+  getControlTransitionBlockReason,
   getLiveSessionWriteBlockReason,
   isCodexDesktopOccupied,
   isSettledReleaseBinding,
@@ -303,6 +305,13 @@ describe('getSendPromptBlockReason & live-session write guards in useAgentHubAct
     expect(getSendPromptBlockReason('idle', 'g1', true)).toContain('正在发送指令');
     expect(getSendPromptBlockReason('idle', 'g1', false, true)).toBe(DESKTOP_OCCUPIED_BLOCK_REASON_ZH);
     expect(getSendPromptBlockReason('releasing_control', 'g1', false, true)).toBe(RELEASING_CONTROL_BLOCK_REASON_ZH);
+    expect(getSendPromptBlockReason('idle', 'g1', false, false, 'release')).toBe(RELEASING_CONTROL_BLOCK_REASON_ZH);
+    expect(getSendPromptBlockReason('idle', 'g1', false, false, 'acquire')).toBe(ACQUIRING_CONTROL_BLOCK_REASON_ZH);
+    expect(getControlTransitionBlockReason('release')).toBe(RELEASING_CONTROL_BLOCK_REASON_ZH);
+    expect(getControlTransitionBlockReason('acquire')).toBe(ACQUIRING_CONTROL_BLOCK_REASON_ZH);
+    expect(getControlTransitionBlockReason(undefined)).toBeNull();
+    expect(getLiveSessionWriteBlockReason([], 'pc', 'hub-1', baseRunner, 'release')).toBe(RELEASING_CONTROL_BLOCK_REASON_ZH);
+    expect(getLiveSessionWriteBlockReason([], 'pc', 'hub-1', baseRunner, 'acquire')).toBe(ACQUIRING_CONTROL_BLOCK_REASON_ZH);
   });
 
   it('detects live desktop occupancy from session.desktopActive or matching runner candidate', () => {
@@ -481,5 +490,225 @@ describe('getSendPromptBlockReason & live-session write guards in useAgentHubAct
       expect(env.toasts).toEqual([expectedToast, expectedToast]);
       expect(getQuestionDraft(qKey)).toEqual({ picked: [], custom: 'staging-keep-me', preferCustom: true });
     }
+  });
+
+  function setupTransitionEnv(opts: {
+    session: RemoteSessionInfo;
+    extraSessions?: RemoteSessionInfo[];
+    runners?: RemoteRunnerInfo[];
+    optimisticPrompts?: OptimisticRemotePrompt[];
+    fetchImpl: typeof fetch;
+  }) {
+    const h = createHookHarness();
+    const fetchSpy = vi.fn(opts.fetchImpl);
+    vi.stubGlobal('fetch', fetchSpy);
+    const toasts: string[] = [];
+    const sessionsRef = { current: [opts.session, ...(opts.extraSessions ?? [])] };
+    const connectionEpochRef = { current: 1 };
+    const setOptimisticPrompts = vi.fn();
+    const idempotency = createIdempotencyGuard();
+    const runnerList = opts.runners ?? [baseRunner];
+    const render = () => renderHook(h, () => useAgentHubActions({
+      runners: runnerList,
+      sessionsRef,
+      navigationEpochRef: { current: 1 },
+      connectionEpochRef,
+      activeSession: opts.session,
+      activeRunner: runnerList[0] ?? baseRunner,
+      canonicalItems: [],
+      optimisticPrompts: opts.optimisticPrompts ?? [],
+      setOptimisticPrompts,
+      setSessions: vi.fn(),
+      setActiveTarget: vi.fn(),
+      setControlPhase: vi.fn(),
+      setGlobalApprovals: vi.fn(),
+      setGlobalQuestions: vi.fn(),
+      refreshSnapshot: vi.fn(async () => {}),
+      refreshActiveHistory: vi.fn(async () => {}),
+      idempotencyRef: { current: idempotency },
+      timersRef: { current: createTimerBag() },
+      onToastRef: { current: (msg: string) => { toasts.push(msg); } },
+    }));
+    return { actions: render(), render, fetchSpy, toasts, setOptimisticPrompts, connectionEpochRef };
+  }
+
+  function makePendingFetch() {
+    let resolveNext: ((res: Response) => void) | null = null;
+    let rejectNext: ((err: unknown) => void) | null = null;
+    const impl = (_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((resolve, reject) => {
+      resolveNext = resolve;
+      rejectNext = reject;
+      init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError')), { once: true });
+    });
+    return {
+      impl: impl as typeof fetch,
+      resolve: (res: Response) => resolveNext?.(res),
+      reject: (err: unknown) => rejectNext?.(err),
+    };
+  }
+
+  it('blocks all six write paths during in-flight release and acquire before any receipt arrives (N=20)', async () => {
+    const failedNormal: OptimisticRemotePrompt = {
+      id: 'opt-normal', runnerId: 'pc', hubSessionId: 'hub-1', text: 'retry normal', rawText: 'retry normal',
+      clientCmdId: 'cmd-normal', createdAt: 1000, status: 'failed', errorCode: 'runner_offline', acquireControl: true,
+    };
+    const failedUnknown: OptimisticRemotePrompt = {
+      ...failedNormal, id: 'opt-unknown', text: 'retry unknown', rawText: 'retry unknown', clientCmdId: 'cmd-unknown',
+      errorCode: 'command_outcome_unknown', retryCommand: { hostGeneration: 'g1', command: { action: 'send_prompt', text: 'retry unknown' } },
+    };
+    const pendingAsyncStart: OptimisticRemotePrompt = {
+      ...failedNormal, id: 'opt-sent', text: 'pending start', rawText: 'pending start', clientCmdId: 'cmd-sent',
+      status: 'sent', errorCode: undefined,
+    };
+    const approval: RemotePendingApproval = {
+      approvalId: 'appr-fence', hubSessionId: 'hub-1', hostGeneration: 'g1', title: 'Approve', createdAtMs: 1000,
+    };
+    const question: RemotePendingQuestion = {
+      questionId: 'q-fence', hubSessionId: 'hub-1', hostGeneration: 'g1', prompt: 'Pick one', createdAtMs: 1000,
+    };
+    const qKey = questionAttemptKey('pc', question);
+
+    for (let run = 0; run < 20; run += 1) {
+      for (const mode of ['release', 'acquire'] as const) {
+        const expectedReason = mode === 'release' ? RELEASING_CONTROL_BLOCK_REASON_ZH : ACQUIRING_CONTROL_BLOCK_REASON_ZH;
+        const session: RemoteSessionInfo = mode === 'release'
+          ? { ...baseSession, controlConnected: true, executionState: 'idle' }
+          : { ...baseSession, controlConnected: false, executionState: 'idle' };
+        setQuestionDraft(qKey, { picked: [], custom: `keep-${mode}-${run}`, preferCustom: true });
+        const pending = makePendingFetch();
+        const env = setupTransitionEnv({
+          session,
+          optimisticPrompts: [failedNormal, failedUnknown, pendingAsyncStart],
+          fetchImpl: pending.impl,
+        });
+
+        const ctrl = new AbortController();
+        const transitionPromise = env.actions.changeSessionControl(mode, ctrl.signal, vi.fn()).catch(() => {});
+        await Promise.resolve();
+        expect(env.fetchSpy).toHaveBeenCalledTimes(1);
+
+        expect(await env.actions.sendOptimisticPrompt('concurrent prompt')).toBe(false);
+        expect(await env.actions.retryOptimisticPrompt('opt-normal')).toBe(false);
+        expect(await env.actions.retryOptimisticPrompt('opt-unknown')).toBe(false);
+        expect(await env.actions.sendSessionCommand({ action: 'interrupt' }, '中断当前轮次')).toBe(false);
+        expect(await env.actions.resolveApproval(approval, true)).toBe(false);
+        expect(await env.actions.answerQuestion(question, 'answer')).toBe('failed');
+        await expect(env.actions.changeSessionControl(mode, new AbortController().signal, vi.fn()))
+          .rejects.toThrow(expectedReason);
+        await expect(env.actions.changeSessionControl(mode === 'release' ? 'acquire' : 'release', new AbortController().signal, vi.fn()))
+          .rejects.toThrow(expectedReason);
+
+        expect(env.fetchSpy).toHaveBeenCalledTimes(1);
+        expect(env.setOptimisticPrompts).not.toHaveBeenCalled();
+        expect(env.toasts).toEqual(Array(6).fill(expectedReason));
+        expect(getQuestionDraft(qKey)).toEqual({ picked: [], custom: `keep-${mode}-${run}`, preferCustom: true });
+
+        ctrl.abort();
+        await transitionPromise;
+      }
+    }
+  });
+
+  it('releases the fence on abort, error, and connection-epoch reset without letting a stale call clear a newer fence', async () => {
+    const pending1 = makePendingFetch();
+    const env = setupTransitionEnv({
+      session: { ...baseSession, controlConnected: true, executionState: 'idle' },
+      fetchImpl: pending1.impl,
+    });
+
+    // 1. Abort releases fence immediately for subsequent writes.
+    const ctrl1 = new AbortController();
+    const p1 = env.actions.changeSessionControl('release', ctrl1.signal, vi.fn()).catch(() => {});
+    await Promise.resolve();
+    ctrl1.abort();
+    await p1;
+
+    env.fetchSpy.mockImplementationOnce(async () => Response.json({ receipt: { status: 'accepted' } }));
+    expect(await env.actions.sendOptimisticPrompt('after abort')).toBe(true);
+
+    // 2. Network/command error releases fence immediately.
+    env.fetchSpy.mockImplementationOnce(async () => { throw new Error('network down'); });
+    await expect(env.actions.changeSessionControl('release', new AbortController().signal, vi.fn()))
+      .rejects.toThrow();
+    env.fetchSpy.mockImplementationOnce(async () => Response.json({ receipt: { status: 'accepted' } }));
+    expect(await env.actions.sendOptimisticPrompt('after error')).toBe(true);
+
+    // 3. Connection-epoch reset clears fence, and stale epoch-1 settlement must not clear epoch-2's active fence.
+    const stalePending = makePendingFetch();
+    env.fetchSpy.mockImplementationOnce(stalePending.impl);
+    const stalePromise = env.actions.changeSessionControl('release', new AbortController().signal, vi.fn()).catch(() => {});
+    await Promise.resolve();
+
+    env.connectionEpochRef.current = 2;
+    env.actions.resetActionState();
+
+    const epoch2Pending = makePendingFetch();
+    env.fetchSpy.mockImplementationOnce(epoch2Pending.impl);
+    const epoch2Ctrl = new AbortController();
+    const epoch2Promise = env.actions.changeSessionControl('acquire', epoch2Ctrl.signal, vi.fn()).catch(() => {});
+    await Promise.resolve();
+
+    // Settle stale epoch-1 call; epoch-2's acquire fence must still block writes.
+    stalePending.reject(new Error('stale epoch-1 failed'));
+    await stalePromise;
+
+    env.toasts.length = 0;
+    expect(await env.actions.sendOptimisticPrompt('blocked by epoch 2')).toBe(false);
+    expect(env.toasts).toEqual([ACQUIRING_CONTROL_BLOCK_REASON_ZH]);
+
+    epoch2Ctrl.abort();
+    await epoch2Promise;
+  });
+
+  it('isolates the transition fence per runnerId::hubSessionId so other sessions remain writable', async () => {
+    const otherHub: RemoteSessionInfo = {
+      ...baseSession, hubSessionId: 'hub-2', controlConnected: true, executionState: 'awaiting_approval', currentTurnId: 'turn-other',
+    };
+    const otherRunner: RemoteRunnerInfo = { ...baseRunner, id: 'pc-2', label: 'Workstation 2' };
+    const otherRunnerSession: RemoteSessionInfo = {
+      ...baseSession, runnerId: 'pc-2', hubSessionId: 'hub-1', controlConnected: true, executionState: 'awaiting_input', currentTurnId: 'turn-other-2',
+    };
+    const pending = makePendingFetch();
+    const env = setupTransitionEnv({
+      session: { ...baseSession, controlConnected: true, executionState: 'idle' },
+      extraSessions: [otherHub, otherRunnerSession],
+      runners: [baseRunner, otherRunner],
+      fetchImpl: pending.impl,
+    });
+
+    const ctrl = new AbortController();
+    const transitionPromise = env.actions.changeSessionControl('release', ctrl.signal, vi.fn()).catch(() => {});
+    await Promise.resolve();
+    expect(env.fetchSpy).toHaveBeenCalledTimes(1);
+
+    env.fetchSpy.mockImplementation(async (_url, init) => {
+      const body = init?.body ? JSON.parse(String(init.body)) as {
+        client_cmd_id?: string;
+        command?: { approval_id?: string; question_id?: string };
+      } : {};
+      return Response.json({
+        receipt: {
+          client_cmd_id: body.client_cmd_id,
+          status: 'accepted',
+          result: {
+            response_sent: true,
+            ...(body.command?.approval_id ? { approval_id: body.command.approval_id } : {}),
+            ...(body.command?.question_id ? { question_id: body.command.question_id } : {}),
+          },
+        },
+      });
+    });
+    expect(await env.actions.sendOptimisticPrompt('other hub', true, otherHub)).toBe(true);
+    expect(await env.actions.sendOptimisticPrompt('other runner', true, otherRunnerSession)).toBe(true);
+    expect(await env.actions.resolveApproval({
+      approvalId: 'appr-other', hubSessionId: 'hub-2', hostGeneration: 'g1', turnId: 'turn-other', title: 'Other', createdAtMs: 1000,
+    }, true, 'pc')).toBe('confirmed');
+    expect(await env.actions.answerQuestion({
+      questionId: 'q-other', hubSessionId: 'hub-1', hostGeneration: 'g1', turnId: 'turn-other-2', prompt: 'Other', createdAtMs: 1000,
+    }, 'yes', 'pc-2')).toBe('confirmed');
+    expect(env.toasts).toEqual(['已回复远端提问']);
+
+    ctrl.abort();
+    await transitionPromise;
   });
 });

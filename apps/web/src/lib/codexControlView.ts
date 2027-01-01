@@ -80,7 +80,54 @@ export interface ReleaseBindingState {
 }
 
 export const RELEASING_CONTROL_BLOCK_REASON_ZH = '会话正在释放控制权，请稍候重试';
+export const ACQUIRING_CONTROL_BLOCK_REASON_ZH = '会话正在接管控制权，请稍候重试';
 export const DESKTOP_OCCUPIED_BLOCK_REASON_ZH = 'Codex 桌面端正在占用此会话，请先在桌面端关闭或释放后再发送';
+
+export function getControlTransitionBlockReason(
+  inFlightControlMode?: SessionControlMode | null,
+): string | null {
+  if (inFlightControlMode === 'release') return RELEASING_CONTROL_BLOCK_REASON_ZH;
+  if (inFlightControlMode === 'acquire') return ACQUIRING_CONTROL_BLOCK_REASON_ZH;
+  return null;
+}
+
+export interface ControlTransitionToken {
+  readonly key: string;
+  readonly mode: SessionControlMode;
+}
+
+export interface ControlTransitionFence {
+  getMode(runnerId: string, hubSessionId: string): SessionControlMode | undefined;
+  begin(runnerId: string, hubSessionId: string, mode: SessionControlMode): ControlTransitionToken;
+  end(token: ControlTransitionToken): void;
+  clear(): void;
+}
+
+export function createControlTransitionFence(): ControlTransitionFence {
+  const active = new Map<string, ControlTransitionToken>();
+  const keyOf = (runnerId: string, hubSessionId: string) => `${runnerId}::${hubSessionId}`;
+  return {
+    getMode(runnerId, hubSessionId) {
+      return active.get(keyOf(runnerId, hubSessionId))?.mode;
+    },
+    begin(runnerId, hubSessionId, mode) {
+      const key = keyOf(runnerId, hubSessionId);
+      const existing = active.get(key);
+      if (existing) {
+        throw Error(getControlTransitionBlockReason(existing.mode) ?? RELEASING_CONTROL_BLOCK_REASON_ZH);
+      }
+      const token: ControlTransitionToken = { key, mode };
+      active.set(key, token);
+      return token;
+    },
+    end(token) {
+      if (active.get(token.key) === token) active.delete(token.key);
+    },
+    clear() {
+      active.clear();
+    },
+  };
+}
 
 /**
  * Returns true only when a release binding has truly settled: control is disconnected,
@@ -136,7 +183,10 @@ export function getLiveSessionWriteBlockReason(
   runnerId: string,
   hubSessionId: string,
   runner?: Pick<RemoteRunnerInfo, 'hostGeneration' | 'candidates'> | null,
+  inFlightControlMode?: SessionControlMode | null,
 ): string | null {
+  const transitionReason = getControlTransitionBlockReason(inFlightControlMode);
+  if (transitionReason) return transitionReason;
   const live = sessions.find((item) => item.runnerId === runnerId && item.hubSessionId === hubSessionId);
   if (!live) return null;
   if (live.executionState === 'releasing_control') return RELEASING_CONTROL_BLOCK_REASON_ZH;
@@ -149,6 +199,7 @@ export function resolveLivePromptWriteGuard(
   target: RemoteSessionInfo,
   runners: readonly RemoteRunnerInfo[],
   sessionLocked: boolean,
+  inFlightControlMode?: SessionControlMode | null,
 ): {
   session: RemoteSessionInfo;
   runner: RemoteRunnerInfo | undefined;
@@ -165,6 +216,7 @@ export function resolveLivePromptWriteGuard(
     hostGen,
     sessionLocked,
     isCodexDesktopOccupied(session, runner),
+    inFlightControlMode,
   );
   return { session, runner, hostGen, blockReason };
 }
@@ -177,6 +229,7 @@ export function getLiveSessionPromptBlockReason(
   hostGen: string,
   sessionLocked: boolean,
   fallbackSession?: RemoteSessionInfo | null,
+  inFlightControlMode?: SessionControlMode | null,
 ): string | null {
   const live =
     sessions.find((item) => item.runnerId === runnerId && item.hubSessionId === hubSessionId) ??
@@ -188,6 +241,7 @@ export function getLiveSessionPromptBlockReason(
     hostGen,
     sessionLocked,
     isCodexDesktopOccupied(live, runner),
+    inFlightControlMode,
   );
 }
 
