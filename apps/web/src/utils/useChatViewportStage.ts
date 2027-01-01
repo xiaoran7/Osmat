@@ -166,11 +166,10 @@ export function useOsmatChatViewportStage({
     previousSubmission.current = submission;
     const dock = chatComposerDock(host);
     const measure = () => {
-      host.style.setProperty('--chat-gutter', `${(host.offsetWidth - host.clientWidth) / 2}px`);
-      if (dock) {
-        const overlap = measureComposerOverlap(dock, getActiveCssZoom());
-        host.style.setProperty('--composer-overlap', `${overlap}px`);
-      }
+      const gutter = (host.offsetWidth - host.clientWidth) / 2;
+      const overlap = dock && measureComposerOverlap(dock, getActiveCssZoom());
+      host.style.setProperty('--chat-gutter', `${gutter}px`);
+      if (overlap != null) host.style.setProperty('--composer-overlap', `${overlap}px`);
     };
     measure();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {

@@ -87,8 +87,8 @@ export function App() {
   const [settingsCategory, setSettingsCategory] = useState<SettingsCategoryId>('connection');
   const [forkSessionId, setForkSessionId] = useState<string | null>(null);
   const settingsNavSeqRef = useRef(0);
-
   const openSettingsRef = useRef<(category: SettingsCategoryId, subView?: string) => void>(() => {});
+  const openModelSettings = useCallback(() => openSettingsRef.current('connection', 'model'), []);
   const [themeMode, setThemeMode] = useState<OsmatThemeMode>(readStoredOsmatTheme);
   const themeModeRef = useRef<OsmatThemeMode>(themeMode);
   themeModeRef.current = themeMode;
@@ -614,7 +614,7 @@ export function App() {
                         showInAppBanner={prefs.notifications.inAppBanner}
                         onOpenRemoteSession={openRemoteSessionWithTransition}
                         onOpenWorkstationSettings={() => openSettingsAt('remote')}
-                        onOpenModelSettings={() => openSettingsAt('connection', 'model')}
+                        onOpenModelSettings={openModelSettings}
                         composerSlot={
                           <OsmatRemoteComposer
                             store={store} agentHub={agentHub} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin}
@@ -628,7 +628,7 @@ export function App() {
                       />
                     ) : (
                       <LazyStageSlot scope="local-timeline" locale={prefs.locale} fallbackVariant="stage" resetKey={store.activeSession.sessionId}>
-                        <OsmatRemoteTimeline key={store.activeSession.sessionId} store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} textSize={prefs.textSize} onOpenModelSettings={() => openSettingsAt('connection', 'model')} />
+                        <OsmatRemoteTimeline key={store.activeSession.sessionId} store={store} magpiePlugin={magpiePlugin} dovetPlugin={dovetPlugin} isMobile={isMobile} chatPrefs={prefs.chat} textSize={prefs.textSize} onOpenModelSettings={openModelSettings} />
                       </LazyStageSlot>
                     )}
                   </div>

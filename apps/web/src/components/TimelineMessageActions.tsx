@@ -657,19 +657,9 @@ export const LiveStreamingTurn = memo(function LiveStreamingTurn({
   const thinkingText = delta?.thinkingText ?? liveRun.thinkingText;
   const assistantText = delta?.assistantText ?? liveRun.assistantText;
   const toolSummaries = delta && delta.runId === liveRun.runId ? delta.toolSummaries : undefined;
-  const rafRef = useRef<number | null>(null);
-
   useEffect(() => {
-    if (findQuery || rafRef.current !== null) return;
-    rafRef.current = window.requestAnimationFrame(() => {
-      rafRef.current = null;
-      onStreamingFrame();
-    });
+    if (typeof ResizeObserver === 'undefined' && !findQuery) onStreamingFrame();
   }, [assistantText, thinkingText, liveRun.activeTools.length, findQuery, onStreamingFrame]);
-
-  useEffect(() => () => {
-    if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
-  }, []);
 
   const liveToolItems = useMemo<LiveToolSnapshot[]>(
     () => buildLiveToolSnapshots(liveRun.activeTools, showToolActivity, toolSummaries),
