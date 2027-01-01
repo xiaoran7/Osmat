@@ -29,6 +29,7 @@ import { setQuestionDraft, useQuestionDrafts } from '../state/questionDraftStore
 import { localPageUrl } from '../utils/externalLinks';
 import { resolveHubApiUrl } from '../state/productApiClient';
 import { useOsmatChatViewportStage } from '../utils/useChatViewportStage';
+import { useTurnLayout } from '../utils/turnLayout';
 import type { AgentHubComposerSubmitPayload } from './AgentHubComposer';
 import { AgentHubComposerDock, type ComposerDraftHandoff, type RemoteDispatchOutcome } from './AgentHubComposerDock';
 import { AgentHubSwarmPanel } from './AgentHubSwarmPanel';
@@ -172,6 +173,8 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const lastItemLen = (activeItems.at(-1)?.text.length ?? 0) + (activeItems.at(-1)?.output?.length ?? 0);
   const contentVersion = `${activeItems.length}:${activePendingApprovals.length}:${activePendingQuestions.length}:${isRemoteRunning ? 1 : 0}:${effectiveShowToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
+  useTurnLayout(getScrollHost, findInChatOpen || isRemoteRunning ? undefined : activeItems,
+    `${sessionScopeKey}:${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length);
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost,
     getExternalDetailContainer,
@@ -203,21 +206,9 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     setWindowLimit, onFindInChatOpenChange, onFindInChatQueryChange,
   });
 
-  const streamingRafRef = useRef<number | null>(null);
   const notifyStreamingFrame = viewportStage.notifyStreamingFrame;
-  const cancelStreamingRaf = useCallback(() => {
-    if (streamingRafRef.current !== null) {
-      if (typeof window !== 'undefined') window.cancelAnimationFrame(streamingRafRef.current);
-      streamingRafRef.current = null;
-    }
-  }, []);
-  useEffect(() => cancelStreamingRaf, [sessionScopeKey, notifyStreamingFrame, cancelStreamingRaf]);
   useEffect(() => {
-    if (lastItemLen === 0 || streamingRafRef.current !== null || typeof window === 'undefined') return;
-    streamingRafRef.current = window.requestAnimationFrame(() => {
-      streamingRafRef.current = null;
-      notifyStreamingFrame();
-    });
+    if (typeof ResizeObserver === 'undefined' && lastItemLen > 0) notifyStreamingFrame();
   }, [lastItemLen, notifyStreamingFrame]);
 
   const expandHistory = (start: number) => {
