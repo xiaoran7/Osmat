@@ -659,7 +659,7 @@ export async function dispatchWorkspaceOrCodemodeTool(params: {
       }
       const ok = res.ok && res.exitCode === 0 && !res.timedOut;
       const lines = [
-        `exitCode=${res.exitCode} durationMs=${res.durationMs}${res.timedOut ? ' timedOut=true' : ''}`,
+        `exitCode=${res.exitCode} durationMs=${res.durationMs}${res.timedOut ? ' timedOut=true' : ''}${res.truncated ? ' truncated=true' : ''}`,
         res.stdout ? `stdout:\n${res.stdout}` : '',
         res.stderr ? `stderr:\n${res.stderr}` : '',
         res.error ? `error: ${res.error}` : '',

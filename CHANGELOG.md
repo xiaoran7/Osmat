@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `exec_shell` 在输出被字节、行数或环形缓冲截断时静默丢弃 `truncated` 标记的问题：`dispatchWorkspaceOrCodemodeTool` 在 `res.truncated` 为真时于输出头部追加 `truncated=true`（与 `timedOut=true` 兼容），非截断输出保持字节级不变，并补充 harness、HTTP `/v1/runs/stream` 与 ACP `session/prompt` 回归单测。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史和已完成的末轮长回复按实测高度占位，滚动靠近后再挂载正文。已读轮次保留，滚到底部不再突然收起刚恢复的历史。原生尾页校验无变化时复用已展开的消息。
 - 原生长回复结束、服务端回传正式消息时，阅读位置跟随同一段正文。修复临时消息 ID 失效导致首次切回重新渲染全部历史的问题。
