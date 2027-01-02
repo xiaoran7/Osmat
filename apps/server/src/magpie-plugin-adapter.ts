@@ -125,20 +125,52 @@ export function createBuiltinMagpiePluginAdapter(
       fallbackMagpieUrl: options.fallbackMagpieUrl,
     });
 
+  const activeControllers = new Set<AbortController>();
+  let lifecycleController = new AbortController();
+  const abortInFlight = (): void => {
+    const prevLifecycle = lifecycleController;
+    lifecycleController = new AbortController();
+    prevLifecycle.abort();
+    for (const controller of Array.from(activeControllers)) {
+      controller.abort();
+    }
+    activeControllers.clear();
+  };
+
   return {
     adapterId: 'builtin-magpie',
     getPublicConfig: () => store.getPublicConfig(),
-    updateConfig: (patch) => store.updateConfig(patch),
+    updateConfig: (patch) => {
+      const updated = store.updateConfig(patch);
+      if (!updated.enabled) abortInFlight();
+      return updated;
+    },
     resolveEffectiveConnection: (override) => store.resolveEffectiveConnection(override),
     modelHeaders: (endpointBase) => store.modelHeaders(endpointBase),
     invalidateDashboardCache: () => invalidateMagpieDashboardCache(store),
-    handleRoute: (req, res, reqUrl, routeOptions) =>
-      handleMagpiePluginRoute(req, res, reqUrl, {
+    abortInFlight,
+    handleRoute: (req, res, reqUrl, routeOptions) => {
+      const controller = new AbortController();
+      activeControllers.add(controller);
+      const onResClose = () => {
+        if (!res.writableEnded) controller.abort();
+      };
+      res.once('close', onResClose);
+      return handleMagpiePluginRoute(req, res, reqUrl, {
         magpiePluginStore: store,
         getCurrentStore: routeOptions?.getCurrentStore,
         fetchImpl: routeOptions?.fetchImpl,
-        onConfigChanged: routeOptions?.onConfigChanged,
-      }),
+        signal: controller.signal,
+        lifecycleSignal: lifecycleController.signal,
+        onConfigChanged: () => {
+          if (!store.getRawConfig().enabled) abortInFlight();
+          routeOptions?.onConfigChanged?.();
+        },
+      }).finally(() => {
+        res.off('close', onResClose);
+        activeControllers.delete(controller);
+      });
+    },
     createMcpToolRuntime: (fetchImpl) => createMagpieMcpToolRuntime(store, fetchImpl),
   };
 }
