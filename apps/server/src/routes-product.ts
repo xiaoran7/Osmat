@@ -29,7 +29,7 @@ import { isFallbackMagpieAllowed, resolveFallbackMagpieUrl, resolveGatewayAdapte
 import type { MagpiePluginAdapter } from './magpie-plugin-adapter.js';
 import type { MagpiePluginLifecycleHost } from './magpie-plugin-lifecycle.js';
 import { maskSecretKey, type ProductSettings, type ProductStore } from './product-store.js';
-import { parseWebSearchSettingsPatch } from './product-settings-helpers.js';
+import { parseNotificationSettingsPatch, parseWebSearchSettingsPatch } from './product-settings-helpers.js';
 import { InvalidActiveLeafIdError } from './product-store-helpers.js';
 import { parseSessionSearchRequest } from './product-search-params.js';
 import { clampSessionPageLimit, clampSessionPageOffset, computeSiblingBranchDescriptors } from './session-page-helpers.js';
@@ -417,9 +417,7 @@ export async function handleOsmatProductRoute(
       ...(typeof body.agentHubCfClientId === 'string' ? { agentHubCfClientId: body.agentHubCfClientId } : {}),
       ...(clearHubCfSecret ? { agentHubCfClientSecret: '' } : nextHubCfSecret ? { agentHubCfClientSecret: nextHubCfSecret } : {}),
       ...(Array.isArray(body.sidebarPages) ? { sidebarPages: body.sidebarPages.map((p) => String(p)) } : {}),
-      ...(typeof body.smartPcActiveMute === 'boolean' ? { smartPcActiveMute: body.smartPcActiveMute } : {}),
-      ...(typeof body.fcmEnabled === 'boolean' ? { fcmEnabled: body.fcmEnabled } : {}),
-      ...(typeof body.notificationsEnabled === 'boolean' ? { notificationsEnabled: body.notificationsEnabled } : {}),
+      ...parseNotificationSettingsPatch(body),
       ...(body.autoApprove && typeof body.autoApprove === 'object' && !Array.isArray(body.autoApprove)
         ? { autoApprove: body.autoApprove as ProductSettings['autoApprove'] }
         : {}),

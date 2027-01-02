@@ -71,6 +71,9 @@ export interface OsmatConfigFileSchema {
   smartPcActiveMute?: boolean;
   fcmEnabled?: boolean;
   notificationsEnabled?: boolean;
+  notifyReplies?: boolean;
+  notifyErrors?: boolean;
+  notifyApprovals?: boolean;
   autoApprove?: AutoApproveSettings;
   memoryPrivacy: 'file-only';
   paths: {
@@ -152,6 +155,9 @@ const KNOWN_OSMAT_CONFIG_KEYS = new Set<string>([
   'smartPcActiveMute',
   'fcmEnabled',
   'notificationsEnabled',
+  'notifyReplies',
+  'notifyErrors',
+  'notifyApprovals',
   'autoApprove',
   'memoryPrivacy',
   'paths',
@@ -367,25 +373,20 @@ export function readOsmatConfigOverrides(layout: OsmatHomeLayout): Partial<Produ
   if (upstreamBaseUrl !== undefined) out.upstreamBaseUrl = upstreamBaseUrl;
   const agentHubBaseUrl = validateConfigBaseUrl('agentHubBaseUrl', raw.agentHubBaseUrl, diagnostics);
   if (agentHubBaseUrl !== undefined) out.agentHubBaseUrl = agentHubBaseUrl;
-  if (raw.smartPcActiveMute !== undefined) {
-    if (typeof raw.smartPcActiveMute === 'boolean') {
-      out.smartPcActiveMute = raw.smartPcActiveMute;
-    } else {
-      diagnostics.push({ code: 'INVALID_BOOLEAN', field: 'smartPcActiveMute', message: 'must be a boolean' });
-    }
-  }
-  if (raw.fcmEnabled !== undefined) {
-    if (typeof raw.fcmEnabled === 'boolean') {
-      out.fcmEnabled = raw.fcmEnabled;
-    } else {
-      diagnostics.push({ code: 'INVALID_BOOLEAN', field: 'fcmEnabled', message: 'must be a boolean' });
-    }
-  }
-  if (raw.notificationsEnabled !== undefined) {
-    if (typeof raw.notificationsEnabled === 'boolean') {
-      out.notificationsEnabled = raw.notificationsEnabled;
-    } else {
-      diagnostics.push({ code: 'INVALID_BOOLEAN', field: 'notificationsEnabled', message: 'must be a boolean' });
+  for (const boolField of [
+    'smartPcActiveMute',
+    'fcmEnabled',
+    'notificationsEnabled',
+    'notifyReplies',
+    'notifyErrors',
+    'notifyApprovals',
+  ] as const) {
+    if (raw[boolField] !== undefined) {
+      if (typeof raw[boolField] === 'boolean') {
+        out[boolField] = raw[boolField];
+      } else {
+        diagnostics.push({ code: 'INVALID_BOOLEAN', field: boolField, message: 'must be a boolean' });
+      }
     }
   }
   if (raw.autoApprove !== undefined) {
@@ -440,6 +441,9 @@ export function syncOsmatConfigFile(layout: OsmatHomeLayout, settings: ProductSe
     smartPcActiveMute: settings.smartPcActiveMute,
     fcmEnabled: settings.fcmEnabled,
     notificationsEnabled: settings.notificationsEnabled,
+    notifyReplies: settings.notifyReplies,
+    notifyErrors: settings.notifyErrors,
+    notifyApprovals: settings.notifyApprovals,
     autoApprove: normalizeAutoApproveSettings(settings.autoApprove),
     memoryPrivacy: 'file-only',
     paths: {

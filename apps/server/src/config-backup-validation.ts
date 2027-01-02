@@ -96,6 +96,9 @@ export interface ConfigBackupSettingsPayload {
   smartPcActiveMute: boolean;
   fcmEnabled: boolean;
   notificationsEnabled: boolean;
+  notifyReplies: boolean;
+  notifyErrors: boolean;
+  notifyApprovals: boolean;
   autoApprove: AutoApproveSettings;
   sessionGroups?: SessionGroup[];
   promptSnippets?: PromptSnippet[];
@@ -275,6 +278,9 @@ const CONFIG_BACKUP_SETTINGS_KEYS: ReadonlyArray<keyof ConfigBackupSettingsPaylo
   'smartPcActiveMute',
   'fcmEnabled',
   'notificationsEnabled',
+  'notifyReplies',
+  'notifyErrors',
+  'notifyApprovals',
   'autoApprove',
   'sessionGroups',
   'promptSnippets',
@@ -411,7 +417,14 @@ export function validateConfigBackupBundle(
         messageZh: 'settings.sidebarPages 必须是字符串数组。',
       });
     }
-    for (const boolField of ['smartPcActiveMute', 'fcmEnabled', 'notificationsEnabled'] as const) {
+    for (const boolField of [
+      'smartPcActiveMute',
+      'fcmEnabled',
+      'notificationsEnabled',
+      'notifyReplies',
+      'notifyErrors',
+      'notifyApprovals',
+    ] as const) {
       if (rawSettings[boolField] !== undefined && typeof rawSettings[boolField] !== 'boolean') {
         issues.push({
           code: 'INVALID_BOOLEAN',
@@ -654,6 +667,9 @@ export function validateConfigBackupBundle(
         smartPcActiveMute: typeof s.smartPcActiveMute === 'boolean' ? s.smartPcActiveMute : defaults.smartPcActiveMute,
         fcmEnabled: typeof s.fcmEnabled === 'boolean' ? s.fcmEnabled : defaults.fcmEnabled,
         notificationsEnabled: typeof s.notificationsEnabled === 'boolean' ? s.notificationsEnabled : defaults.notificationsEnabled,
+        notifyReplies: typeof s.notifyReplies === 'boolean' ? s.notifyReplies : defaults.notifyReplies,
+        notifyErrors: typeof s.notifyErrors === 'boolean' ? s.notifyErrors : defaults.notifyErrors,
+        notifyApprovals: typeof s.notifyApprovals === 'boolean' ? s.notifyApprovals : defaults.notifyApprovals,
         autoApprove: normalizeAutoApproveSettings(s.autoApprove as Partial<AutoApproveSettings> | undefined),
         sessionGroups: normalizedSessionGroups,
         promptSnippets: normalizedPromptSnippets,

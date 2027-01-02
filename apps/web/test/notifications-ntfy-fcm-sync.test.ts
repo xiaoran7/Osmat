@@ -589,7 +589,7 @@ describe('ntfy URL validation, test alert gating, badge gating, and server-hub F
         await (switches[1]!.props.onChange as (on: boolean) => Promise<void>)(true);
         expect(prefs.notifications.enabled).toBe(true);
         expect(prefs.notifications.notifyApprovals).toBe(true);
-        expect(updateSettings).toHaveBeenLastCalledWith({ notificationsEnabled: true });
+        expect(updateSettings).toHaveBeenLastCalledWith({ notificationsEnabled: true, notifyApprovals: true });
 
         // Local-stub ntfy dispatch resumes when enabled=true while browser Notification stays gated
         fetchSpy.mockClear();

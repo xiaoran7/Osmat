@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 `server-hub` 模式下服务端 FCM 推送忽略通知分类开关（`notifyReplies`、`notifyErrors`、`notifyApprovals`）的问题：在 `ProductSettings`、`PUT /v1/product/settings`、`osmat-home.ts` 与 `config-backup*.ts` 持久化并默认向后兼容为 `true`，扩展 `isServerFcmPushEnabled(settings, category?)` 在 `dispatchRunOutcomeFcmPush` 与 `createApprovalWaiter` 派发前拦截已关闭分类（保持 `cancel_approval`、`cancel_question` 与 `test` 推送豁免），并在 `SettingsNotificationsPanel` 与 `PlatformNotificationsPanel` 同步分类开关到服务端，补充服务端与 Web 回归单测。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。

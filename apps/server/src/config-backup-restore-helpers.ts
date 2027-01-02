@@ -577,17 +577,18 @@ export function buildSettingsRestorePlan(params: {
     settingsPatch.defaultExecutionPlane = bundle.settings.defaultExecutionPlane;
     scalarChecks.push(['defaultExecutionPlane', current.defaultExecutionPlane, bundle.settings.defaultExecutionPlane]);
   }
-  if (hasKey('smartPcActiveMute')) {
-    settingsPatch.smartPcActiveMute = bundle.settings.smartPcActiveMute;
-    scalarChecks.push(['smartPcActiveMute', current.smartPcActiveMute, bundle.settings.smartPcActiveMute]);
-  }
-  if (hasKey('fcmEnabled')) {
-    settingsPatch.fcmEnabled = bundle.settings.fcmEnabled;
-    scalarChecks.push(['fcmEnabled', current.fcmEnabled, bundle.settings.fcmEnabled]);
-  }
-  if (hasKey('notificationsEnabled')) {
-    settingsPatch.notificationsEnabled = bundle.settings.notificationsEnabled;
-    scalarChecks.push(['notificationsEnabled', current.notificationsEnabled, bundle.settings.notificationsEnabled]);
+  for (const boolField of [
+    'smartPcActiveMute',
+    'fcmEnabled',
+    'notificationsEnabled',
+    'notifyReplies',
+    'notifyErrors',
+    'notifyApprovals',
+  ] as const) {
+    if (hasKey(boolField)) {
+      settingsPatch[boolField] = bundle.settings[boolField];
+      scalarChecks.push([boolField, current[boolField], bundle.settings[boolField]]);
+    }
   }
 
   const settingsChangedFields: string[] = [];
@@ -652,6 +653,9 @@ export function buildSettingsRollbackPatch(prev: ProductSettings): SettingsResto
     smartPcActiveMute: prev.smartPcActiveMute,
     fcmEnabled: prev.fcmEnabled,
     notificationsEnabled: prev.notificationsEnabled,
+    notifyReplies: prev.notifyReplies,
+    notifyErrors: prev.notifyErrors,
+    notifyApprovals: prev.notifyApprovals,
     autoApprove: normalizeAutoApproveSettings(prev.autoApprove),
     sessionGroups: normalizeSessionGroups(prev.sessionGroups),
     promptSnippets: normalizePromptSnippets(prev.promptSnippets),

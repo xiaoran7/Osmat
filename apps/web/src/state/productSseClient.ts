@@ -68,6 +68,7 @@ export const DEFAULT_PRODUCT_SETTINGS: ProductSettingsState = {
   hasUpstreamApiKey: false, upstreamApiKeyMasked: '', modelProfiles: [], activeModelProfileId: '',
   sidebarPages: ['chat', 'terminal', 'prompts', 'devices'],
   smartPcActiveMute: true, fcmEnabled: true, notificationsEnabled: true,
+  notifyReplies: true, notifyErrors: true, notifyApprovals: true,
   autoApprove: { ...DEFAULT_AUTO_APPROVE_SETTINGS }, promptSnippets: [], sessionGroups: [], assistantPersonas: [],
   webSearch: { ...DEFAULT_PUBLIC_WEB_SEARCH_SETTINGS },
 };
@@ -264,6 +265,9 @@ export function normalizeProductSettings(raw: Record<string, unknown> | Partial<
     smartPcActiveMute: typeof src.smartPcActiveMute === 'boolean' ? src.smartPcActiveMute : (typeof saved.smartPcActiveMute === 'boolean' ? saved.smartPcActiveMute : true),
     fcmEnabled: typeof src.fcmEnabled === 'boolean' ? src.fcmEnabled : (typeof saved.fcmEnabled === 'boolean' ? saved.fcmEnabled : true),
     notificationsEnabled: typeof src.notificationsEnabled === 'boolean' ? src.notificationsEnabled : (typeof saved.notificationsEnabled === 'boolean' ? saved.notificationsEnabled : true),
+    notifyReplies: typeof src.notifyReplies === 'boolean' ? src.notifyReplies : (typeof saved.notifyReplies === 'boolean' ? saved.notifyReplies : true),
+    notifyErrors: typeof src.notifyErrors === 'boolean' ? src.notifyErrors : (typeof saved.notifyErrors === 'boolean' ? saved.notifyErrors : true),
+    notifyApprovals: typeof src.notifyApprovals === 'boolean' ? src.notifyApprovals : (typeof saved.notifyApprovals === 'boolean' ? saved.notifyApprovals : true),
     autoApprove: normalizeAutoApproveSettings(src.autoApprove, normalizeAutoApproveSettings(saved.autoApprove)),
     sessionGroups: src.sessionGroups !== undefined
       ? normalizeSessionGroups(src.sessionGroups)

@@ -135,7 +135,10 @@ export function SettingsNotificationsPanel({
         }));
         syncNativeAlertsEnabled(true);
         if (store.connectionMode === 'server-hub') {
-          void store.updateSettings({ notificationsEnabled: true });
+          void store.updateSettings({
+            notificationsEnabled: true,
+            ...(pending !== 'master' ? { [pending]: true } : {}),
+          });
         }
         store.pushToast(isEn ? 'Notification permission granted & enabled' : '已获取通知权限并开启通知');
       } else if (next === 'blocked' || next === 'prompt') {
@@ -247,13 +250,16 @@ export function SettingsNotificationsPanel({
   const handleSubNotifToggle = async (field: 'notifyApprovals' | 'notifyReplies' | 'notifyErrors', on: boolean) => {
     if (!on) {
       updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, [field]: false } }));
+      if (store.connectionMode === 'server-hub') {
+        void store.updateSettings({ [field]: false });
+      }
       return;
     }
     if (inTauriDesktop || readNotificationPermissionState() === 'granted') {
       updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, enabled: true, [field]: true } }));
       syncNativeAlertsEnabled(true);
       if (store.connectionMode === 'server-hub') {
-        void store.updateSettings({ notificationsEnabled: true });
+        void store.updateSettings({ notificationsEnabled: true, [field]: true });
       }
       return;
     }
@@ -277,7 +283,7 @@ export function SettingsNotificationsPanel({
       updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, enabled: true, [field]: true } }));
       syncNativeAlertsEnabled(true);
       if (store.connectionMode === 'server-hub') {
-        void store.updateSettings({ notificationsEnabled: true });
+        void store.updateSettings({ notificationsEnabled: true, [field]: true });
       }
       if (outcome.toast) store.pushToast(outcome.toast);
       return;

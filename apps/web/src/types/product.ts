@@ -67,6 +67,9 @@ export interface ProductSettingsState {
   smartPcActiveMute?: boolean;
   fcmEnabled?: boolean;
   notificationsEnabled?: boolean;
+  notifyReplies?: boolean;
+  notifyErrors?: boolean;
+  notifyApprovals?: boolean;
   autoApprove?: AutoApproveSettings;
   sessionGroups?: SessionGroup[];
   promptSnippets?: PromptSnippet[];
