@@ -5,8 +5,20 @@
  * Author: Tanner
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchRemoteEvents, type RemoteRunnerInfo, type RemoteSessionInfo } from '../src/lib/agenthubRemoteClient';
-import { readRemoteHistory, type HistorySource } from '../src/state/agentHubHistory';
+import {
+  fetchRemoteEvents,
+  foldRemoteEvents,
+  type RemoteEventEnvelope,
+  type RemoteRunnerInfo,
+  type RemoteSessionInfo,
+} from '../src/lib/agenthubRemoteClient';
+import {
+  mergeHistoryWithLiveEvents,
+  readRemoteHistory,
+  reconcileHistoryRefresh,
+  type HistorySource,
+} from '../src/state/agentHubHistory';
+import { shouldRejectRegressiveBackgroundSnapshot } from '../src/state/agentHubSnapshotGuard';
 import type { CachedRemoteSessionEntry } from '../src/state/agentHubPreload';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -577,5 +589,163 @@ describe('readRemoteHistory serverCursor advancement and lastPolledGlobalCursor 
     expect(seenEventUrls).toHaveLength(2);
     expect(seenEventUrls[0]).toContain('after=100');
     expect(seenEventUrls[1]).toContain('osmat_snapshot=1');
+  });
+
+  it('preserves live SSE tail on empty HTTP poll when serverCursor > liveCursor for snapshot-free and snapshot-backed sessions', async () => {
+    const target = { runnerId: 'r1', hubSessionId: 'hub-sse-tail' };
+    const source = makeHistorySource(target);
+    const makeDelta = (cursor: number, turnId: string, itemId: string, delta: string): RemoteEventEnvelope => ({
+      cursor,
+      runner_id: target.runnerId,
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'item/agentMessage/delta',
+          hub_session_id: target.hubSessionId,
+          raw: { params: { turnId, itemId, delta } },
+        },
+      },
+    });
+    const makeCompleted = (cursor: number, turnId: string, itemId: string, text: string): RemoteEventEnvelope => ({
+      cursor,
+      runner_id: target.runnerId,
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'item/completed',
+          hub_session_id: target.hubSessionId,
+          raw: { params: { turnId, item: { type: 'agentMessage', id: itemId, text } } },
+        },
+      },
+    });
+    const makeTurnDone = (cursor: number, turnId: string): RemoteEventEnvelope => ({
+      cursor,
+      runner_id: target.runnerId,
+      payload: {
+        type: 'event',
+        event: { kind: 'turn/completed', hub_session_id: target.hubSessionId, raw: { params: { turnId } } },
+      },
+    });
+    const makeSnapshot = (cursor: number): RemoteEventEnvelope => ({
+      cursor,
+      runner_id: target.runnerId,
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'history/snapshot',
+          hub_session_id: target.hubSessionId,
+          raw: {
+            params: {
+              items: [{ id: 'msg-100', turn_id: 'turn-1', role: 'assistant', text: 'Turn 1', phase: 'final_answer' }],
+            },
+          },
+        },
+      },
+    });
+
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = new URL(String(input), 'http://localhost');
+      if (url.pathname.includes('/sessions/')) {
+        return jsonResponse({ hub_session_id: target.hubSessionId, cursor: 110, replay_epoch: 'epoch-1', commands: [] });
+      }
+      return jsonResponse({ ok: true, events: [], cursor: 110, server_cursor: 110, has_more: false, truncated: false });
+    }));
+
+    const tail = [
+      makeDelta(105, 'turn-2', 'msg-106', 'Live SSE '),
+      makeCompleted(106, 'turn-2', 'msg-106', 'Live SSE answer'),
+      makeTurnDone(107, 'turn-2'),
+    ];
+    const signal = new AbortController().signal;
+
+    // 1) Snapshot-free incremental session: live tail 105..107 is preserved and not wiped
+    const baseMsg = makeCompleted(100, 'turn-1', 'msg-100', 'Turn 1');
+    const cacheNoSnap: CachedRemoteSessionEntry = {
+      events: [baseMsg],
+      cursor: 100,
+      commands: [],
+      fetchedAt: Date.now(),
+      direct: false,
+      cursorMeta: { cursor: 100, lastPolledGlobalCursor: 100, replayEpoch: 'epoch-1' },
+    };
+    const resNoSnap = (await readRemoteHistory(target, cacheNoSnap, signal, source))!;
+    expect(resNoSnap.cursorMeta.cursor).toBe(110);
+    const reconciledNoSnap = reconcileHistoryRefresh({
+      result: resNoSnap,
+      cachedHit: cacheNoSnap,
+      liveEvents: [baseMsg, ...tail],
+      isBackground: true,
+      currentSession: undefined,
+      detailRequestedAt: Date.now(),
+      runnerId: target.runnerId,
+    });
+    expect(reconciledNoSnap.nextEvents?.map((e) => e.cursor)).toEqual([100, 105, 106, 107]);
+    const foldedNoSnap = foldRemoteEvents(reconciledNoSnap.nextEvents!, target.hubSessionId);
+    expect(foldedNoSnap.items.filter((i) => i.text === 'Live SSE answer')).toHaveLength(1);
+
+    // 2) Snapshot-backed session: no false missingStreamContent rejection, live tail preserved
+    const baseSnap = makeSnapshot(100);
+    const cacheWithSnap: CachedRemoteSessionEntry = {
+      ...cacheNoSnap,
+      events: [baseSnap],
+    };
+    const resWithSnap = (await readRemoteHistory(target, cacheWithSnap, signal, source))!;
+    const reconciledSnap = reconcileHistoryRefresh({
+      result: resWithSnap,
+      cachedHit: cacheWithSnap,
+      liveEvents: [baseSnap, ...tail],
+      isBackground: true,
+      currentSession: undefined,
+      detailRequestedAt: Date.now(),
+      runnerId: target.runnerId,
+    });
+    expect(reconciledSnap.nextEvents?.map((e) => e.cursor)).toEqual([100, 105, 106, 107]);
+
+    // 3) Cold empty history with non-empty live SSE events keeps all positive-cursor live events
+    const resCold = (await readRemoteHistory(target, null, signal, source))!;
+    expect(resCold.events).toEqual([]);
+    expect(resCold.cursorMeta.cursor).toBe(110);
+    const mergedCold = mergeHistoryWithLiveEvents(resCold, null, tail);
+    expect(mergedCold?.map((e) => e.cursor)).toEqual([105, 106, 107]);
+
+    // 4) Empty live still advances cursorMeta.cursor to serverCursor
+    expect(mergeHistoryWithLiveEvents(resCold, null, [])).toEqual([]);
+    expect(resCold.cursorMeta.cursor).toBe(110);
+
+    // 5) truncatedReset === true with matching replayEpoch still filters by cursorMeta.cursor
+    const truncatedRes = {
+      ...resNoSnap,
+      events: [baseMsg],
+      truncatedReset: true,
+      cursorMeta: { cursor: 110, lastPolledGlobalCursor: 110, replayEpoch: 'epoch-1' },
+    };
+    expect(mergeHistoryWithLiveEvents(truncatedRes, cacheNoSnap, [baseMsg, ...tail])?.map((e) => e.cursor)).toEqual([100]);
+  });
+
+  it('rejects snapshot-free background regressions that drop higher-cursor transcript events or message turns', () => {
+    const msg100 = makeMessageEvent('r1', 'hub-guard', 100, 'Turn 1');
+    const delta105: RemoteEventEnvelope = {
+      cursor: 105,
+      runner_id: 'r1',
+      payload: {
+        type: 'event',
+        event: {
+          kind: 'item/agentMessage/delta',
+          hub_session_id: 'hub-guard',
+          raw: { params: { turnId: 'turn-2', itemId: 'msg-106', delta: 'Streaming tail' } },
+        },
+      },
+    };
+    const msg106 = makeMessageEvent('r1', 'hub-guard', 106, 'Turn 2');
+    const msgZeroTurn2 = makeMessageEvent('r1', 'hub-guard', 0, 'Zero-cursor turn 2');
+
+    // Dropping higher-cursor streaming delta or completed turn is rejected
+    expect(shouldRejectRegressiveBackgroundSnapshot([msg100, delta105], [msg100], false)).toBe(true);
+    expect(shouldRejectRegressiveBackgroundSnapshot([msg100, delta105, msg106], [msg100], false)).toBe(true);
+    // Dropping a completed message turn present in prev is rejected even when max cursor is unchanged
+    expect(shouldRejectRegressiveBackgroundSnapshot([msg100, msgZeroTurn2], [msg100], false)).toBe(true);
+    // Forward progression without snapshots is allowed
+    expect(shouldRejectRegressiveBackgroundSnapshot([msg100], [msg100, delta105], false)).toBe(false);
+    expect(shouldRejectRegressiveBackgroundSnapshot([msg100, delta105], [msg100, delta105, msg106], false)).toBe(false);
   });
 });

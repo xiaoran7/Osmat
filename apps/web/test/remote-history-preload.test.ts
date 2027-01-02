@@ -784,6 +784,13 @@ describe('Recent remote sessions', () => {
       live,
     );
     expect(staleAt105).toBeNull();
+    const emptyPollAt110 = mergeHistoryWithLiveEvents(
+      { detail: null, events: [cloudPage], truncatedReset: false, direct: false, reconcile: false, commands: [],
+        cursorMeta: { cursor: 110, lastPolledGlobalCursor: 110 } },
+      cached!,
+      live,
+    );
+    expect(emptyPollAt110?.map(ev => ev.cursor)).toEqual([100, 101]);
 
     setCachedRemoteSessionEvents(runner.id, hub, [cloudPage], 100, { direct: true });
     expect(getCachedRemoteSessionEvents(runner.id, hub)?.direct).toBe(true);

@@ -179,6 +179,14 @@ function collectEventMarkers(events: readonly RemoteEventEnvelope[], before: His
   };
 }
 
+function maxTranscriptCursor(events: readonly RemoteEventEnvelope[]): number {
+  let max = 0;
+  for (const event of events) {
+    if (event.cursor > max && hasTranscriptContent([event])) max = event.cursor;
+  }
+  return max;
+}
+
 export function shouldRejectRegressiveBackgroundSnapshot(
   prev: readonly RemoteEventEnvelope[], next: readonly RemoteEventEnvelope[], _direct = false,
 ): boolean {
@@ -186,7 +194,19 @@ export function shouldRejectRegressiveBackgroundSnapshot(
   if (!hasTranscriptContent(next)) return hasTranscriptContent(prev);
   const before = extractSnapshotItemsArray(prev.findLast(event => extractSnapshotItemsArray(event)));
   const snapshot = next.findLast(event => extractSnapshotItemsArray(event));
-  if (!snapshot) return Boolean(before?.some(hasMessageBody));
+  if (!snapshot) {
+    if (before?.some(hasMessageBody)) return true;
+    if (maxTranscriptCursor(prev) > maxTranscriptCursor(next)) return true;
+    const prevMarkers = collectEventMarkers(prev, null);
+    const nextMarkers = collectEventMarkers(next, null);
+    for (const turnId of prevMarkers.knownTurns) {
+      if (!nextMarkers.knownTurns.has(turnId)) return true;
+    }
+    for (const msgId of prevMarkers.knownMessageIds) {
+      if (!nextMarkers.knownMessageIds.has(msgId)) return true;
+    }
+    return false;
+  }
   if (prev.includes(snapshot)) return false;
   const after = extractSnapshotItemsArray(snapshot)!;
 

@@ -343,7 +343,7 @@ describe('Remote history recovery: tool confirmation and binding order', () => {
         item: { type: 'commandExecution', id: 'tool-2', toolName: 'Bash', command: 'npm test', status: 'completed' },
       }),
     ];
-    expect(mergeHistoryWithLiveEvents(makeHistoryResult([partialSnap], 65), null, sameCmdDiffIdLive)).toBeNull();
+    expect(mergeHistoryWithLiveEvents(makeHistoryResult([{ ...partialSnap, cursor: 65 }], 65), null, sameCmdDiffIdLive)).toBeNull();
 
     // Once tool-2 is present in the snapshot, recovery succeeds
     const completeSnap = makeSnapshot(66, [

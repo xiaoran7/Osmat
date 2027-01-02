@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Remote v3 后台历史空页轮询推进全局 `serverCursor` 后误清实时 SSE 尾部消息（无快照会话永久丢尾、有快照会话误触 `missingStreamContent` 拒绝刷新）的问题：`mergeHistoryWithLiveEvents` 在非 `truncatedReset` 路径改用 `history` 实际送达的最大游标与 `cursorMeta.cursor` 的较小值作为合并水位，并在 `shouldRejectRegressiveBackgroundSnapshot` 补齐无快照会话丢弃更高游标正文事件或已有消息轮次/ID 的回退保护，同时保留空 `live` 有界空页扫描推进 `serverCursor` 与 `truncatedReset` 语义。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史和已完成的末轮长回复按实测高度占位，滚动靠近后再挂载正文。已读轮次保留，滚到底部不再突然收起刚恢复的历史。原生尾页校验无变化时复用已展开的消息。
 - 原生长回复结束、服务端回传正式消息时，阅读位置跟随同一段正文。修复临时消息 ID 失效导致首次切回重新渲染全部历史的问题。
