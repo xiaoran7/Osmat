@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复远端会话历史刷新与后台预加载结算终态失败时未透传请求观测时间戳，导致网络耗时 `>= 1ms` 时 `bindingStateAtMs` 被响应到达时刻抬高并误拒同响应 `bindingUpdate`（控制权释放或同游标元数据更新）的问题：为 `HistorySource.onTurnFailed` 与 `settleHistoryFailure` 新增可选 `observedAtMs` 参数，在 `useAgentHubStore` 与 `agentHubPreload` 中透传请求发起时间戳，同时保留实时 SSE 默认 `Date.now()` 与 `#1937` 滞后控制权翻转围栏，并补充回归单元测试。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史和已完成的末轮长回复按实测高度占位，滚动靠近后再挂载正文。已读轮次保留，滚到底部不再突然收起刚恢复的历史。原生尾页校验无变化时复用已展开的消息。
 - 原生长回复结束、服务端回传正式消息时，阅读位置跟随同一段正文。修复临时消息 ID 失效导致首次切回重新渲染全部历史的问题。

@@ -197,8 +197,8 @@ export function useAgentHubStore(params: {
     endpointKey, authGuard: authGuardRef.current, rateLimit: rateLimitRef.current,
     onAuthError: pauseAuth, onRateLimited: recordRateLimit,
   }), [endpointKey, pauseAuth, recordRateLimit]);
-  const onTurnFailed = useCallback((failure: FailedRemoteTurn) => {
-    const now = Date.now();
+  const onTurnFailed = useCallback((failure: FailedRemoteTurn, observedAtMs?: number) => {
+    const now = observedAtMs ?? Date.now();
     setSessions(prev => {
       const next = settleFailedTurn(prev, failure, now);
       sessionsRef.current = next;
@@ -454,7 +454,7 @@ export function useAgentHubStore(params: {
         const adopted = resolvePreloadedAdoption({ cachedHit, currentSession: current,
           localDirect: runnersRef.current.some(runner => runner.id === target.runnerId && runner.localDirect) });
         if (adopted) {
-          settleHistoryFailure(historySource, target, adopted.events);
+          settleHistoryFailure(historySource, target, adopted.events, adopted.requestedAt);
           if (adopted.bindingUpdate) applyBindings([adopted.bindingUpdate], adopted.requestedAt);
           const nextEvents = stabilizeEvents(activeEventsRef.current, adopted.events);
           if (nextEvents !== activeEventsRef.current) commitActiveEvents(nextEvents, targetKey);
@@ -505,7 +505,7 @@ export function useAgentHubStore(params: {
       const { bindingUpdate, nextEvents: merged } = reconcileHistoryRefresh({
         result, cachedHit, liveEvents: activeEventsRef.current, previewEvents: peekRemoteSession(target)?.previewEvents, isBackground, currentSession: current, detailRequestedAt, runnerId: target.runnerId,
       });
-      settleHistoryFailure(historySource, target, result.events);
+      settleHistoryFailure(historySource, target, result.events, detailRequestedAt);
       if (bindingUpdate) applyBindings([bindingUpdate], detailRequestedAt);
       outcome = 'ready';
       if (detail?.commands) setActiveCommands(prev => stabilizeCommands(prev, nextCommands));
