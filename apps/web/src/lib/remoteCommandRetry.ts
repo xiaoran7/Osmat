@@ -80,8 +80,24 @@ const PRE_DELIVERY_5XX_CODES = new Set([
   'agenthub_not_configured',
   'daemon_starting',
   'host_queue_timeout',
+  'host_queue_full',
   'host_not_running',
+  'host_unreachable',
+  'runner_not_running',
+  'local_runner_unavailable',
 ]);
+
+export function isPreDelivery503(
+  status: number | undefined,
+  codes: readonly (string | null | undefined)[],
+  payload?: unknown,
+): boolean {
+  if (status !== 503) return false;
+  if (payload && typeof payload === 'object' && (payload as Record<string, unknown>).pre_delivery === true) {
+    return true;
+  }
+  return codes.some((code) => typeof code === 'string' && PRE_DELIVERY_5XX_CODES.has(code.trim().toLowerCase()));
+}
 export const UNKNOWN_OUTCOME_MESSAGE = '未收到工作站回执，请核对会话。重试将沿用原指令。';
 
 export function isBrowserOffline(): boolean {
@@ -144,8 +160,7 @@ export function classifyRemoteCommandResult<TData extends {
     };
   }
   if (!result.ok) {
-    const lowerCode = (result.errorCode ?? '').trim().toLowerCase();
-    if (result.status === 503 && PRE_DELIVERY_5XX_CODES.has(lowerCode)) {
+    if (isPreDelivery503(result.status, [result.errorCode], result.errorPayload)) {
       return { ...result, ok: false, outcome: 'not_delivered', clientCmdId };
     }
     if (result.status === 501) {

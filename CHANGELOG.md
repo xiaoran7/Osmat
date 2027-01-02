@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Remote v3 直接发送与队列写入对服务端 HTTP 503 `pre_delivery` 错误分类不一致的问题：在 `remoteCommandRetry.ts` 补齐全部 7 个服务端未送达本地错误码并导出共享守卫 `isPreDelivery503`，在 `classifyRemoteCommandResult` 与 `classifyRemoteQueueError`（含小写归一化）统一将携带 `pre_delivery: true` 或命中未送达白名单的 503 归类为 `not_delivered`（立即清理在途账本、恢复草稿并跳过无效对账请求，同时保持通用 503 与非 503 状态既有分类不变），并在 `formatRemoteQueueError` 补齐中英文工作站不可用、队列繁忙/超时与未配置提示。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。
