@@ -260,7 +260,7 @@ describe('Server ProductSettings FCM gating and post-delivery dedup', () => {
     expect(retryRes.skippedReason).toBeUndefined();
     expect(sendCalls).toBe(3);
 
-    // 3. cancel_approval deduplicates stably by approvalId (even when title/body/sessionId/runId differ), both concurrently and post-delivery
+    // 3. cancel_approval deduplicates stably by (sessionId, approvalId, turnId/runId) even when title/body differ, both concurrently and post-delivery
     const cancelStarted = armGate();
     const cp1 = fcm.sendNotification({
       type: 'cancel_approval',
@@ -274,8 +274,8 @@ describe('Server ProductSettings FCM gating and post-delivery dedup', () => {
     const cp2 = fcm.sendNotification({
       type: 'cancel_approval',
       approvalId: 'appr-stable-42',
-      sessionId: 'sess_b',
-      runId: 'run_b',
+      sessionId: 'sess_a',
+      runId: 'run_a',
       title: 'Title B',
       body: 'Body B',
     });
@@ -288,8 +288,7 @@ describe('Server ProductSettings FCM gating and post-delivery dedup', () => {
     const cr3 = await fcm.sendNotification({
       type: 'cancel_approval',
       approvalId: 'appr-stable-42',
-      sessionId: 'sess_c',
-      runId: 'run_c',
+      sessionId: 'sess_a',
       title: 'Title C',
       body: 'Body C',
     });

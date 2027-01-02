@@ -361,10 +361,30 @@ export function useAppNotifications(params: {
 
   // Global AgentHub Remote Approval OS Notifications
   const seenRemoteApprovalsRef = useRef<Set<string>>(new Set());
+  const relayedServerHubApprovalsRef = useRef<Map<string, { sessionId: string; approvalId: string; turnId?: string }>>(new Map());
   useEffect(() => {
     const activeIds = new Set(agentHub.allPendingApprovals.map(approvalKey));
     for (const id of Array.from(seenRemoteApprovalsRef.current)) {
       if (!activeIds.has(id)) seenRemoteApprovalsRef.current.delete(id);
+    }
+    const canRelayServerHubApprovalFcm =
+      store.connectionMode === 'server-hub' &&
+      notifications.fcmEnabled !== false &&
+      !notifications.agentHubFcmEnabled &&
+      !hasAndroidBridge;
+    for (const [id, relayed] of Array.from(relayedServerHubApprovalsRef.current.entries())) {
+      if (!activeIds.has(id)) {
+        relayedServerHubApprovalsRef.current.delete(id);
+        if (canRelayServerHubApprovalFcm) {
+          void sendFcmPushNotification({
+            type: 'cancel_approval',
+            sessionId: relayed.sessionId,
+            approvalId: relayed.approvalId,
+            ...(relayed.turnId ? { turnId: relayed.turnId } : {}),
+            suppressWhenPcActive: false,
+          });
+        }
+      }
     }
     if (!notifications.notifyApprovals) return;
     for (const app of agentHub.allPendingApprovals) {
@@ -373,9 +393,18 @@ export function useAppNotifications(params: {
       seenRemoteApprovalsRef.current.add(key);
       triggerTactileFeedback('warning');
       const sessionKey = `ah:${app.runnerId}::${app.hubSessionId}`;
+      const cleanApprovalId = app.approvalId?.trim() || '';
+      const cleanTurnId = app.turnId?.trim() || '';
       const approvalAlreadyHandled = isRemoteSessionAlreadyHandled(
         trackedWork.current.get(sessionKey)?.notifyOnFinish === true,
       );
+      if (canRelayServerHubApprovalFcm && notifications.enabled !== false && cleanApprovalId) {
+        relayedServerHubApprovalsRef.current.set(key, {
+          sessionId: sessionKey,
+          approvalId: cleanApprovalId,
+          ...(cleanTurnId ? { turnId: cleanTurnId } : {}),
+        });
+      }
       void dispatchOsmatNotification(
         locale === 'en'
           ? `Approval needed · ${app.toolName || 'Workstation'}`
@@ -391,6 +420,7 @@ export function useAppNotifications(params: {
           approvalId: app.approvalId,
           runnerId: app.runnerId,
           hubSessionId: app.hubSessionId,
+          ...(cleanTurnId ? { turnId: cleanTurnId } : {}),
         },
       );
     }
