@@ -683,7 +683,7 @@ export async function runAdaptiveAgentLoop(options: LiveAgentLoopOptions): Promi
             ? (c, opts) => options.extraToolExecutor!({ ...c, name: originalExtraName }, opts)
             : options.extraToolExecutor;
           extraHandled = (await executeExtraToolSafely({
-            call, executor, signal, readTokensByPath, lastKnownContentByPath,
+            call, executor, signal, readTokensByPath, lastKnownContentByPath, extraToolAliases,
             allowFallthrough: hasCatchAllExtraExecutor && !extraToolNames.has(call.name) && toolSchemaMap.has(call.name),
             emitToolExchange: (c, st, msg, isErr) => emitToolExchange(c, st, msg, isErr),
             emitToolEnd: (c, st, isErr, msg) => emitToolEnd(turn, c, st, isErr, msg, toolStartMs),

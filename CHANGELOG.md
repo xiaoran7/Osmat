@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复只读扩展工具（如 `bg_process(list/logs)`、`local_mcp(list_tools)`、`dovet_inbox`）在 `executeExtraToolSafely` 结束时无条件清空 `readTokensByPath` 与 `lastKnownContentByPath` 的问题：在 `finally` 中复用 `isReadonlyToolCall(params.call, params.extraToolAliases)` 守卫并由 `runAdaptiveAgentLoop` 透传 `extraToolAliases`，消除 `omo-guarded` 下后续 `edit_file` 的误报 `[GUARD:read-before-write-lock]` 拦截及 `pi-sovereign` 下冗余 `forCheckpoint` 磁盘重读，同时保持未知、写入型及 `extra__*` 别名扩展工具的 fail-closed 失效行为。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。

@@ -459,6 +459,7 @@ export async function executeExtraToolSafely(params: {
   signal?: AbortSignal;
   readTokensByPath?: Map<string, string>;
   lastKnownContentByPath?: Map<string, string>;
+  extraToolAliases?: ReadonlyMap<string, string>;
   emitToolExchange: (call: WireToolCall, status: 'completed' | 'failed', content: string, isError: boolean) => void;
   emitToolEnd: (call: WireToolCall, status: 'completed' | 'failed', isError: boolean, content: string) => void;
 }): Promise<'handled' | 'failed' | 'fallthrough'> {
@@ -485,7 +486,7 @@ export async function executeExtraToolSafely(params: {
     params.emitToolEnd(params.call, 'failed', true, errText);
     return 'failed';
   } finally {
-    if (!fellThrough) {
+    if (!fellThrough && !isReadonlyToolCall(params.call, params.extraToolAliases)) {
       params.lastKnownContentByPath?.clear();
       params.readTokensByPath?.clear();
     }
