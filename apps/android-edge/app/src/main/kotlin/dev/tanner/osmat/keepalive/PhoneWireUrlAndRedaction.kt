@@ -42,7 +42,8 @@ internal object PhoneWireUrlAndRedaction {
         Regex("(?:/v1beta)?/models/[^/]+:(?:streamGenerateContent|generateContent)$", RegexOption.IGNORE_CASE)
     private val CLEAN_BASE_V1BETA_REGEX = Regex("/v1beta(?:/models)?$", RegexOption.IGNORE_CASE)
     private val CLEAN_BASE_V1_REGEX = Regex("/v1(?:/(?:models|chat/completions|responses|messages))?$", RegexOption.IGNORE_CASE)
-    private val CLEAN_BASE_ENDPOINT_SUFFIX_REGEX = Regex("/(?:chat/completions|responses|messages)$", RegexOption.IGNORE_CASE)
+    private val CLEAN_BASE_ENDPOINT_SUFFIX_REGEX = Regex("/(?:models|chat/completions|responses|messages)$", RegexOption.IGNORE_CASE)
+    private val VERSIONED_NON_V1_BASE_REGEX = Regex("[^/]/v(?:[2-9]|[1-9]\\d+)$", RegexOption.IGNORE_CASE)
     private val GEMINI_NAME_PREFIX = Regex("^(?:(?:google|gemini)/)?(?:models/)?", RegexOption.IGNORE_CASE)
 
     private fun stripQueryFragmentAndTrailingSlashes(rawBaseUrl: String): String =
@@ -75,7 +76,14 @@ internal object PhoneWireUrlAndRedaction {
         if (protocol == PhoneDirectWireClient.WireProtocol.CHAT_COMPLETIONS && bareOpenAiBase) {
             return "$trimmedBase/chat/completions"
         }
-        if (protocol != PhoneDirectWireClient.WireProtocol.GEMINI) return trimmedBase + protocol.endpointPath
+        if (protocol != PhoneDirectWireClient.WireProtocol.GEMINI) {
+            val endpointPath = if (VERSIONED_NON_V1_BASE_REGEX.containsMatchIn(trimmedBase)) {
+                protocol.endpointPath.removePrefix("/v1")
+            } else {
+                protocol.endpointPath
+            }
+            return trimmedBase + endpointPath
+        }
         // Keep gateway routes intact, including the first path segment.
         val name = modelId.trim().replaceFirst(GEMINI_NAME_PREFIX, "")
         val encodedModel = URLEncoder.encode(name, "UTF-8").replace("+", "%20")
