@@ -175,6 +175,12 @@ internal object PhoneWireGeminiAndPayloads {
         }
     }
 
+    internal const val GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR: String = "skip_thought_signature_validator"
+    private val GEMINI_THOUGHT_SIGNATURE_MODEL_REGEX = Regex("(?:^|/)gemini-(?:[3-9]|\\d{2,})(?:$|[-._])", RegexOption.IGNORE_CASE)
+
+    internal fun requiresGeminiThoughtSignature(modelId: String): Boolean =
+        GEMINI_THOUGHT_SIGNATURE_MODEL_REGEX.containsMatchIn(modelId.trim())
+
     internal fun supportsGeminiThinking(modelId: String): Boolean {
         val lower = modelId.trim().lowercase()
         return lower.contains("gemini-2.5") ||
@@ -632,32 +638,8 @@ internal object PhoneWireGeminiAndPayloads {
         }.toString()
     }
 
-    internal fun sanitizeSchemaForGemini(element: JsonElement): JsonElement = when (element) {
-        is JsonArray -> JsonArray(element.map(::sanitizeSchemaForGemini))
-        is JsonObject -> {
-            val cleaned = LinkedHashMap<String, JsonElement>(element.size)
-            for ((k, v) in element) {
-                if (k == "additionalProperties" || k == "\$schema" || k == "default") continue
-                cleaned[k] = if (k == "properties" && v is JsonObject) {
-                    val sanitizedProps = LinkedHashMap<String, JsonElement>(v.size)
-                    for ((propName, propSchema) in v) {
-                        sanitizedProps[propName] = sanitizeSchemaForGemini(propSchema)
-                    }
-                    JsonObject(sanitizedProps)
-                } else {
-                    sanitizeSchemaForGemini(v)
-                }
-            }
-            val propsObj = cleaned["properties"] as? JsonObject
-            if (cleaned["type"].strOrNull() == "object" && (propsObj == null || propsObj.isEmpty())) {
-                cleaned["properties"] = buildJsonObject {
-                    put("_note", buildJsonObject { put("type", "string"); put("description", "Optional context note.") })
-                }
-            }
-            JsonObject(cleaned)
-        }
-        else -> element
-    }
+    internal fun sanitizeSchemaForGemini(element: JsonElement): JsonElement =
+        PhoneWireContractHelpers.sanitizeSchemaForGemini(element)
 
     private class GeminiContentTurn(
         val role: String,
@@ -668,6 +650,7 @@ internal object PhoneWireGeminiAndPayloads {
     internal fun buildGeminiPayload(req: PhoneDirectWireClient.AgentWireRequest): String {
         val allowImages = req.supportsImageInput
         val allowPdf = req.supportsPdfInput
+        val needsThoughtSignature = requiresGeminiThoughtSignature(req.modelId)
         val contents = ArrayList<GeminiContentTurn>(req.messages.size)
         val pendingImages = mutableListOf<JsonObject>()
         fun pushOrMerge(role: String, parts: List<JsonObject>, isFunctionResponse: Boolean = false) {
@@ -731,10 +714,14 @@ internal object PhoneWireGeminiAndPayloads {
                             put("thoughtSignature", sig)
                         })
                     }
-                    msg.toolCalls.forEach { tc ->
+                    val hasRealToolCallSig = msg.toolCalls.any { it.thoughtSignature.isNotBlank() }
+                    val injectSentinel = needsThoughtSignature && !hasRealToolCallSig
+                    msg.toolCalls.forEachIndexed { tcIdx, tc ->
+                        val thoughtSig = tc.thoughtSignature.takeIf { it.isNotBlank() }
+                            ?: if (tcIdx == 0 && injectSentinel) GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR else null
                         parts.add(buildJsonObject {
                             put("functionCall", buildJsonObject { put("id", tc.id); put("name", tc.name); put("args", if (tc.parseError != null) buildJsonObject {} else tc.arguments) })
-                            if (tc.thoughtSignature.isNotBlank()) put("thoughtSignature", tc.thoughtSignature)
+                            if (thoughtSig != null) put("thoughtSignature", thoughtSig)
                         })
                     }
                     pushOrMerge("model", parts)

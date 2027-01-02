@@ -27,6 +27,14 @@ import {
  * @author Tanner
  */
 
+export const GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR = 'skip_thought_signature_validator';
+
+const GEMINI_THOUGHT_SIGNATURE_MODEL_RE = /(?:^|\/)gemini-(?:[3-9]|\d{2,})(?:$|[-._])/i;
+
+export function requiresGeminiThoughtSignature(modelId: string): boolean {
+  return GEMINI_THOUGHT_SIGNATURE_MODEL_RE.test(modelId.trim());
+}
+
 let globalGeminiCallSeq = 0;
 
 export function resolveGeminiStreamUrl(endpointBase: string, modelId: string): string {
@@ -341,6 +349,7 @@ function toGeminiFunctionDeclarations(tools: WireToolSchema[]): Array<Record<str
 export function buildGeminiGenerateContentBody(request: WireTurnRequest): Record<string, unknown> {
   const allowImages = modelSupportsImageInput(request.model);
   const allowPdf = modelSupportsPdfInput(request.model);
+  const needsThoughtSignature = requiresGeminiThoughtSignature(request.model.id);
   const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>>; isFunctionResponse?: boolean }> = [];
   const pushOrMerge = (role: 'user' | 'model', parts: Array<Record<string, unknown>>, isFunctionResponse = false): void => {
     if (parts.length === 0) return;
@@ -402,14 +411,26 @@ export function buildGeminiGenerateContentBody(request: WireTurnRequest): Record
       for (const sig of trailingTextSigs) {
         parts.push({ text: '', thoughtSignature: sig });
       }
-      for (const tc of msg.toolCalls ?? []) {
+      const toolCalls = msg.toolCalls ?? [];
+      const hasRealToolCallSig = toolCalls.some(
+        (tc) => typeof tc.thoughtSignature === 'string' && tc.thoughtSignature.trim().length > 0,
+      );
+      const injectSentinel = needsThoughtSignature && !hasRealToolCallSig;
+      for (let tcIdx = 0; tcIdx < toolCalls.length; tcIdx += 1) {
+        const tc = toolCalls[tcIdx]!;
+        const existingSig =
+          typeof tc.thoughtSignature === 'string' && tc.thoughtSignature.trim().length > 0
+            ? tc.thoughtSignature
+            : undefined;
+        const thoughtSignature =
+          existingSig ?? (tcIdx === 0 && injectSentinel ? GEMINI_SKIP_THOUGHT_SIGNATURE_VALIDATOR : undefined);
         parts.push({
           functionCall: {
             ...(tc.id ? { id: tc.id } : {}),
             name: tc.name,
             args: tc.parseError ? {} : (tc.input ?? {}),
           },
-          ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
+          ...(thoughtSignature ? { thoughtSignature } : {}),
         });
       }
       pushOrMerge('model', parts, false);
