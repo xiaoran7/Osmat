@@ -124,41 +124,59 @@ export function isIndeterminateRemoteQueueError(code?: string): boolean {
 
 export function formatRemoteQueueError(code: string, isEn = false): string {
   const normalized = (code || '').trim();
-  if (normalized === 'payload_too_large' || normalized === 'HTTP_413') {
+  const lower = normalized.toLowerCase();
+  if (lower === 'payload_too_large' || lower === 'http_413') {
     return isEn
       ? 'Attachments exceed size limit. Remove some files and retry.'
       : '附件总量过大，请移除部分附件后重试';
   }
-  if (normalized === 'queue_full') {
+  if (lower === 'queue_full') {
     return isEn ? 'Queue is full. Handle pending items first.' : '队列已满，请先处理排队消息';
   }
-  if (normalized === 'queue_conflict') {
+  if (lower === 'queue_conflict') {
     return isEn ? 'Queue changed. Refresh and retry.' : '队列已变化，请刷新后重试';
   }
-  if (normalized === 'authentication_required' || normalized === 'HTTP_401' || normalized === 'HTTP_403') {
+  if (lower === 'authentication_required' || lower === 'http_401' || lower === 'http_403') {
     return isEn ? 'Current account cannot manage this queue.' : '当前账号无权管理此队列';
   }
-  if (normalized === 'runner_offline' || normalized === 'network_offline' || normalized === 'HTTP_503') {
+  if (lower === 'daemon_starting') {
+    return isEn ? 'Workstation service is starting. Retry in a moment.' : '工作站服务正在启动，请稍后重试';
+  }
+  if (lower === 'host_queue_full' || lower === 'host_queue_timeout') {
+    return isEn ? 'Workstation queue is busy or timed out. Retry in a moment.' : '工作站指令队列繁忙或等待超时，请稍后重试';
+  }
+  if (
+    lower === 'host_not_running' ||
+    lower === 'host_unreachable' ||
+    lower === 'runner_not_running' ||
+    lower === 'local_runner_unavailable'
+  ) {
+    return isEn ? 'Workstation unavailable. Check that the runner is running and retry.' : '工作站不可用，请确认工作站运行后重试';
+  }
+  if (lower === 'agenthub_not_configured') {
+    return isEn ? 'Remote gateway is not configured. Check settings and retry.' : '远程工作站网关未配置，请先完成配置后重试';
+  }
+  if (lower === 'runner_offline' || lower === 'network_offline' || lower === 'http_503') {
     return isEn ? 'Workstation offline. Retry once reconnected.' : '工作站离线，恢复连接后可重试';
   }
-  if (normalized === 'desktop_active' || normalized === 'desktop_occupied') {
+  if (lower === 'desktop_active' || lower === 'desktop_occupied') {
     return isEn ? 'Active on desktop. Release it there and retry.' : '桌面端正在占用此会话，释放后可重试';
   }
-  if (normalized === 'host_generation_mismatch' || normalized === 'stale_host_generation') {
+  if (lower === 'host_generation_mismatch' || lower === 'stale_host_generation') {
     return isEn ? 'Workstation restarted. Retry sending.' : '工作站刚刚重启，请重试';
   }
-  if (normalized === 'turn_changed') {
+  if (lower === 'turn_changed') {
     return isEn ? 'Previous turn ended. Retry sending.' : '原任务已结束，可直接重试发送';
   }
   if (
-    normalized === 'session_not_found' ||
-    normalized === 'claude_session_not_found' ||
-    normalized === 'acp_session_not_found' ||
-    normalized === 'antigravity_session_not_found'
+    lower === 'session_not_found' ||
+    lower === 'claude_session_not_found' ||
+    lower === 'acp_session_not_found' ||
+    lower === 'antigravity_session_not_found'
   ) {
     return isEn ? 'Remote session not found or closed.' : '远端会话不存在或已关闭';
   }
-  if (normalized === 'command_rejected' || normalized === 'invalid_request' || normalized === 'invalid_field') {
+  if (lower === 'command_rejected' || lower === 'invalid_request' || lower === 'invalid_field') {
     return isEn ? 'Workstation rejected this prompt. Edit and retry.' : '工作站拒绝了该指令，请编辑后重试';
   }
   if (isIndeterminateRemoteQueueError(normalized)) {
