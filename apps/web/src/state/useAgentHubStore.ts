@@ -747,13 +747,13 @@ export function useAgentHubStore(params: {
 
   const allPendingApprovals = useVisibleApprovals(useMemo(
     () => mergeGlobalPendingApprovals(globalApprovals, activeTarget, activeFolded.pendingApprovals, sessionTitleMap,
-      historyVisible ? activeCommands : [], hydratedSessions),
-    [activeFolded.pendingApprovals, activeTarget, globalApprovals, sessionTitleMap, historyVisible, activeCommands, hydratedSessions],
+      historyVisible ? activeCommands : [], hydratedSessions, runners),
+    [activeFolded.pendingApprovals, activeTarget, globalApprovals, sessionTitleMap, historyVisible, activeCommands, hydratedSessions, runners],
   ));
   const allPendingQuestions = useMemo(
     () => mergeGlobalPendingQuestions(globalQuestions, activeTarget, activeFolded.pendingQuestions, sessionTitleMap,
-      historyVisible ? activeCommands : [], hydratedSessions),
-    [activeFolded.pendingQuestions, activeTarget, globalQuestions, sessionTitleMap, historyVisible, activeCommands, hydratedSessions],
+      historyVisible ? activeCommands : [], hydratedSessions, runners),
+    [activeFolded.pendingQuestions, activeTarget, globalQuestions, sessionTitleMap, historyVisible, activeCommands, hydratedSessions, runners],
   );
   const pendingCountForSession = useStablePendingCount(allPendingApprovals, allPendingQuestions);
   const gatewayPhase = useMemo(

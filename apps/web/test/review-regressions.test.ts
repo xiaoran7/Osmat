@@ -766,6 +766,7 @@ describe('@osmat/web code-review regressions', () => {
     expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [{ ...liveSess, executionState: 'completed' }])).toHaveLength(0);
     expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [{ ...liveSess, currentTurnId: 'tC', executionState: 'running' }])).toHaveLength(0);
     expect(mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [{ ...liveSess, hostGeneration: 'g2' }])).toHaveLength(0);
+    expect([mergeGlobalPendingQuestions(questions, { runnerId: 'r1', hubSessionId: 'hub-B' }, [qB], new Map(), [], [liveSess], [slimNewGen]).length, mergeGlobalPendingApprovals(approvals, { runnerId: 'r1', hubSessionId: 'hub-B' }, [], new Map(), [], [liveSess], [slimNewGen]).length]).toEqual([0, 0]);
   });
 
   it('hardens Git diff client errors/aborts, parses tracked binary patches, and propagates workspace truncation', async () => {
