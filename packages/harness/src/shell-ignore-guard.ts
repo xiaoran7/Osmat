@@ -13,7 +13,7 @@ import {
   createCwdTracker,
   type ShellCwdTracker,
 } from './collab-shell-cwd.js';
-import { collectPositionalArgs, resolveCopyMoveTargets } from './collab-shell-targets.js';
+import { collectPositionalArgs, hasInstallDirectoryFlag, resolveCopyMoveTargets } from './collab-shell-targets.js';
 import {
   foldCwdTargets,
   joinRelativePrefix,
@@ -536,7 +536,11 @@ function extractCommandTargets(
 
   if (cmd === 'cp' || cmd === 'mv' || cmd === 'ln' || cmd === 'install') {
     const valueFlags = cmd === 'cp' ? CP_VALUE_FLAGS : cmd === 'install' ? INSTALL_VALUE_FLAGS : MV_LN_VALUE_FLAGS;
-    const { pos, targetDir, flags } = collectPositionalArgs(args, valueFlags);
+    const { pos, targetDir, flags } = collectPositionalArgs(args, valueFlags, { parseTargetDir: true });
+    if (cmd === 'install' && hasInstallDirectoryFlag(flags)) {
+      for (const d of pos) pushToken(out, d, cwd, 'write', cmd);
+      return;
+    }
     const sources = targetDir ? pos : pos.slice(0, -1);
     const srcKind: ShellIgnoreTargetKind = cmd === 'mv' ? 'write' : 'read';
     for (const s of sources) pushToken(out, s, cwd, srcKind, cmd);

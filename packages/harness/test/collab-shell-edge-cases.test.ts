@@ -732,4 +732,45 @@ describe('collab shell & git guard edge cases (eval, heredoc, case in command su
       expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `safe: ${cmd}`).toBe(false);
     }
   });
+
+  it('blocks attached, clustered, and abbreviated target-directory and install -d flags without breaking negative controls', () => {
+    const allowedScope = { allowGlobs: ['allowed/**'], allowHotspots: false };
+
+    for (const cmd of [
+      'cp -tprotected allowed/a.txt allowed/b.txt',
+      'cp --target-dir=protected allowed/a.txt allowed/b.txt',
+      'cp --target-dir protected allowed/a.txt allowed/b.txt',
+      'cp --target=protected allowed/a.txt allowed/b.txt',
+      'mv -ftprotected allowed/a.txt allowed/b.txt',
+      'mv -ft protected allowed/a.txt allowed/b.txt',
+      'ln -sftprotected allowed/a.txt allowed/b.txt',
+      'install -dm755 protected/sub allowed/sub',
+      'install -dv protected/sub allowed/sub',
+      'install --dir protected/sub allowed/sub',
+      'cp -t$DIR allowed/a.txt',
+      'cp -t* allowed/a.txt',
+      'cp --target-dir=$DIR allowed/a.txt',
+      'cp --target-dir=* allowed/a.txt',
+    ]) {
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', allowedScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    // Negative controls: non-target -t on touch, value flags whose attached values contain t/d, and in-scope targets
+    for (const cmd of [
+      'touch -t 202601010000 allowed/a.txt',
+      'cp -Stfoo allowed/a.txt allowed/b.txt',
+      'mv -Stfoo allowed/a.txt allowed/b.txt',
+      'install -m755d allowed/a.txt allowed/b.txt',
+      'install -Stfoo allowed/a.txt allowed/b.txt',
+      'cp -tallowed allowed/a.txt',
+      'cp --target-dir=allowed allowed/a.txt',
+      'cp -fT allowed/a.txt allowed/b.txt',
+      'cp --no-target-dir allowed/a.txt allowed/b.txt',
+      'install -dm755 allowed/sub1 allowed/sub2',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', allowedScope).blocked, `control: ${cmd}`).toBe(false);
+    }
+  });
 });
