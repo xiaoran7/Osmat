@@ -31,6 +31,7 @@ export interface RunnerHelloHydrationDeps {
   runnersRef: MutableRefObject<RemoteRunnerInfo[]>;
   sessionsRef: MutableRefObject<RemoteSessionInfo[]>;
   globalCursorRef: MutableRefObject<number>;
+  authoritativeCursorsRef?: MutableRefObject<Map<string, number>>;
   fromCacheRef: MutableRefObject<boolean>;
   shouldSkipRemote: () => boolean;
   onAuthError?: (status: 401 | 403) => void;
@@ -66,7 +67,7 @@ export function hydrateRunnersHello(
 ): void {
   const {
     helloEpochRef, helloTrackerRef, timersRef, runnersRef, sessionsRef,
-    globalCursorRef, fromCacheRef, shouldSkipRemote, onAuthError, onRateLimited, onHeaderlessRateLimited,
+    globalCursorRef, authoritativeCursorsRef, fromCacheRef, shouldSkipRemote, onAuthError, onRateLimited, onHeaderlessRateLimited,
     setRunners, setGlobalApprovals, setGlobalQuestions, writeCache,
   } = deps;
   if (!localOnly && shouldSkipRemote()) return;
@@ -115,11 +116,25 @@ export function hydrateRunnersHello(
         });
       }
       if (runner) {
+        const prevGen = current.hostGeneration ?? expectedGen;
         const helloOpts = {
           stale: helloStartCursor < globalCursorRef.current,
           helloStartCursor,
-          prevGenById: new Map([[id, current.hostGeneration ?? expectedGen]]),
+          prevGenById: new Map([[id, prevGen]]),
         };
+        const genChanged = Boolean(prevGen && runner.hostGeneration && prevGen !== runner.hostGeneration);
+        if (genChanged) {
+          authoritativeCursorsRef?.current.delete(id);
+        } else if (
+          authoritativeCursorsRef &&
+          !helloOpts.stale &&
+          Number.isFinite(helloStartCursor) &&
+          helloStartCursor > 0 &&
+          runner.hasFullDiscovery !== false
+        ) {
+          const prevCursor = authoritativeCursorsRef.current.get(id) ?? 0;
+          authoritativeCursorsRef.current.set(id, Math.max(prevCursor, helloStartCursor));
+        }
         setGlobalApprovals((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
           (fresh.pendingApprovals ?? []).map((app) => [interventionKey(fresh.id, app.hubSessionId, app.approvalId), { ...app, runnerId: fresh.id }]), helloOpts));
         setGlobalQuestions((prev) => reconcileRunnerInterventions(prev, updatedById, (fresh) =>
