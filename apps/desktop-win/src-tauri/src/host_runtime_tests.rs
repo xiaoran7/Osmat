@@ -444,6 +444,45 @@ fn apply_hub_runner_supervision_env_sets_host_supervision_unconditionally() {
 }
 
 #[test]
+fn apply_local_hub_bind_env_pins_loopback_host_and_port() {
+    use std::collections::HashMap;
+    use std::ffi::{OsStr, OsString};
+
+    let mut cmd_default = Command::new("node.exe");
+    apply_local_hub_bind_env(&mut cmd_default);
+    let envs_default: HashMap<OsString, Option<OsString>> = cmd_default
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(|val| val.to_os_string())))
+        .collect();
+    assert_eq!(
+        envs_default.get(OsStr::new("HOST")),
+        Some(&Some(OsString::from("127.0.0.1")))
+    );
+    assert_eq!(
+        envs_default.get(OsStr::new("PORT")),
+        Some(&Some(OsString::from("4390")))
+    );
+
+    for (host, port) in [("0.0.0.0", "3999"), ("::1", "3999")] {
+        let mut cmd = Command::new("node.exe");
+        cmd.env("HOST", host).env("PORT", port);
+        apply_local_hub_bind_env(&mut cmd);
+        let envs: HashMap<OsString, Option<OsString>> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|val| val.to_os_string())))
+            .collect();
+        assert_eq!(
+            envs.get(OsStr::new("HOST")),
+            Some(&Some(OsString::from("127.0.0.1")))
+        );
+        assert_eq!(
+            envs.get(OsStr::new("PORT")),
+            Some(&Some(OsString::from("4390")))
+        );
+    }
+}
+
+#[test]
 fn graceful_hub_exit_wait_matches_bounded_teardown_window() {
     assert_eq!(GRACEFUL_HUB_EXIT_WAIT_MS, 2_500);
     assert_eq!(GRACEFUL_HUB_EXIT_POLL_MS, 25);
