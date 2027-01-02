@@ -18,6 +18,7 @@ use crate::node_probe::parse_node_version_supports_use_env_proxy;
 use crate::node_probe::{node_supports_use_env_proxy, probe_where_node};
 pub(crate) use crate::single_instance::generate_csprng_hex_token;
 
+const LOCAL_HUB_HOST: &str = "127.0.0.1";
 const LOCAL_HUB_PORT: u16 = 4390;
 const GRACEFUL_HUB_EXIT_WAIT_MS: u64 = 2_500;
 const GRACEFUL_HUB_EXIT_POLL_MS: u64 = 25;
@@ -624,6 +625,7 @@ pub(crate) fn ensure_local_hub_online_for_watchdog() -> LocalHubBootStatus {
             cmd.env("OSMAT_WIN_DRIVER_BIN", drv);
         }
         apply_hub_runner_supervision_env(&mut cmd, runner_sidecar_bin.as_deref());
+        apply_local_hub_bind_env(&mut cmd);
 
         let child = match cage.spawn_command(&mut cmd) {
             Ok(c) => c,
@@ -743,6 +745,11 @@ pub(crate) fn apply_hub_runner_supervision_env(
         cmd.env("OSMAT_RUNNER_BIN", bin);
         cmd.env("OSMAT_AGENTHUB_RUNNER_BIN", bin);
     }
+}
+
+pub(crate) fn apply_local_hub_bind_env(cmd: &mut Command) {
+    cmd.env("HOST", LOCAL_HUB_HOST);
+    cmd.env("PORT", LOCAL_HUB_PORT.to_string());
 }
 
 pub fn cached_verify_floor_job() -> FloorJobVerificationResult {
