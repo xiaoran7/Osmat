@@ -136,14 +136,24 @@ export function PlatformNotificationsPanel({
           icon={<IconBell size={15} />}
           title={isEn ? 'Notify on Pending Approvals' : '等待审批时提醒'}
           checked={prefs.notifications.notifyApprovals}
-          onChange={(next) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, notifyApprovals: next } }))}
+          onChange={(next) => {
+            updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, notifyApprovals: next } }));
+            if (store.connectionMode === 'server-hub') {
+              void store.updateSettings({ notifyApprovals: next });
+            }
+          }}
         />
         <SettingsDivider />
         <SettingsSwitchRow
           icon={<IconBell size={15} />}
           title={isEn ? 'Notify on Task Completion' : '任务回复完成时提醒'}
           checked={prefs.notifications.notifyReplies}
-          onChange={(next) => updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, notifyReplies: next } }))}
+          onChange={(next) => {
+            updateUiPrefs((p) => ({ ...p, notifications: { ...p.notifications, notifyReplies: next } }));
+            if (store.connectionMode === 'server-hub') {
+              void store.updateSettings({ notifyReplies: next });
+            }
+          }}
         />
       </SettingsSection>
     </div>

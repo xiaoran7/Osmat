@@ -58,6 +58,9 @@ export interface ProductSettings {
   smartPcActiveMute: boolean;
   fcmEnabled: boolean;
   notificationsEnabled: boolean;
+  notifyReplies: boolean;
+  notifyErrors: boolean;
+  notifyApprovals: boolean;
   autoApprove?: AutoApproveSettings;
   sessionGroups?: SessionGroup[];
   promptSnippets?: PromptSnippet[];
@@ -180,6 +183,17 @@ export function parseWebSearchSettingsPatch(params: {
   };
 }
 
+export function parseNotificationSettingsPatch(body: Record<string, unknown>): Partial<ProductSettings> {
+  return {
+    ...(typeof body.smartPcActiveMute === 'boolean' ? { smartPcActiveMute: body.smartPcActiveMute } : {}),
+    ...(typeof body.fcmEnabled === 'boolean' ? { fcmEnabled: body.fcmEnabled } : {}),
+    ...(typeof body.notificationsEnabled === 'boolean' ? { notificationsEnabled: body.notificationsEnabled } : {}),
+    ...(typeof body.notifyReplies === 'boolean' ? { notifyReplies: body.notifyReplies } : {}),
+    ...(typeof body.notifyErrors === 'boolean' ? { notifyErrors: body.notifyErrors } : {}),
+    ...(typeof body.notifyApprovals === 'boolean' ? { notifyApprovals: body.notifyApprovals } : {}),
+  };
+}
+
 export function normalizeProductSettings(base: ProductSettings, patch: Partial<ProductSettings>): ProductSettings {
   const mode = patch.defaultHarnessMode && VALID_MODES.has(patch.defaultHarnessMode) ? patch.defaultHarnessMode : base.defaultHarnessMode;
   const plane = patch.defaultExecutionPlane && VALID_PLANES.has(patch.defaultExecutionPlane) ? patch.defaultExecutionPlane : base.defaultExecutionPlane;
@@ -212,6 +226,9 @@ export function normalizeProductSettings(base: ProductSettings, patch: Partial<P
     smartPcActiveMute: typeof patch.smartPcActiveMute === 'boolean' ? patch.smartPcActiveMute : base.smartPcActiveMute,
     fcmEnabled: typeof patch.fcmEnabled === 'boolean' ? patch.fcmEnabled : base.fcmEnabled,
     notificationsEnabled: typeof patch.notificationsEnabled === 'boolean' ? patch.notificationsEnabled : base.notificationsEnabled,
+    notifyReplies: typeof patch.notifyReplies === 'boolean' ? patch.notifyReplies : (typeof base.notifyReplies === 'boolean' ? base.notifyReplies : true),
+    notifyErrors: typeof patch.notifyErrors === 'boolean' ? patch.notifyErrors : (typeof base.notifyErrors === 'boolean' ? base.notifyErrors : true),
+    notifyApprovals: typeof patch.notifyApprovals === 'boolean' ? patch.notifyApprovals : (typeof base.notifyApprovals === 'boolean' ? base.notifyApprovals : true),
     autoApprove: normalizeAutoApproveSettings(patch.autoApprove, normalizeAutoApproveSettings(base.autoApprove)),
     sessionGroups: normalizeSessionGroups(patch.sessionGroups ?? base.sessionGroups),
     promptSnippets: normalizePromptSnippets(patch.promptSnippets ?? base.promptSnippets),
@@ -252,6 +269,9 @@ export function buildDefaultProductSettings(magpieUrl?: string, seedMagpieUrlDef
       smartPcActiveMute: true,
       fcmEnabled: true,
       notificationsEnabled: true,
+      notifyReplies: true,
+      notifyErrors: true,
+      notifyApprovals: true,
       autoApprove: { ...DEFAULT_AUTO_APPROVE_SETTINGS },
       sessionGroups: [],
       promptSnippets: [],
@@ -275,6 +295,9 @@ export function toPublicProductSettings(settings: ProductSettings): PublicProduc
   });
   return {
     ...rest,
+    notifyReplies: settings.notifyReplies !== false,
+    notifyErrors: settings.notifyErrors !== false,
+    notifyApprovals: settings.notifyApprovals !== false,
     autoApprove: normalizeAutoApproveSettings(settings.autoApprove),
     sessionGroups: normalizeSessionGroups(settings.sessionGroups),
     promptSnippets: normalizePromptSnippets(settings.promptSnippets),

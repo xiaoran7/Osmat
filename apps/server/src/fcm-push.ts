@@ -695,9 +695,21 @@ export class FcmPushService {
   }
 }
 
-export function isServerFcmPushEnabled(settings: {
-  notificationsEnabled?: boolean;
-  fcmEnabled?: boolean;
-}): boolean {
-  return settings.notificationsEnabled !== false && settings.fcmEnabled !== false;
+export type FcmPushCategory = 'reply' | 'error' | 'approval';
+
+export function isServerFcmPushEnabled(
+  settings: {
+    notificationsEnabled?: boolean;
+    fcmEnabled?: boolean;
+    notifyReplies?: boolean;
+    notifyErrors?: boolean;
+    notifyApprovals?: boolean;
+  },
+  category?: FcmPushCategory,
+): boolean {
+  if (settings.notificationsEnabled === false || settings.fcmEnabled === false) return false;
+  if (category === 'reply') return settings.notifyReplies !== false;
+  if (category === 'error') return settings.notifyErrors !== false;
+  if (category === 'approval') return settings.notifyApprovals !== false;
+  return true;
 }

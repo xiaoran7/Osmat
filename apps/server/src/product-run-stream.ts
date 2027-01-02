@@ -86,7 +86,7 @@ export function dispatchRunOutcomeFcmPush(
 ): void {
   if (params.aborted || !options.fcmPush) return;
   const settings = options.productStore.getSettings();
-  if (!isServerFcmPushEnabled(settings)) return;
+  if (!isServerFcmPushEnabled(settings, params.kind)) return;
   const suppressWhenPcActive = settings.smartPcActiveMute !== false;
   if (params.kind === 'reply') {
     const lastAssistant = [...params.deltaEntries]
@@ -426,7 +426,7 @@ export function createDetachedRunEventSink(params: {
         });
 
         const approvalSettings = productStore.getSettings();
-        if (options.fcmPush && isServerFcmPushEnabled(approvalSettings)) {
+        if (options.fcmPush && isServerFcmPushEnabled(approvalSettings, 'approval')) {
           void options.fcmPush
             .sendNotification({
               title: `等待确认：${req.toolName}`,
