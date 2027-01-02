@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复本地直连 Codex 会话在收到 `409 session_not_bound` 后因 `osmat_local=live` 快照携带 `gateway_pending: true` 而无法自动接管恢复的问题：`readIdleCodex` 在 `localDirect` 为真且 `runner.hasFullDiscovery` 为真时允许 `snapshot.gateway.state === 'pending'` 进入未绑定候选恢复，对网关不可用、部分发现、活跃桌面占用、同线程兄弟绑定与云端 `gateway_pending` 仍保持 fail-closed，并补充行为回归单元测试。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史和已完成的末轮长回复按实测高度占位，滚动靠近后再挂载正文。已读轮次保留，滚到底部不再突然收起刚恢复的历史。原生尾页校验无变化时复用已展开的消息。
 - 原生长回复结束、服务端回传正式消息时，阅读位置跟随同一段正文。修复临时消息 ID 失效导致首次切回重新渲染全部历史的问题。
