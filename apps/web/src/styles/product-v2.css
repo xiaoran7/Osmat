@@ -507,7 +507,7 @@ mark.chat-find-mark.is-active { background: #a84b00; color: #ffffff; box-shadow:
   .cmdk-item { min-height: 46px; border-radius: 12px; font-size: 15px; }
   .cmdk-item .pill { border: 0; background: transparent; color: var(--remote-secondary); font-size: 12px; }
   .cmdk-item:active { background: var(--remote-hover); }
-  dialog.v2-dialog.cmdk-dialog { height: min(610px, calc(var(--vvh, 100dvh) - var(--safe-top) - 40px)); }
+  dialog.v2-dialog.cmdk-dialog { margin-top: calc((16px + var(--safe-top)) / var(--osmat-css-zoom, 1)); height: min(610px, calc((var(--vvh, 100dvh) - var(--safe-top) - var(--safe-bottom) - 32px) / var(--osmat-css-zoom, 1))); max-height: calc((var(--vvh, 100dvh) - var(--safe-top) - var(--safe-bottom) - 32px) / var(--osmat-css-zoom, 1)); }
 }
 @media (width < 540px) {
   body:has(.remote-sidebar.drawer-open) > .product-toast-viewport { top: auto; bottom: calc(72px + var(--safe-bottom)); }
