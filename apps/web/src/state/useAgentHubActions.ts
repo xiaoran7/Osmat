@@ -57,8 +57,8 @@ import { findRemoteModel, resolveRemoteAgentModelOptions, resolveRemoteEffort } 
 import { triggerTactileFeedback } from '../utils/interactionPhysics';
 import { rememberSentImages } from './remotePromptImages';
 import {
-  applyBindingUpdatesToSessions, approvalAttemptKey, clearApprovalCommandAttempts, clearQuestionCommandAttempts,
-  getApprovalDispatchBlockReason, getQuestionDispatchBlockReason, questionAttemptKey, rememberApprovalCommandAttempt,
+  applyBindingUpdatesToSessions, approvalAttemptKey, checkApprovalPreDispatch, checkQuestionPreDispatch,
+  clearApprovalCommandAttempts, clearQuestionCommandAttempts, questionAttemptKey, rememberApprovalCommandAttempt,
   rememberQuestionCommandAttempt, removeApproval, removeQuestion, transitionControlFsm,
   type OptimisticRemotePrompt,
 } from './agentHubFsm';
@@ -664,19 +664,14 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
     async (approval: RemotePendingApproval, approved: boolean, runnerIdOverride?: string): Promise<'confirmed' | 'pending' | 'already_resolved' | false> => {
       const rid = runnerIdOverride || activeSession?.runnerId || '';
       const runner = runners.find((r) => r.id === rid);
-      const hostGen = runner?.hostGeneration || approval.hostGeneration;
-      if (!rid || !hostGen || (approval.hostGeneration && hostGen !== approval.hostGeneration)) {
-        void refreshSnapshot({ silent: true, forceHello: true });
-        return false;
-      }
-      if (notifyWriteBlock(getLiveSessionWriteBlockReason(sessionsRef.current, rid, approval.hubSessionId, runner))) return false;
       const key = approvalAttemptKey(rid, approval);
-      const approvalBlock = getApprovalDispatchBlockReason(sessionsRef.current, rid, approval, approved);
-      if (approvalBlock) {
-        if (approvalBlock === 'stale') {
-          setGlobalApprovals((prev) => removeApproval(prev, rid, approval.approvalId, (a) => approvalAttemptKey(rid, a) === key));
-          void refreshSnapshot({ silent: true, forceHello: true });
-          onToastRef.current('该审批已过期，已同步最新状态');
+      const pre = checkApprovalPreDispatch({ runnerId: rid, runner, approval, approved, sessions: sessionsRef.current });
+      if (!pre.ok) {
+        if (pre.kind === 'write_blocked') notifyWriteBlock(pre.reason);
+        else {
+          if (pre.kind === 'stale') setGlobalApprovals((prev) => removeApproval(prev, rid, approval.approvalId, (a) => approvalAttemptKey(rid, a) === key));
+          if (pre.refreshSnapshot) void refreshSnapshot({ silent: true, forceHello: true });
+          if (pre.toast) onToastRef.current(pre.toast);
         }
         return false;
       }
@@ -684,12 +679,12 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       if (!idempotencyRef.current.tryAcquire(guardKey)) return false;
 
       const clientCmdId = getOrCreateApprovalCmdId(approvalCmdIdsRef.current, key, approved, makeClientCmdId);
-      rememberApprovalCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: approval.hubSessionId, approvalId: approval.approvalId, hostGeneration: hostGen, turnId: approval.turnId });
+      rememberApprovalCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: approval.hubSessionId, approvalId: approval.approvalId, hostGeneration: pre.hostGen, turnId: approval.turnId });
       setResolvingIds((prev) => new Set(prev).add(key));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
       try {
-        const res = await dispatch(rid, approval.hubSessionId, hostGen, {
+        const res = await dispatch(rid, approval.hubSessionId, pre.hostGen, {
           action: 'resolve_approval',
           approval_id: approval.approvalId,
           approved,
@@ -722,32 +717,29 @@ export function useAgentHubActions(params: UseAgentHubActionsParams) {
       const owner = 'runnerId' in question && typeof question.runnerId === 'string' ? question.runnerId : '';
       const rid = owner || runnerIdOverride || activeSession?.runnerId || '';
       const runner = runners.find((r) => r.id === rid);
-      const hostGen = runner?.hostGeneration || question.hostGeneration;
       const guardKey = questionAttemptKey(rid, question);
-      if (!rid || !question.hubSessionId || !hostGen || (runnerIdOverride && runnerIdOverride !== rid) ||
-          (question.hostGeneration && hostGen !== question.hostGeneration)) {
-        if (rid && question.hostGeneration && hostGen && hostGen !== question.hostGeneration) deleteQuestionDraft(guardKey);
-        void refreshSnapshot({ silent: true, forceHello: true });
-        onToastRef.current('缺少 Runner 上下文，请稍候自动同步');
-        return 'failed';
-      }
-      if (notifyWriteBlock(getLiveSessionWriteBlockReason(sessionsRef.current, rid, question.hubSessionId, runner))) return 'failed';
-      if (getQuestionDispatchBlockReason(sessionsRef.current, rid, question)) {
-        deleteQuestionDraft(guardKey);
-        setGlobalQuestions(prev => removeQuestion(prev, rid, question.questionId, q => questionAttemptKey(rid, q) === guardKey));
-        void refreshSnapshot({ silent: true, forceHello: true });
-        onToastRef.current('该追问已过期，已同步最新状态');
+      const pre = checkQuestionPreDispatch({ runnerId: rid, runnerIdOverride, runner, question, sessions: sessionsRef.current });
+      if (!pre.ok) {
+        if (pre.kind === 'write_blocked') notifyWriteBlock(pre.reason);
+        else {
+          if (pre.kind === 'stale') {
+            deleteQuestionDraft(guardKey);
+            setGlobalQuestions(prev => removeQuestion(prev, rid, question.questionId, q => questionAttemptKey(rid, q) === guardKey));
+          }
+          if (pre.refreshSnapshot) void refreshSnapshot({ silent: true, forceHello: true });
+          if (pre.toast) onToastRef.current(pre.toast);
+        }
         return 'failed';
       }
       if (!idempotencyRef.current.tryAcquire(guardKey)) return 'failed';
 
       const clientCmdId = getOrCreateQuestionCmdId(guardKey, answer, makeClientCmdId);
-      rememberQuestionCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: question.hubSessionId, questionId: question.questionId, hostGeneration: hostGen, turnId: question.turnId });
+      rememberQuestionCommandAttempt(clientCmdId, { runnerId: rid, hubSessionId: question.hubSessionId, questionId: question.questionId, hostGeneration: pre.hostGen, turnId: question.turnId });
       setResolvingIds((prev) => new Set(prev).add(guardKey));
       const epoch = activeConnectionEpochRef.current;
       let succeeded = false;
       try {
-        const res = await dispatch(rid, question.hubSessionId, hostGen, {
+        const res = await dispatch(rid, question.hubSessionId, pre.hostGen, {
           action: 'answer_question',
           question_id: question.questionId,
           answer,

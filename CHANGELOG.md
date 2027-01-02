@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复远端 Runner 重启升级 `hostGeneration` 后旧审批与追问卡片残留为可重试失败并误删草稿的问题：抽离纯函数模块 `apps/web/src/state/agentHubInterventionFreshness.ts` 统一按 `runner.hostGeneration` 与 `session.hostGeneration`（双方均非空且不等时，兼容省略 `hostGeneration` 的旧帧）判定过期；`useAgentHubStore.ts` 将实时 `runners` 传入 `mergeGlobalPendingApprovals` / `mergeGlobalPendingQuestions` 在渲染前过滤过期卡片；`useAgentHubActions.ts` 的 `resolveApproval` 与 `answerQuestion` 显式区分真正缺少 Runner 上下文（保留草稿并提示同步）与 `hostGeneration` 过期（清理全局卡片、仅清对应过期 `guardKey` 草稿、触发静默快照刷新并提示已过期，零远端指令派发），补充回归单元测试。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。

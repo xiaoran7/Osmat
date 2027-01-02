@@ -12,8 +12,25 @@ import {
   type RemoteRunnerInfo, type RemoteSessionInfo,
 } from '../lib/agenthubRemoteClient';
 import { registerPlatformTenantCacheResetHook } from '../lib/platformCacheReset';
-import { isTerminalExecutionState } from '../lib/agenthubSessionTree';
 import { clearQuestionDraftsForResolved, clearQuestionDraftsForTurn } from './questionDraftStore';
+import {
+  buildRunnerHostGenerationMap,
+  isStaleIntervention,
+  type RunnerHostGenerationLookup,
+} from './agentHubInterventionFreshness';
+export {
+  checkApprovalPreDispatch,
+  checkQuestionPreDispatch,
+  getApprovalDispatchBlockReason,
+  getQuestionDispatchBlockReason,
+  isHostGenerationMismatch,
+  isStaleIntervention,
+  MISSING_RUNNER_CONTEXT_TOAST_ZH,
+  STALE_APPROVAL_TOAST_ZH,
+  STALE_QUESTION_TOAST_ZH,
+  type ApprovalDispatchBlockReason,
+  type QuestionDispatchBlockReason,
+} from './agentHubInterventionFreshness';
 import {
   ensurePrevFirstSeenOrder, preserveFirstSeenAtMs, stampFirstSeenAtMs,
   sortPendingApprovals, sortPendingQuestions,
@@ -605,49 +622,6 @@ export function applyGlobalStreamFrameToInterventions(
   }
 }
 
-export function isStaleIntervention(
-  session: RemoteSessionInfo | undefined,
-  turnId: string | undefined,
-  hostGeneration: string | undefined,
-): boolean {
-  return Boolean(
-    session && (
-      (session.currentTurnId && turnId && session.currentTurnId !== turnId) ||
-      (session.hostGeneration && hostGeneration && session.hostGeneration !== hostGeneration) ||
-      isTerminalExecutionState(session.executionState) ||
-      session.executionState === 'idle'
-    ),
-  );
-}
-
-export type ApprovalDispatchBlockReason = 'stale' | 'cannot_approve' | 'cannot_decline';
-export type QuestionDispatchBlockReason = 'stale';
-
-export function getApprovalDispatchBlockReason(
-  sessions: readonly RemoteSessionInfo[],
-  runnerId: string,
-  approval: Pick<RemotePendingApproval, 'hubSessionId' | 'turnId' | 'hostGeneration' | 'canApprove' | 'canDecline'>,
-  approved: boolean,
-): ApprovalDispatchBlockReason | null {
-  if (approved && approval.canApprove === false) return 'cannot_approve';
-  if (!approved && approval.canDecline === false) return 'cannot_decline';
-  const liveSession = sessions.find(
-    item => item.runnerId === runnerId && item.hubSessionId === approval.hubSessionId,
-  );
-  return isStaleIntervention(liveSession, approval.turnId, approval.hostGeneration) ? 'stale' : null;
-}
-
-export function getQuestionDispatchBlockReason(
-  sessions: readonly RemoteSessionInfo[],
-  runnerId: string,
-  question: Pick<RemotePendingQuestion, 'hubSessionId' | 'turnId' | 'hostGeneration'>,
-): QuestionDispatchBlockReason | null {
-  const liveSession = sessions.find(
-    item => item.runnerId === runnerId && item.hubSessionId === question.hubSessionId,
-  );
-  return isStaleIntervention(liveSession, question.turnId, question.hostGeneration) ? 'stale' : null;
-}
-
 export function mergeGlobalPendingApprovals(
   globalApprovals: Record<string, GlobalRemoteApproval>,
   activeTarget: { runnerId: string; hubSessionId: string } | null,
@@ -655,11 +629,13 @@ export function mergeGlobalPendingApprovals(
   sessionTitleMap: ReadonlyMap<string, string>,
   commands: readonly RemoteCommandRecord[] = [],
   sessions: readonly RemoteSessionInfo[] = [],
+  runners?: RunnerHostGenerationLookup,
 ): GlobalRemoteApproval[] {
+  const runnerGenById = buildRunnerHostGenerationMap(runners);
   const merged = new Map<string, GlobalRemoteApproval>();
   for (const app of Object.values(globalApprovals)) {
     const session = sessions.find(item => item.runnerId === app.runnerId && item.hubSessionId === app.hubSessionId);
-    if (isStaleIntervention(session, app.turnId, app.hostGeneration)) continue;
+    if (isStaleIntervention(session, app.turnId, app.hostGeneration, runnerGenById.get(app.runnerId))) continue;
     merged.set(interventionKey(app.runnerId, app.hubSessionId, app.approvalId), {
       ...app,
       sessionTitle: sessionTitleMap.get(`${app.runnerId}::${app.hubSessionId}`),
@@ -721,11 +697,13 @@ export function mergeGlobalPendingQuestions(
   sessionTitleMap: ReadonlyMap<string, string>,
   commands: readonly RemoteCommandRecord[] = [],
   sessions: readonly RemoteSessionInfo[] = [],
+  runners?: RunnerHostGenerationLookup,
 ): GlobalRemoteQuestion[] {
+  const runnerGenById = buildRunnerHostGenerationMap(runners);
   const merged = new Map<string, GlobalRemoteQuestion>();
   for (const q of Object.values(globalQuestions)) {
     const session = sessions.find(item => item.runnerId === q.runnerId && item.hubSessionId === q.hubSessionId);
-    if (isStaleIntervention(session, q.turnId, q.hostGeneration)) continue;
+    if (isStaleIntervention(session, q.turnId, q.hostGeneration, runnerGenById.get(q.runnerId))) continue;
     merged.set(questionKey(q.runnerId, q), q);
   }
   if (activeTarget) {
