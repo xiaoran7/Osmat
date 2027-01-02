@@ -12,6 +12,7 @@ import {
   listNativeApprovals,
   pollActiveRunsApprovals,
   reconcileActiveRunsApprovals,
+  selectPrimaryNativeApproval,
   type ApprovalSnapshotTracker,
   type NativeApprovalMap,
 } from '../src/state/nativeApprovalStore';
@@ -449,7 +450,9 @@ describe('approval snapshot fence on SSE resolution and run abort', () => {
       },
     );
 
-    // 1. Streamed approval_needed is preserved even when an empty poll returns during active streaming.
+    // 1. Streamed approval_needed is preserved when an older in-flight poll returns empty pendingApproval
+    //    or when /v1/runs/active omits the streaming run during startup.
+    const inFlightPollSeq = ++tracker.issued;
     processor.handleEvent({
       type: 'approval_needed',
       runId: 'run-guard',
@@ -461,9 +464,17 @@ describe('approval snapshot fence on SSE resolution and run abort', () => {
       reason: 'First tool',
       risk: 'high',
     });
-    const emptyPollSeq = ++tracker.issued;
     map = reconcileActiveRunsApprovals(map, [makeActiveRunDescriptor('run-guard', 'sess-guard')], {
-      snapshotId: emptyPollSeq,
+      snapshotId: inFlightPollSeq,
+      tracker,
+      deletedSessionIds: new Set(),
+      streamingSessionId: 'sess-guard',
+    });
+    expect(listNativeApprovals(map).map((a) => a.id)).toEqual(['apr-1']);
+
+    const omittedRunPollSeq = ++tracker.issued;
+    map = reconcileActiveRunsApprovals(map, [], {
+      snapshotId: omittedRunPollSeq,
       tracker,
       deletedSessionIds: new Set(),
       streamingSessionId: 'sess-guard',
@@ -568,5 +579,108 @@ describe('approval snapshot fence on SSE resolution and run abort', () => {
       ]),
     ).toBe(true);
     expect(h.getApprovals().map((a) => a.id)).toEqual(['apr-det-2']);
+  });
+
+  it('prunes missed-SSE, superseded, and finished streaming approvals while fencing pre-arrival polls (N=20)', async () => {
+    installMockWindow();
+    let prematurePrunes = 0;
+    let stuckAfterClear = 0;
+    let staleBlockers = 0;
+    let stuckAfterFinished = 0;
+    const pollToClearMs: number[] = [];
+
+    for (let i = 0; i < 20; i += 1) {
+      const sid = `sess-prune-${i}`;
+      let streamRunId = `run-prune-${i}`;
+      let sse!: ReturnType<typeof makeControllableSse>;
+      let streamStarted!: () => void;
+      const streamReady = new Promise<void>((r) => { streamStarted = r; });
+
+      vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/v1/product/bootstrap')) return Response.json({ ok: true, sessions: [], memory: {}, skills: [], settings: {} });
+        if (url.includes('/v1/runs/stream')) {
+          const body = init?.body ? JSON.parse(String(init.body)) as { runId?: string } : {};
+          streamRunId = body.runId ?? streamRunId;
+          sse = makeControllableSse(streamRunId);
+          streamStarted();
+          return sse.response;
+        }
+        if (url.includes(`/v1/sessions/${sid}`)) return Response.json({ ok: true, session: makeSession(sid) });
+        return Response.json({ ok: false }, { status: 404 });
+      }));
+      expect((await fetchProductBootstrap()).connectionMode).toBe('server-hub');
+
+      const h = createProductRunHarness(sid);
+      const sendPromise = h.actions.sendPrompt('run command', sid);
+      await streamReady;
+
+      // Start an in-flight poll BEFORE approval_needed arrives.
+      let resolveOldPoll!: (runs: ActiveRunDescriptor[]) => void;
+      const oldPoll = h.poll(() => new Promise<ActiveRunDescriptor[]>((resolve) => { resolveOldPoll = resolve; }));
+
+      sse.push({
+        type: 'approval_needed',
+        runId: streamRunId,
+        sessionId: sid,
+        approvalId: `apr-1-${i}`,
+        toolCallId: `tc-1-${i}`,
+        toolName: 'exec_shell',
+        code: 'HIGH_RISK',
+        reason: 'Confirm first',
+        risk: 'high',
+      });
+      await waitForCondition(() => h.getApprovals().length === 1);
+
+      // Older in-flight poll returns empty pendingApproval: must NOT prune apr-1.
+      resolveOldPoll([makeActiveRunDescriptor(streamRunId, sid)]);
+      expect(await oldPoll).toBe(true);
+      if (h.getApprovals().map((a) => a.id).join(',') !== `apr-1-${i}`) prematurePrunes += 1;
+
+      // Cross-device approval resolves apr-1, SSE misses approval_resolved -> newer poll clears apr-1.
+      const tClear = performance.now();
+      expect(await h.poll(async () => [makeActiveRunDescriptor(streamRunId, sid)])).toBe(true);
+      pollToClearMs.push(performance.now() - tClear);
+      if (h.getApprovals().length !== 0) stuckAfterClear += 1;
+
+      // Re-emit apr-1b, then server advances to apr-2 on the same run -> apr-1b pruned & apr-2 becomes primary.
+      sse.push({
+        type: 'approval_needed',
+        runId: streamRunId,
+        sessionId: sid,
+        approvalId: `apr-1b-${i}`,
+        toolCallId: `tc-1b-${i}`,
+        toolName: 'exec_shell',
+        code: 'HIGH_RISK',
+        reason: 'Confirm 1b',
+        risk: 'high',
+      });
+      await waitForCondition(() => h.getApprovals().some((a) => a.id === `apr-1b-${i}`));
+      expect(
+        await h.poll(async () => [
+          makeActiveRunDescriptor(streamRunId, sid, { approvalId: `apr-2-${i}`, toolCallId: `tc-2-${i}` }),
+        ]),
+      ).toBe(true);
+      const afterSecond = h.getApprovals();
+      if (afterSecond.length !== 1 || selectPrimaryNativeApproval(afterSecond, sid)?.id !== `apr-2-${i}`) {
+        staleBlockers += 1;
+      }
+
+      // Server marks run finished: true while SSE stays open -> stale apr-2 is pruned.
+      expect(
+        await h.poll(async () => [{ ...makeActiveRunDescriptor(streamRunId, sid), finished: true }]),
+      ).toBe(true);
+      if (h.getApprovals().length !== 0) stuckAfterFinished += 1;
+
+      sse.push({ type: 'run_done', runId: streamRunId, sessionId: sid, finalText: 'done', turnsExecuted: 1 });
+      sse.close();
+      expect(await sendPromise).toBe(true);
+    }
+
+    expect(prematurePrunes).toBe(0);
+    expect(stuckAfterClear).toBe(0);
+    expect(staleBlockers).toBe(0);
+    expect(stuckAfterFinished).toBe(0);
+    expect(p95(pollToClearMs)).toBeLessThan(100);
   });
 });

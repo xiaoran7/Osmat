@@ -524,6 +524,11 @@ export function createRunStreamEventProcessor(
         code: ev.code,
         ...(ev.input ? { input: ev.input } : {}),
       };
+      const tracker = approvalSnapshotRef?.current;
+      const key = nativeApprovalKey(nextApproval);
+      if (tracker && key) {
+        stampApprovalSnapshotFence(tracker, { keys: [key] });
+      }
       setPendingApprovals((prev) => upsertNativeApproval(prev, nextApproval));
     } else if (ev.type === 'approval_resolved') {
       const resolvedEvent = { ...ev, sessionId: ctx.sid, runId: effectiveRunId };

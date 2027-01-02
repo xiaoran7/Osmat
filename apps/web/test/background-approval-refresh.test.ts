@@ -21,6 +21,8 @@ import {
   nativeApprovalKey,
   pollActiveRunsApprovals,
   reconcileActiveRunsApprovals,
+  selectPrimaryNativeApproval,
+  stampApprovalSnapshotFence,
   toPendingRuntimeApproval,
   upsertNativeApproval,
   useBackgroundApprovalRefresh,
@@ -240,5 +242,117 @@ describe('background approval refresh', () => {
     resolveStalePoll([makeActiveRun('run_s1', 'sess_s1', 'apr_old')]);
     expect(await stalePoll).toBe(true);
     expect(listNativeApprovals(map).map((item) => item.id)).toEqual(['apr_new']);
+  });
+
+  it('prunes stale streaming approvals when /v1/runs/active authoritatively reports the run cleared, superseded, or finished', () => {
+    const tracker: ApprovalSnapshotTracker = { issued: 0, settled: new Map() };
+    const apr1 = toPendingRuntimeApproval('run_a', 'sess_a', {
+      approvalId: 'apr_1',
+      toolCallId: 'tc_1',
+      toolName: 'exec_shell',
+      code: 'HIGH_RISK',
+      reason: 'First approval',
+      risk: 'high',
+    });
+    const key1 = nativeApprovalKey(apr1);
+
+    // 1. Cross-device resolution with missed SSE approval_resolved -> authoritative run_a with no pendingApproval clears apr_1
+    let map: NativeApprovalMap = upsertNativeApproval({}, apr1);
+    stampApprovalSnapshotFence(tracker, { keys: [key1] });
+    map = reconcileActiveRunsApprovals(map, [makeActiveRun('run_a', 'sess_a')], {
+      snapshotId: ++tracker.issued,
+      tracker,
+      deletedSessionIds: new Set(),
+      streamingSessionId: 'sess_a',
+    });
+    expect(listNativeApprovals(map)).toEqual([]);
+
+    // 2. Sequential second approval (apr_2) on the same streaming run -> stale apr_1 is pruned and apr_2 becomes primary
+    map = upsertNativeApproval({}, apr1);
+    stampApprovalSnapshotFence(tracker, { keys: [key1] });
+    map = reconcileActiveRunsApprovals(map, [makeActiveRun('run_a', 'sess_a', 'apr_2', { toolCallId: 'tc_2' })], {
+      snapshotId: ++tracker.issued,
+      tracker,
+      deletedSessionIds: new Set(),
+      streamingSessionId: 'sess_a',
+    });
+    const listAfterApr2 = listNativeApprovals(map);
+    expect(listAfterApr2.map((item) => item.id)).toEqual(['apr_2']);
+    expect(selectPrimaryNativeApproval(listAfterApr2, 'sess_a')?.id).toBe('apr_2');
+
+    // 3. Server finished: true while SSE stays open -> stale approval is pruned
+    map = reconcileActiveRunsApprovals(
+      map,
+      [makeActiveRun('run_a', 'sess_a', 'apr_2', { finished: true, toolCallId: 'tc_2' })],
+      {
+        snapshotId: ++tracker.issued,
+        tracker,
+        deletedSessionIds: new Set(),
+        streamingSessionId: 'sess_a',
+      },
+    );
+    expect(listNativeApprovals(map)).toEqual([]);
+
+    // 4. Older in-flight poll started before approval_needed returning empty pendingApproval must NOT prune apr_1
+    const inFlightPollSeq = ++tracker.issued;
+    map = upsertNativeApproval({}, apr1);
+    stampApprovalSnapshotFence(tracker, { keys: [key1] });
+    map = reconcileActiveRunsApprovals(map, [makeActiveRun('run_a', 'sess_a')], {
+      snapshotId: inFlightPollSeq,
+      tracker,
+      deletedSessionIds: new Set(),
+      streamingSessionId: 'sess_a',
+    });
+    expect(listNativeApprovals(map).map((item) => item.id)).toEqual(['apr_1']);
+  });
+
+  it('isolates concurrent same-tool approvals across two sessions without cross-pruning', () => {
+    const tracker: ApprovalSnapshotTracker = { issued: 0, settled: new Map() };
+    const aprA = toPendingRuntimeApproval('run_a', 'sess_a', {
+      approvalId: 'apr_same',
+      toolCallId: 'tc_same',
+      toolName: 'exec_shell',
+      code: 'HIGH_RISK',
+      reason: 'Confirm A',
+      risk: 'high',
+    });
+    const aprB = toPendingRuntimeApproval('run_b', 'sess_b', {
+      approvalId: 'apr_same',
+      toolCallId: 'tc_same',
+      toolName: 'exec_shell',
+      code: 'HIGH_RISK',
+      reason: 'Confirm B',
+      risk: 'high',
+    });
+    let map: NativeApprovalMap = upsertNativeApproval(upsertNativeApproval({}, aprA), aprB);
+    stampApprovalSnapshotFence(tracker, { keys: [nativeApprovalKey(aprA), nativeApprovalKey(aprB)] });
+
+    // Resolving sess_a on run_a clears only sess_a while preserving sess_b
+    map = reconcileActiveRunsApprovals(
+      map,
+      [makeActiveRun('run_a', 'sess_a'), makeActiveRun('run_b', 'sess_b', 'apr_same', { toolCallId: 'tc_same' })],
+      {
+        snapshotId: ++tracker.issued,
+        tracker,
+        deletedSessionIds: new Set(),
+        streamingSessionId: 'sess_a',
+      },
+    );
+    expect(listNativeApprovals(map).map((item) => [item.sessionId, item.runId, item.id])).toEqual([
+      ['sess_b', 'run_b', 'apr_same'],
+    ]);
+
+    // When run_a is omitted (startup race) and run_b is cleared, sess_a is preserved while sess_b is pruned
+    map = upsertNativeApproval(map, aprA);
+    stampApprovalSnapshotFence(tracker, { keys: [nativeApprovalKey(aprA)] });
+    map = reconcileActiveRunsApprovals(map, [makeActiveRun('run_b', 'sess_b')], {
+      snapshotId: ++tracker.issued,
+      tracker,
+      deletedSessionIds: new Set(),
+      streamingSessionId: 'sess_a',
+    });
+    expect(listNativeApprovals(map).map((item) => [item.sessionId, item.runId, item.id])).toEqual([
+      ['sess_a', 'run_a', 'apr_same'],
+    ]);
   });
 });
