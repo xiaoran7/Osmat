@@ -573,6 +573,31 @@ export function buildAgentHubSidebarModel(params: {
     return candidateItem.key < existingItem.key;
   };
 
+  type NormalizedSidebarWorkspace = Pick<AgentHubSidebarItem, 'workspacePath' | 'workspaceKey' | 'workspaceLeaf'>;
+  const workspaceCacheByRunner = new Map<string, Map<string, NormalizedSidebarWorkspace>>();
+  const resolveWorkspace = (
+    runnerId: string,
+    rawPath: string,
+    runner: RemoteRunnerInfo | undefined,
+  ): NormalizedSidebarWorkspace => {
+    let runnerCache = workspaceCacheByRunner.get(runnerId);
+    if (!runnerCache) {
+      runnerCache = new Map();
+      workspaceCacheByRunner.set(runnerId, runnerCache);
+    }
+    let cached = runnerCache.get(rawPath);
+    if (!cached) {
+      const mappedPath = (runner?.workspaceLabels?.[rawPath] || rawPath) ?? '';
+      cached = {
+        workspacePath: normalizeWorkspaceDisplayPath(mappedPath) || rawPath,
+        workspaceKey: canonicalWorkspaceKey(mappedPath) || undefined,
+        workspaceLeaf: workspaceLeafLabel(rawPath, runner?.workspaceLabels),
+      };
+      runnerCache.set(rawPath, cached);
+    }
+    return cached;
+  };
+
   for (const sess of sessions) {
     if (effectiveRunnerId !== 'all' && sess.runnerId !== effectiveRunnerId) continue;
     const runner = runnerById.get(sess.runnerId);
@@ -598,8 +623,7 @@ export function buildAgentHubSidebarModel(params: {
       pendingCount,
       isEn,
     });
-    const rawWorkspacePath = (runner?.workspaceLabels?.[sess.workspacePath] || sess.workspacePath) ?? '';
-    const displayPath = normalizeWorkspaceDisplayPath(rawWorkspacePath);
+    const workspace = resolveWorkspace(sess.runnerId, sess.workspacePath, runner);
     const nextItem: AgentHubSidebarItem = {
       key: `bound:${sess.runnerId}:${sess.hubSessionId}`,
       kind: 'bound',
@@ -612,9 +636,7 @@ export function buildAgentHubSidebarModel(params: {
       title: sess.title,
       agent: sess.agent,
       normalizedAgent,
-      workspacePath: displayPath || sess.workspacePath,
-      workspaceKey: canonicalWorkspaceKey(rawWorkspacePath) || undefined,
-      workspaceLeaf: workspaceLeafLabel(sess.workspacePath, runner?.workspaceLabels),
+      ...workspace,
       model: sess.model,
       totalTokens: sess.totalTokens,
       lastActivityAtMs: sess.lastActivityAtMs,
@@ -646,7 +668,6 @@ export function buildAgentHubSidebarModel(params: {
 
   for (const runner of runners) {
     if (effectiveRunnerId !== 'all' && runner.id !== effectiveRunnerId) continue;
-    const workspaces = new Map<string, Pick<AgentHubSidebarItem, 'workspacePath' | 'workspaceKey' | 'workspaceLeaf'>>();
     for (const cand of runner.candidates ?? []) {
       const candIsLive = isAnyLiveExecutionState(cand.executionState) || Boolean(cand.desktopActive);
       if (cand.archived === true && !candIsLive) continue;
@@ -660,16 +681,7 @@ export function buildAgentHubSidebarModel(params: {
       // Never hide live/running desktop sessions (they often report `resumable: false` and open via preview)
       if (!canOpen && !candIsLive) continue;
       boundProviderKeys.add(providerKey);
-      let workspace = workspaces.get(cand.workspacePath);
-      if (!workspace) {
-        const path = runner.workspaceLabels?.[cand.workspacePath] || cand.workspacePath;
-        workspace = {
-          workspacePath: normalizeWorkspaceDisplayPath(path) || cand.workspacePath,
-          workspaceKey: canonicalWorkspaceKey(path) || undefined,
-          workspaceLeaf: workspaceLeafLabel(cand.workspacePath, runner.workspaceLabels),
-        };
-        workspaces.set(cand.workspacePath, workspace);
-      }
+      const workspace = resolveWorkspace(runner.id, cand.workspacePath, runner);
       const fallback = `${workspace.workspaceLeaf} · ${cand.providerSessionId.slice(-6)}`;
       const normalizedAgent = normalizeAgentProviderId(cand.provider);
       const status = deriveAgentHubSessionStatus({
