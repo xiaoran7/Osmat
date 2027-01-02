@@ -9,6 +9,11 @@
  * - Zero `node:*` or DOM imports; runs identically on server, web, and mobile-bridge.
  * Author: Tanner
  */
+import {
+  GAWK_FILE_WRITING_LONG_OPTIONS,
+  GAWK_LONG_OPTIONS,
+  matchGnuLongOption,
+} from './collab-shell-long-opts.js';
 import type { MutationExtraction, ShellToken } from './collab-shell-windows.js';
 
 const NO_MUTATION: MutationExtraction = { mutating: false, rule: '', targets: [] };
@@ -477,6 +482,7 @@ export function inspectAwkMutation(args: readonly ShellToken[], viaXargs: boolea
   let hasUnsafeInclude = false;
   let hasLoadExt = false;
   let missingFlagArg: string | null = null;
+  let unsafeLongOpt: string | null = null;
   const inlineScripts: InlineAwkScript[] = [];
   const pos: ShellToken[] = [];
   let endOpts = false;
@@ -490,24 +496,30 @@ export function inspectAwkMutation(args: readonly ShellToken[], viaXargs: boolea
   };
 
   const handleWOpt = (val: string, dynamic: boolean): void => {
-    const eq = val.indexOf('=');
-    const key = (eq === -1 ? val : val.slice(0, eq)).toLowerCase();
-    const rest = eq === -1 ? undefined : val.slice(eq + 1);
-    if (key === 'source') {
+    const matched = matchGnuLongOption(val, GAWK_LONG_OPTIONS, true);
+    if (matched.status !== 'matched') {
+      unsafeLongOpt ??= `awk -W option '${val}' is ${matched.status} and is blocked fail-closed.`;
+      return;
+    }
+    if (GAWK_FILE_WRITING_LONG_OPTIONS.has(matched.name)) {
+      unsafeLongOpt ??= `awk -W ${matched.name} can write files and is blocked fail-closed.`;
+      return;
+    }
+    if (matched.name === 'source') {
       hasScriptFlag = true;
-      if (rest !== undefined) inlineScripts.push({ value: rest, dynamic });
+      if (matched.hasValue) inlineScripts.push({ value: matched.value ?? '', dynamic });
       else missingFlagArg = 'awk -W source is missing its script argument.';
-    } else if (key === 'file') {
+    } else if (matched.name === 'file') {
       hasScriptFlag = true;
       hasScriptFile = true;
-    } else if (key === 'exec') {
+    } else if (matched.name === 'exec') {
       hasScriptFlag = true;
       hasExecFile = true;
       endOpts = true;
-    } else if (key === 'include') {
-      if (rest !== undefined) handleIncludeVal(rest, dynamic);
+    } else if (matched.name === 'include') {
+      if (matched.hasValue) handleIncludeVal(matched.value ?? '', dynamic);
       else hasUnsafeInclude = true;
-    } else if (key === 'load') {
+    } else if (matched.name === 'load') {
       hasLoadExt = true;
     }
   };
@@ -520,44 +532,51 @@ export function inspectAwkMutation(args: readonly ShellToken[], viaXargs: boolea
       continue;
     }
     if (!endOpts && v.startsWith('--') && v.length > 2) {
-      if (v === '--file') {
+      const matched = matchGnuLongOption(v, GAWK_LONG_OPTIONS);
+      if (matched.status !== 'matched') {
+        unsafeLongOpt ??= `awk long option '${v}' is ${matched.status} and is blocked fail-closed.`;
+      } else if (GAWK_FILE_WRITING_LONG_OPTIONS.has(matched.name)) {
+        unsafeLongOpt ??= `awk --${matched.name} can write files and is blocked fail-closed.`;
+      } else if (matched.name === 'file') {
         hasScriptFlag = true;
         hasScriptFile = true;
-        if (i + 1 < args.length) i += 1;
-        else missingFlagArg = 'awk --file is missing its script path.';
-      } else if (v.startsWith('--file=')) {
-        hasScriptFlag = true;
-        hasScriptFile = true;
-      } else if (v === '--exec') {
+        if (!matched.hasValue) {
+          if (i + 1 < args.length) i += 1;
+          else missingFlagArg = 'awk --file is missing its script path.';
+        }
+      } else if (matched.name === 'exec') {
         hasScriptFlag = true;
         hasExecFile = true;
         endOpts = true;
-        if (i + 1 < args.length) i += 1;
-        else missingFlagArg = 'awk --exec is missing its script path.';
-      } else if (v.startsWith('--exec=')) {
+        if (!matched.hasValue) {
+          if (i + 1 < args.length) i += 1;
+          else missingFlagArg = 'awk --exec is missing its script path.';
+        }
+      } else if (matched.name === 'source') {
         hasScriptFlag = true;
-        hasExecFile = true;
-        endOpts = true;
-      } else if (v === '--source') {
-        hasScriptFlag = true;
-        const next = args[++i];
-        if (next) inlineScripts.push({ value: next.value, dynamic: next.dynamic });
-        else missingFlagArg = 'awk --source is missing its script argument.';
-      } else if (v.startsWith('--source=')) {
-        hasScriptFlag = true;
-        inlineScripts.push({ value: v.slice('--source='.length), dynamic: tok.dynamic });
-      } else if (v === '--include') {
-        const next = args[++i];
-        if (next) handleIncludeVal(next.value, next.dynamic);
-        else missingFlagArg = 'awk --include is missing its library argument.';
-      } else if (v.startsWith('--include=')) {
-        handleIncludeVal(v.slice('--include='.length), tok.dynamic);
-      } else if (v === '--load') {
+        if (matched.hasValue) {
+          inlineScripts.push({ value: matched.value ?? '', dynamic: tok.dynamic });
+        } else {
+          const next = args[++i];
+          if (next) inlineScripts.push({ value: next.value, dynamic: next.dynamic });
+          else missingFlagArg = 'awk --source is missing its script argument.';
+        }
+      } else if (matched.name === 'include') {
+        if (matched.hasValue) {
+          handleIncludeVal(matched.value ?? '', tok.dynamic);
+        } else {
+          const next = args[++i];
+          if (next) handleIncludeVal(next.value, next.dynamic);
+          else missingFlagArg = 'awk --include is missing its library argument.';
+        }
+      } else if (matched.name === 'load') {
         hasLoadExt = true;
-        if (i + 1 < args.length) i += 1;
-      } else if (v.startsWith('--load=')) {
-        hasLoadExt = true;
-      } else if ((v === '--field-separator' || v === '--assign') && i + 1 < args.length) {
+        if (!matched.hasValue && i + 1 < args.length) i += 1;
+      } else if (
+        (matched.name === 'field-separator' || matched.name === 'assign') &&
+        !matched.hasValue &&
+        i + 1 < args.length
+      ) {
         i += 1;
       }
       continue;
@@ -682,13 +701,16 @@ export function inspectAwkMutation(args: readonly ShellToken[], viaXargs: boolea
     : [];
 
   const nestedScript = nestedCommands.length > 0 ? nestedCommands.join('\n') : undefined;
-  const isMutating = inPlace || writeTargets.length > 0 || dynamicOutputTarget || hasSystemOrPipe;
+  const isMutating =
+    inPlace || writeTargets.length > 0 || dynamicOutputTarget || hasSystemOrPipe || unsafeLongOpt !== null;
   if (!isMutating) return NO_MUTATION;
 
   const targets = [...inPlaceTargets, ...writeTargets];
   let unparseable: string | undefined;
   if (hasSystemOrPipe) {
     unparseable = 'awk system() or command pipe executes external commands and is blocked fail-closed.';
+  } else if (unsafeLongOpt) {
+    unparseable = unsafeLongOpt;
   } else if (dynamicOutputTarget) {
     unparseable = 'awk output redirection uses a dynamic or missing target path and is blocked fail-closed.';
   } else if (inPlace && (inPlaceTargets.length === 0 || viaXargs)) {

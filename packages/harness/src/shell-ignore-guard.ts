@@ -8,6 +8,12 @@
  */
 import { isAwkVarAssignment, scanAwkInlineScript } from './collab-shell-awk.js';
 import {
+  GAWK_FILE_WRITING_LONG_OPTIONS,
+  GAWK_LONG_OPTIONS,
+  matchGnuLongOption,
+  SED_LONG_OPTIONS,
+} from './collab-shell-long-opts.js';
+import {
   advanceSegmentCwd,
   applyDirectCwdBuiltin,
   createCwdTracker,
@@ -69,7 +75,6 @@ const RG_VALUE_FLAGS = new Set([
   '--path-separator', '--pre', '--pre-glob', '-r', '--replace', '--sort', '--sortr',
 ]);
 
-const AWK_VALUE_FLAGS = new Set(['-F', '-v', '--field-separator', '--assign']);
 const SORT_VALUE_FLAGS = new Set([
   '-k', '-t', '-T', '-S', '--key', '--field-separator', '--temporary-directory', '--buffer-size',
 ]);
@@ -201,34 +206,41 @@ function extractAwkTargets(args: readonly ShellToken[], cwd: CwdState, out: Shel
       continue;
     }
     if (!endOpts && v.startsWith('--') && v.length > 2) {
-      if (v === '--file') {
-        hasProgram = true;
-        if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'awk');
-      } else if (v.startsWith('--file=')) {
-        hasProgram = true;
-        pushToken(out, sliceTokenValue(tok, '--file='.length), cwd, 'read', 'awk');
-      } else if (v === '--exec') {
-        hasProgram = true;
-        endOpts = true;
-        if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'awk');
-      } else if (v.startsWith('--exec=')) {
-        hasProgram = true;
-        endOpts = true;
-        pushToken(out, sliceTokenValue(tok, '--exec='.length), cwd, 'read', 'awk');
-      } else if (v === '--source') {
-        hasProgram = true;
-        if (i + 1 < args.length) inlineScripts.push(args[++i]!);
-      } else if (v.startsWith('--source=')) {
-        hasProgram = true;
-        inlineScripts.push(sliceTokenValue(tok, '--source='.length));
-      } else if (v === '--include') {
-        if (i + 1 < args.length) handleInclude(args[++i]);
-      } else if (v.startsWith('--include=')) {
-        handleInclude(sliceTokenValue(tok, '--include='.length));
-      } else if (v === '--load') {
-        if (i + 1 < args.length) i += 1;
-      } else if (AWK_VALUE_FLAGS.has(v) && i + 1 < args.length) {
-        i += 1;
+      const matched = matchGnuLongOption(v, GAWK_LONG_OPTIONS);
+      if (matched.status === 'matched') {
+        if (matched.name === 'file') {
+          hasProgram = true;
+          if (matched.hasValue) pushToken(out, sliceTokenValue(tok, matched.valueOffset), cwd, 'read', 'awk');
+          else if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'awk');
+        } else if (matched.name === 'exec') {
+          hasProgram = true;
+          endOpts = true;
+          if (matched.hasValue) pushToken(out, sliceTokenValue(tok, matched.valueOffset), cwd, 'read', 'awk');
+          else if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'awk');
+        } else if (matched.name === 'source') {
+          hasProgram = true;
+          if (matched.hasValue) {
+            inlineScripts.push({
+              value: matched.value ?? '',
+              quoted: tok.quoted,
+              dynamic: tok.dynamic,
+              hasGlob: tok.hasGlob,
+            });
+          } else if (i + 1 < args.length) {
+            inlineScripts.push(args[++i]!);
+          }
+        } else if (matched.name === 'include') {
+          if (matched.hasValue) handleInclude(sliceTokenValue(tok, matched.valueOffset));
+          else if (i + 1 < args.length) handleInclude(args[++i]);
+        } else if (
+          (matched.name === 'load' || matched.name === 'field-separator' || matched.name === 'assign') &&
+          !matched.hasValue &&
+          i + 1 < args.length
+        ) {
+          i += 1;
+        } else if (GAWK_FILE_WRITING_LONG_OPTIONS.has(matched.name) && matched.hasValue) {
+          pushToken(out, sliceTokenValue(tok, matched.valueOffset), cwd, 'write', 'awk');
+        }
       }
       continue;
     }
@@ -300,52 +312,59 @@ function extractSedTargets(args: readonly ShellToken[], cwd: CwdState, out: Shel
       endOpts = true;
       continue;
     }
+    if (!endOpts && v.startsWith('--') && v.length > 2) {
+      const matched = matchGnuLongOption(v, SED_LONG_OPTIONS);
+      if (matched.status === 'matched') {
+        if (matched.name === 'in-place') {
+          inPlace = true;
+        } else if (matched.name === 'expression') {
+          hasScript = true;
+          if (!matched.hasValue && i + 1 < args.length) i += 1;
+        } else if (matched.name === 'file') {
+          hasScript = true;
+          if (matched.hasValue) pushToken(out, sliceTokenValue(tok, matched.valueOffset), cwd, 'read', 'sed');
+          else if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'sed');
+        } else if (matched.name === 'line-length' && !matched.hasValue && i + 1 < args.length) {
+          i += 1;
+        }
+      }
+      continue;
+    }
     if (!endOpts && v.startsWith('-') && v.length > 1) {
-      if (v === '-i' || v.startsWith('-i') || v === '--in-place' || v.startsWith('--in-place=')) {
+      if (v === '-i' || v.startsWith('-i')) {
         inPlace = true;
         continue;
       }
-      if (v === '-e' || v === '--expression') {
+      if (v === '-e') {
         hasScript = true;
         if (i + 1 < args.length) i += 1;
         continue;
       }
-      if (v.startsWith('--expression=')) {
-        hasScript = true;
-        continue;
-      }
-      if (v === '-f' || v === '--file') {
+      if (v === '-f') {
         hasScript = true;
         if (i + 1 < args.length) pushToken(out, args[++i], cwd, 'read', 'sed');
         continue;
       }
-      if (v.startsWith('--file=')) {
-        hasScript = true;
-        pushToken(out, sliceTokenValue(tok, '--file='.length), cwd, 'read', 'sed');
-        continue;
-      }
-      if (!v.startsWith('--')) {
-        // Handle combined short flags like -ni, -ne, -nf
-        for (let k = 1; k < v.length; k += 1) {
-          const ch = v[k]!;
-          if (ch === 'i') {
-            inPlace = true;
-            break;
+      // Handle combined short flags like -ni, -ne, -nf
+      for (let k = 1; k < v.length; k += 1) {
+        const ch = v[k]!;
+        if (ch === 'i') {
+          inPlace = true;
+          break;
+        }
+        if (ch === 'e') {
+          hasScript = true;
+          if (k + 1 >= v.length && i + 1 < args.length) i += 1;
+          break;
+        }
+        if (ch === 'f') {
+          hasScript = true;
+          if (k + 1 < v.length) {
+            pushToken(out, sliceTokenValue(tok, k + 1), cwd, 'read', 'sed');
+          } else if (i + 1 < args.length) {
+            pushToken(out, args[++i], cwd, 'read', 'sed');
           }
-          if (ch === 'e') {
-            hasScript = true;
-            if (k + 1 >= v.length && i + 1 < args.length) i += 1;
-            break;
-          }
-          if (ch === 'f') {
-            hasScript = true;
-            if (k + 1 < v.length) {
-              pushToken(out, sliceTokenValue(tok, k + 1), cwd, 'read', 'sed');
-            } else if (i + 1 < args.length) {
-              pushToken(out, args[++i], cwd, 'read', 'sed');
-            }
-            break;
-          }
+          break;
         }
       }
       continue;

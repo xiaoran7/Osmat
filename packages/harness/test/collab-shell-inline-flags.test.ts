@@ -185,4 +185,55 @@ describe('collab shell guard attached inline script flags', () => {
       expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `scoped_shared: ${cmd}`).toBe(false);
     }
   });
+
+  it('matches abbreviated GNU sed long options and fails closed on unknown or ambiguous -- flags', () => {
+    for (const cmd of [
+      "sed --in-pl 's/old/new/' package.json",
+      "sed --in-pl=.bak 's/old/new/' package.json",
+      "sed --in 's/old/new/' package.json",
+      "sed --exp='1w package.json' src/ok.ts",
+      "sed --exp '1w package.json' src/ok.ts",
+      "sed --fi=script.sed src/ok.ts",
+      "sed --fi script.sed src/ok.ts",
+      "sed --s '1,5p' src/ok.ts",
+      "sed --unknown-flag '1,5p' src/ok.ts",
+      "sed --exp='1e id' src/ok.ts",
+    ]) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    // Abbreviated --exp= carrying destructive git via GNU e must block across all modes including isolated_worktree
+    const sedGitExec = "sed --exp='1e git push --force' src/ok.ts";
+    expect(detectDestructiveGitCommand(sedGitExec, 'isolated_worktree').code).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    expect(detectDestructiveGitCommand(sedGitExec, 'readonly').code).toBe('DESTRUCTIVE_GIT_BLOCKED');
+    expect(detectDestructiveGitCommand(sedGitExec, 'scoped_shared', srcScope).blocked).toBe(true);
+
+    // In-scope abbreviated --in-pl and --exp= writes are blocked in readonly and allowed in scoped_shared
+    for (const cmd of ["sed --in-pl 's/a/b/' src/ok.ts", "sed --exp='1w src/out.ts' src/ok.ts"]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `in-scope: ${cmd}`).toBe(false);
+    }
+
+    // Legitimate read-only GNU sed long flags (full and unambiguous prefixes) remain allowed
+    for (const cmd of [
+      "sed --quiet '1,5p' src/ok.ts",
+      "sed --silent '1,5p' src/ok.ts",
+      "sed --regexp-extended 's/[0-9]+/N/g' src/ok.ts",
+      "sed --posix --separate --unbuffered '1p' src/ok.ts",
+      "sed --null-data --sandbox '1p' src/ok.ts",
+      "sed --line-length 80 '1l' src/ok.ts",
+      "sed --exp='1,5p' src/ok.ts",
+      'sed --version',
+      'sed --help',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `readonly: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `scoped_shared: ${cmd}`).toBe(false);
+    }
+  });
 });

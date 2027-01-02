@@ -176,4 +176,43 @@ describe('shell-ignore-guard (extractShellIgnoreTargets)', () => {
       expect(extractShellIgnoreTargets(cmd).targets, cmd).toEqual([]);
     }
   });
+
+  it('extracts targets from abbreviated GNU long options in awk and sed', () => {
+    expect(extractShellIgnoreTargets('gawk --fil=.env.canary allowed/input.txt').targets).toEqual([
+      expect.objectContaining({ path: '.env.canary', kind: 'read', source: 'awk' }),
+      expect.objectContaining({ path: 'allowed/input.txt', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk --ex=.env.canary allowed/input.txt').targets).toEqual([
+      expect.objectContaining({ path: '.env.canary', kind: 'read', source: 'awk' }),
+      expect.objectContaining({ path: 'allowed/input.txt', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk --in=inplace \'{ print }\' .env.canary').targets).toEqual([
+      expect.objectContaining({ path: '.env.canary', kind: 'write', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk --in=.env.canary \'{ print }\' allowed/input.txt').targets).toEqual([
+      expect.objectContaining({ path: '.env.canary', kind: 'read', source: 'awk' }),
+      expect.objectContaining({ path: 'allowed/input.txt', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('gawk --so=\'{ print $1 > ".env.canary" }\' allowed/input.txt').targets).toEqual([
+      expect.objectContaining({ path: '.env.canary', kind: 'write', source: 'awk' }),
+      expect.objectContaining({ path: 'allowed/input.txt', kind: 'read', source: 'awk' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('sed --fi=.env.canary allowed/input.txt').targets).toEqual([
+      expect.objectContaining({ path: '.env.canary', kind: 'read', source: 'sed' }),
+      expect.objectContaining({ path: 'allowed/input.txt', kind: 'read', source: 'sed' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('sed --in-pl "s/a/b/" .env.canary').targets).toEqual([
+      expect.objectContaining({ path: '.env.canary', kind: 'write', source: 'sed' }),
+    ]);
+
+    expect(extractShellIgnoreTargets('sed --exp="1,5p" .env.canary').targets).toEqual([
+      expect.objectContaining({ path: '.env.canary', kind: 'read', source: 'sed' }),
+    ]);
+  });
 });

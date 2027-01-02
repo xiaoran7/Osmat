@@ -6,6 +6,7 @@
  * - Zero `node:*` or DOM imports; runs identically on server, web, and mobile-bridge.
  * Author: Tanner
  */
+import { matchGnuLongOption, SED_LONG_OPTIONS } from './collab-shell-long-opts.js';
 import type { MutationExtraction, ShellToken } from './collab-shell-windows.js';
 
 const NO_MUTATION: MutationExtraction = { mutating: false, rule: '', targets: [] };
@@ -20,6 +21,7 @@ interface SedScriptWriteScan {
   targets: string[];
   emptyTarget: boolean;
   hasShellExec: boolean;
+  nestedCommands: string[];
 }
 
 function isSafeNullTarget(raw: string): boolean {
@@ -166,6 +168,7 @@ function skipAddresses(src: string, idx: number): number {
 
 function scanSedScriptWrites(script: string): SedScriptWriteScan {
   const targets: string[] = [];
+  const nestedCommands: string[] = [];
   let emptyTarget = false;
   let hasShellExec = false;
   let i = 0;
@@ -204,7 +207,10 @@ function scanSedScriptWrites(script: string): SedScriptWriteScan {
 
     if (cmd === 'e') {
       hasShellExec = true;
-      i = skipLine(script, i + 1);
+      const lineEnd = skipLine(script, i + 1);
+      const body = script.slice(i + 1, lineEnd).trim();
+      if (body) nestedCommands.push(body);
+      i = lineEnd;
       continue;
     }
 
@@ -269,15 +275,21 @@ function scanSedScriptWrites(script: string): SedScriptWriteScan {
     i = skipToCommandBoundary(script, i + 1);
   }
 
-  return { targets, emptyTarget, hasShellExec };
+  return { targets, emptyTarget, hasShellExec, nestedCommands };
 }
 
-function makeSedMutation(rule: string, targets: ShellToken[], unparseable?: string): MutationExtraction {
+function makeSedMutation(
+  rule: string,
+  targets: ShellToken[],
+  unparseable?: string,
+  nestedScript?: string,
+): MutationExtraction {
   return {
     mutating: true,
     rule,
     targets,
     ...(unparseable ? { unparseable } : {}),
+    ...(nestedScript !== undefined ? { nestedScript } : {}),
   };
 }
 
@@ -286,6 +298,7 @@ export function inspectSedMutation(args: readonly ShellToken[], viaXargs: boolea
   let hasScriptFlag = false;
   let hasScriptFile = false;
   let missingScriptArg = false;
+  let unsafeLongOpt: string | null = null;
   const inlineScripts: InlineSedScript[] = [];
   const pos: ShellToken[] = [];
   let endOpts = false;
@@ -298,25 +311,26 @@ export function inspectSedMutation(args: readonly ShellToken[], viaXargs: boolea
       continue;
     }
     if (!endOpts && v.startsWith('--') && v.length > 2) {
-      if (v === '--in-place' || v.startsWith('--in-place=')) {
+      const matched = matchGnuLongOption(v, SED_LONG_OPTIONS);
+      if (matched.status !== 'matched') {
+        unsafeLongOpt ??= `sed long option '${v}' is ${matched.status} and is blocked fail-closed.`;
+      } else if (matched.name === 'in-place') {
         inPlace = true;
-      } else if (v === '--expression') {
+      } else if (matched.name === 'expression') {
         hasScriptFlag = true;
-        const next = args[++i];
-        if (next) inlineScripts.push({ value: next.value, dynamic: next.dynamic });
-        else missingScriptArg = true;
-      } else if (v.startsWith('--expression=')) {
-        hasScriptFlag = true;
-        inlineScripts.push({ value: v.slice('--expression='.length), dynamic: tok.dynamic });
-      } else if (v === '--file') {
-        hasScriptFlag = true;
-        hasScriptFile = true;
-        if (i + 1 < args.length) i += 1;
-      } else if (v.startsWith('--file=')) {
+        if (matched.hasValue) {
+          inlineScripts.push({ value: matched.value ?? '', dynamic: tok.dynamic });
+        } else {
+          const next = args[++i];
+          if (next) inlineScripts.push({ value: next.value, dynamic: next.dynamic });
+          else missingScriptArg = true;
+        }
+      } else if (matched.name === 'file') {
         hasScriptFlag = true;
         hasScriptFile = true;
-      } else if (v === '--line-length' && i + 1 < args.length) {
-        i += 1;
+        if (!matched.hasValue && i + 1 < args.length) i += 1;
+      } else if (matched.name === 'line-length') {
+        if (!matched.hasValue && i + 1 < args.length) i += 1;
       }
       continue;
     }
@@ -376,23 +390,31 @@ export function inspectSedMutation(args: readonly ShellToken[], viaXargs: boolea
   }
 
   const writeTargets: ShellToken[] = [];
+  const nestedCommands: string[] = [];
   let emptyWriteTarget = false;
   let hasShellExec = false;
   for (const script of inlineScripts) {
     const scan = scanSedScriptWrites(script.value);
     if (scan.emptyTarget) emptyWriteTarget = true;
     if (scan.hasShellExec) hasShellExec = true;
+    nestedCommands.push(...scan.nestedCommands);
     for (const target of scan.targets) {
       writeTargets.push({ value: target, quoted: false, dynamic: false, hasGlob: false });
     }
   }
+  const nestedScript = nestedCommands.length > 0 ? nestedCommands.join('\n') : undefined;
 
   if (hasShellExec) {
     return makeSedMutation(
       'sed_script_exec',
       writeTargets,
       'sed script uses GNU e shell execution and is blocked fail-closed.',
+      nestedScript,
     );
+  }
+
+  if (unsafeLongOpt) {
+    return makeSedMutation(rule, writeTargets, unsafeLongOpt);
   }
 
   if (emptyWriteTarget) {
