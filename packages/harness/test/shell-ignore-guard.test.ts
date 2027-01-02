@@ -171,6 +171,67 @@ describe('shell-ignore-guard (extractShellIgnoreTargets)', () => {
     ]);
   });
 
+  it('extracts write targets from attached, clustered, and abbreviated target-directory and install -d flags', () => {
+    for (const [cmd, source] of [
+      ['cp -tprotected allowed/a.txt allowed/b.txt', 'cp'],
+      ['cp --target-dir=protected allowed/a.txt allowed/b.txt', 'cp'],
+      ['cp --target-dir protected allowed/a.txt allowed/b.txt', 'cp'],
+      ['cp --target=protected allowed/a.txt allowed/b.txt', 'cp'],
+      ['mv -ftprotected allowed/a.txt allowed/b.txt', 'mv'],
+      ['mv -ft protected allowed/a.txt allowed/b.txt', 'mv'],
+      ['ln -sftprotected allowed/a.txt allowed/b.txt', 'ln'],
+    ] as const) {
+      expect(extractShellIgnoreTargets(cmd).targets, cmd).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ path: 'protected/a.txt', kind: 'write', source }),
+          expect.objectContaining({ path: 'protected/b.txt', kind: 'write', source }),
+        ]),
+      );
+    }
+
+    for (const cmd of [
+      'install -d protected/sub allowed/sub',
+      'install -dm755 protected/sub allowed/sub',
+      'install -dv protected/sub allowed/sub',
+      'install --dir protected/sub allowed/sub',
+    ]) {
+      expect(extractShellIgnoreTargets(cmd).targets, cmd).toEqual([
+        expect.objectContaining({ path: 'protected/sub', kind: 'write', source: 'install' }),
+        expect.objectContaining({ path: 'allowed/sub', kind: 'write', source: 'install' }),
+      ]);
+    }
+
+    // Dynamic and glob attached target-directory flags preserve fail-closed markers
+    expect(extractShellIgnoreTargets('cp -t$DIR allowed/a.txt').targets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: '$DIR', kind: 'write', dynamic: true, source: 'cp' }),
+      ]),
+    );
+    expect(extractShellIgnoreTargets('cp -t* allowed/a.txt').targets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: '*', kind: 'write', hasGlob: true, source: 'cp' }),
+      ]),
+    );
+
+    // Negative controls: -Stfoo suffix value containing 't', touch -t timestamp, and in-scope -tallowed
+    expect(extractShellIgnoreTargets('cp -Stfoo allowed/a.txt allowed/b.txt').targets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'allowed/a.txt', kind: 'read', source: 'cp' }),
+        expect.objectContaining({ path: 'allowed/b.txt', kind: 'write', source: 'cp' }),
+      ]),
+    );
+    expect(extractShellIgnoreTargets('cp -Stfoo allowed/a.txt allowed/b.txt').targets.some((t) => t.path.startsWith('foo/'))).toBe(false);
+    expect(extractShellIgnoreTargets('touch -t 202601010000 allowed/a.txt').targets).toEqual([
+      expect.objectContaining({ path: 'allowed/a.txt', kind: 'write', source: 'touch' }),
+    ]);
+    expect(extractShellIgnoreTargets('cp -tallowed allowed/a.txt').targets).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'allowed/a.txt', kind: 'read', source: 'cp' }),
+        expect.objectContaining({ path: 'allowed/a.txt', kind: 'write', source: 'cp' }),
+      ]),
+    );
+  });
+
   it('returns no file targets for benign developer commands', () => {
     for (const cmd of ['npm test', 'git status', 'tsc --noEmit', 'echo hello', 'pwd']) {
       expect(extractShellIgnoreTargets(cmd).targets, cmd).toEqual([]);

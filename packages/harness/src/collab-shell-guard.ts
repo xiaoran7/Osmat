@@ -30,6 +30,7 @@ import {
 } from './collab-shell-cwd.js';
 import {
   collectPositionalArgs,
+  hasInstallDirectoryFlag,
   normalizeShellRelPath,
   resolveCopyMoveTargets,
 } from './collab-shell-targets.js';
@@ -269,14 +270,14 @@ function inspectCommandMutation(
   }
 
   if (cmd === 'mv') {
-    const { pos, targetDir, flags } = collectPositionalArgs(args, new Set(['-S', '--suffix']));
+    const { pos, targetDir, flags } = collectPositionalArgs(args, new Set(['-S', '--suffix']), { parseTargetDir: true });
     const { valid, targets } = resolveCopyMoveTargets({ pos, targetDir, flags, includeSources: true });
     return makeMutation('shell_mv', targets, !valid || viaXargs ? 'mv has dynamic or incomplete source/destination paths.' : undefined);
   }
 
   if (cmd === 'cp' || cmd === 'ln') {
     const valueFlags = cmd === 'cp' ? new Set(['-S', '--suffix', '--preserve', '--no-preserve']) : new Set(['-S', '--suffix']);
-    const { pos, targetDir, flags } = collectPositionalArgs(args, valueFlags);
+    const { pos, targetDir, flags } = collectPositionalArgs(args, valueFlags, { parseTargetDir: true });
     const { targets } = resolveCopyMoveTargets({ pos, targetDir, flags, includeSources: false });
     return makeMutation(`shell_${cmd}`, targets, targets.length === 0 || viaXargs ? `${cmd} has dynamic or incomplete destination path.` : undefined);
   }
@@ -297,8 +298,12 @@ function inspectCommandMutation(
   }
 
   if (cmd === 'install') {
-    const { pos, targetDir, flags } = collectPositionalArgs(args, new Set(['-m', '-o', '-g', '-S', '--mode', '--owner', '--group', '--suffix']));
-    const targets = flags.has('-d') || flags.has('--directory')
+    const { pos, targetDir, flags } = collectPositionalArgs(
+      args,
+      new Set(['-m', '-o', '-g', '-S', '--mode', '--owner', '--group', '--suffix']),
+      { parseTargetDir: true },
+    );
+    const targets = hasInstallDirectoryFlag(flags)
       ? pos
       : resolveCopyMoveTargets({ pos, targetDir, flags, includeSources: false }).targets;
     return makeMutation('shell_install', targets, targets.length === 0 || viaXargs ? 'install has dynamic or missing target path.' : undefined);
