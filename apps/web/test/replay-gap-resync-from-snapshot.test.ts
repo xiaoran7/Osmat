@@ -11,6 +11,8 @@ import {
   resyncSessionSnapshotOnReplayGap,
 } from '../src/state/productRunDisconnectReconciler';
 import { createRunStreamEventProcessor } from '../src/state/productRunStreamProcessor';
+import { reconcileReplyAnchor } from '../src/state/productRunReconciliation';
+import { readHistoryStart, readMessageAnchor, readScrollPosition, resetScrollPositionMemory, saveScrollPosition } from '../src/utils/experienceContinuity';
 import { mergeLoadedSessionIntoList } from '../src/state/productSessionTree';
 import { attachActiveProductRunStream } from '../src/state/productSseClient';
 import type { ActiveStreamingRun } from '../src/types/product';
@@ -186,6 +188,7 @@ function invokeResync(
 }
 
 afterEach(() => {
+  resetScrollPositionMemory();
   setStreamingDeltaSnapshot(null);
   resetActiveConnectionInfo();
   vi.unstubAllGlobals();
@@ -351,12 +354,24 @@ describe('replay_gap mid-run resyncFromSnapshot recovery', () => {
     expect(merged.activeLeafId).toBe('tc_2');
 
     // Finalize tail produces assistant entry anchored to tc_2 without pre-gap text
+    const scope = 'local:sess-gap';
+    const anchor = { id: 'run-gap', offset: -1200, blockIndex: 28, blockOffset: -4 };
+    saveScrollPosition(scope, 4500, 19, anchor);
     h.processor.finalizeTail();
     const afterTail = h.getSessions().find((s) => s.sessionId === 'sess-gap')!;
     const finalAssistant = afterTail.entries.find((e) => e.id === 'run-gap_assistant');
     expect(finalAssistant?.parentId).toBe('tc_2');
     expect(finalAssistant?.content).toBe('fresh answer');
     expect(finalAssistant?.thinking).toBe('fresh thinking');
+    const { liveEntries } = h.processor.getState();
+    expect(readMessageAnchor(scope)).toEqual({ ...anchor, id: 'run-gap_assistant' });
+    reconcileReplyAnchor(liveEntries, canonicalSession);
+    expect(readMessageAnchor(scope)?.id).toBe('run-gap_assistant');
+    const persisted = makeEntry('saved', 'tc_2', 'assistant', 'fresh answer');
+    reconcileReplyAnchor(liveEntries, makeSession({ activeLeafId: 'saved', entries: [persisted] }));
+    expect(readMessageAnchor(scope)).toEqual({ ...anchor, id: 'saved' });
+    expect(readScrollPosition(scope)).toBe(4500);
+    expect(readHistoryStart(scope)).toBe(19);
   });
 
   it('anchors post-gap parentId to the last canonical entry ID when canonical.activeLeafId is omitted', () => {

@@ -291,6 +291,7 @@ export function useRemoteTimelineFind({
   return {
     findQuery,
     findIndex,
+    activeFindMatch,
     announcedFindStatus,
     findBarProps,
     getActivityRevealTarget,

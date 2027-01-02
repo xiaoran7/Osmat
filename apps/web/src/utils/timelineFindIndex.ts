@@ -7,7 +7,7 @@ import type { MergedToolItem, TimelineBlock } from '../components/TimelineToolGr
 import { toolPreview } from '../components/ToolActivitySummary';
 import { visitMarkdownHighlightSegments } from '../components/markdownInlineParser';
 import { extractAllToolDiffs } from '../lib/universalDiffParser';
-import { countChatFindMatches, hasChatFindMatch } from './chatFindMatch';
+import { countChatFindMatches, mayMatchMarkdown } from './chatFindMatch';
 import { markProgrammaticInnerScroll } from './toolOutputWindow';
 import { chatReadingHeight } from './chatViewportAnchors';
 
@@ -130,9 +130,7 @@ export function countMarkdownOccurrences(
 ): number {
   const q = query.trim();
   if (!markdown || !q) return 0;
-  if (!markdown.includes('\\') && !q.includes('\n') && !q.includes('\r') && !hasChatFindMatch(markdown, q)) {
-    return 0;
-  }
+  if (!mayMatchMarkdown(markdown, q)) return 0;
   let count = 0;
   for (const segment of getMarkdownHighlightSegments(markdown, cacheSlotKey)) {
     count += countCaseInsensitiveOccurrences(segment, q);

@@ -5,6 +5,7 @@
  * Author: Tanner
  */
 import { memo, useMemo, useRef } from 'react';
+import { mayMatchMarkdown } from '../utils/chatFindMatch';
 import {
   MarkdownBlockItem,
   copyTextUniversal,
@@ -62,7 +63,8 @@ export const MarkdownView = memo(function MarkdownView({
   return (
     <div className={`remote-md-content${isStreaming ? ' is-streaming' : ''}`}>
       {blocks.map((block, idx) => (
-        <MarkdownBlockItem key={`${keyPrefix}-b-${idx}`} block={block} findQuery={findQuery} blockKey={`${keyPrefix}-${idx}`}
+        <MarkdownBlockItem key={`${keyPrefix}-b-${idx}`} block={block} blockKey={`${keyPrefix}-${idx}`}
+          findQuery={findQuery && mayMatchMarkdown(block, findQuery) ? findQuery : ''}
           isStreaming={isStreaming && idx === blocks.length - 1} />
       ))}
     </div>

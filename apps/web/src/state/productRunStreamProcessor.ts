@@ -12,6 +12,7 @@ import type {
 } from '@osmat/protocol';
 import type { ActiveStreamingRun, PendingRuntimeApproval } from '../types/product';
 import { MESSAGES, type OsmatLocale } from '../i18n/messages';
+import { rekeyMessageAnchor } from '../utils/experienceContinuity';
 import { getActiveStoreMessages, resolveActiveLocale } from '../i18n/storeToastMessages';
 import {
   buildLiveCompactionEntries, clearSessionRunUsage, recordSessionRunUsage, setStreamingDeltaSnapshot,
@@ -620,8 +621,10 @@ export function createRunStreamEventProcessor(
       flushStreamDelta();
       if (!deletedSessionIdsRef.current.has(ctx.sid) && ctx.myEpoch === runEpochRef.current && (accText.trim() || accThinking.trim())) {
         const liveDag = streamingRunRef.current?.sessionId === ctx.sid ? streamingRunRef.current.liveDagNodes : undefined;
+        const id = `${effectiveRunId}_assistant`;
+        rekeyMessageAnchor(`local:${ctx.sid}`, effectiveRunId, id);
         pushEntry({
-          id: `${effectiveRunId}_assistant`,
+          id,
           parentId: nextParentId(),
           timestamp: new Date().toISOString(),
           kind: 'assistant',

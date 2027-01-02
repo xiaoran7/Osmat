@@ -4,7 +4,7 @@
  * and full `zh` / `en` bilingual chrome.
  * Author: Tanner
  */
-import { Suspense, lazy, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { MagpieSessionRouteResponse } from '@osmat/protocol';
 import { useI18n } from '../i18n/messages';
 import { buildSiblingBranchIndex, getSessionActiveBranchEntries, type BranchSiblingInfo } from '../state/productSessionTree';
@@ -15,7 +15,7 @@ import type { OsmatChatUiPrefs } from '../state/uiPreferences';
 import type { DovetPluginStore } from '../state/useDovetPluginStore';
 import { isMagpieModeBlocked, type MagpiePluginStore } from '../state/useMagpiePluginStore';
 import type { OsmatProductStore } from '../types/product';
-import { countChatFindMatches } from '../utils/chatFindMatch';
+import { buildTimelineFindIndex } from '../utils/timelineFindIndex';
 import { EMPTY_NATIVE_WINDOW_PIN, resolveStableHistoryStart, type NativeWindowPinState } from '../utils/chatViewportAnchors';
 import { readHistoryStart } from '../utils/experienceContinuity';
 import { useBranchPagerFocusRestore } from '../utils/readingControlFocus';
@@ -25,8 +25,8 @@ import { LiveTurnProgress } from './LiveTurnProgress';
 import { IconClose } from './Icons';
 import { buildCompareSiblingMap, MultiModelCompareGroup } from './MultiModelCompareGroup';
 import { OsmatHistoricalTurns } from './OsmatHistoricalTurns';
-import type { TimelineFindHiddenTargetNotice } from './TimelineFindBar';
-import type { TimelineFindActiveState } from './TimelineFindController';
+import { formatFindStatusAnnouncement, type TimelineFindHiddenTargetNotice } from './TimelineFindBar';
+import { EMPTY_TIMELINE_FIND_STATE as EMPTY_FIND_STATE, TimelineFindController } from './TimelineFindController';
 import { JumpToLatest } from './TimelineMessageActions';
 import { TurnRestoreDialog } from './TurnRestoreDialog';
 import {
@@ -40,17 +40,6 @@ import {
 const INITIAL_WINDOW_BLOCKS = 48;
 const EMPTY_TOOL_ITEMS: MergedToolItem[] = [];
 const EMPTY_THINKING_SEGMENTS: string[] = [];
-const EMPTY_FIND_MATCH_IDS: ReadonlySet<string> = new Set();
-const EMPTY_FIND_STATE: TimelineFindActiveState = {
-  findQuery: '',
-  matchingBlockIds: EMPTY_FIND_MATCH_IDS,
-  activeFindMatch: null,
-  revealToken: 0,
-  announcedFindStatus: '',
-};
-const LazyTimelineFindController = lazy(() =>
-  import('./TimelineFindController').then((m) => ({ default: m.TimelineFindController })),
-);
 
 export { SearchHitBadge } from './SearchHitBadge';
 
@@ -74,12 +63,11 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const { locale, t } = useI18n();
   const timelineRef = useRef<HTMLDivElement | null>(null);
   const [sessionRoute, setSessionRoute] = useState<MagpieSessionRouteResponse | null>(null);
-  const [windowLimit, setWindowLimit] = useState<number>(INITIAL_WINDOW_BLOCKS);
   const [expandClicks, setExpandClicks] = useState<number>(0);
   const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState<string>('');
   const [restoreTarget, setRestoreTarget] = useState<{ entryId: string; label?: string } | null>(null);
-  const [findState, setFindState] = useState<TimelineFindActiveState>(EMPTY_FIND_STATE);
+  const [findState, setFindState] = useState(EMPTY_FIND_STATE);
   useEffect(() => {
     if (!store.findInChatOpen) setFindState(EMPTY_FIND_STATE);
   }, [store.findInChatOpen]);
@@ -202,38 +190,17 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
 
   const rawFindQuery = store.findInChatOpen ? store.findInChatQuery.trim() : '';
   const findQuery = store.findInChatOpen ? (findState.findQuery || rawFindQuery) : '';
-  const ssrFindSummary = typeof window === 'undefined' && store.findInChatOpen && findQuery && findState.findQuery !== findQuery
-    ? (() => {
-        const ids = new Set<string>();
-        let total = 0;
-        for (const b of visibleBlocks) {
-          if (b.kind !== 'entry') continue;
-          const c = countChatFindMatches(b.entry.content ?? '', findQuery)
-            + (showReasoning ? countChatFindMatches(b.entry.thinking ?? '', findQuery) : 0);
-          if (c > 0) {
-            ids.add(b.entry.id);
-            total += c;
-          }
-        }
-        return { ids, total };
-      })()
+  const ssrFindIndex = typeof window === 'undefined' && findQuery
+    ? buildTimelineFindIndex(visibleBlocks, findQuery, showReasoning)
     : null;
-  const matchingBlockIds = store.findInChatOpen
-    ? (findState.findQuery === findQuery
-      ? findState.matchingBlockIds
-      : (ssrFindSummary ? ssrFindSummary.ids : EMPTY_FIND_MATCH_IDS))
-    : EMPTY_FIND_MATCH_IDS;
+  const matchingBlockIds = ssrFindIndex?.matchingBlockIds ?? (store.findInChatOpen && findState.findQuery === findQuery
+    ? findState.matchingBlockIds
+    : EMPTY_FIND_STATE.matchingBlockIds);
   const activeFindMatch = store.findInChatOpen ? findState.activeFindMatch : null;
   const revealToken = store.findInChatOpen ? findState.revealToken : 0;
-  const announcedFindStatus = store.findInChatOpen
-    ? (findState.announcedFindStatus || (ssrFindSummary
-      ? (ssrFindSummary.total === 0
-        ? (locale === 'en' ? `No matches for "${findQuery}"` : `未找到与 "${findQuery}" 匹配的内容`)
-        : (locale === 'en'
-          ? `${ssrFindSummary.total} ${ssrFindSummary.total === 1 ? 'match' : 'matches'} for "${findQuery}"`
-          : `找到 ${ssrFindSummary.total} 处 "${findQuery}" 匹配`))
-      : ''))
-    : '';
+  const announcedFindStatus = ssrFindIndex
+    ? formatFindStatusAnnouncement(findQuery, ssrFindIndex.totalCount, locale)
+    : store.findInChatOpen ? findState.announcedFindStatus : '';
 
   const lastAssistantEntryId = useMemo(() => {
     for (let i = visibleBlocks.length - 1; i >= 0; i -= 1) {
@@ -246,8 +213,10 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
   const sessionScopeKey = session ? `local:${session.sessionId}` : '';
   const windowPinRef = useRef<NativeWindowPinState>(EMPTY_NATIVE_WINDOW_PIN);
   // While reading, keep the first rendered block fixed as new turns arrive or display prefs toggle.
+  const restoredStart = readHistoryStart(sessionScopeKey) ?? visibleBlocks.length;
+  const [windowLimit, setWindowLimit] = useState(Math.max(INITIAL_WINDOW_BLOCKS, visibleBlocks.length - restoredStart));
   const defaultHiddenEarlierCount = activeJumpTarget ? 0 : Math.min(
-    readHistoryStart(sessionScopeKey) ?? visibleBlocks.length,
+    restoredStart,
     Math.max(0, visibleBlocks.length - windowLimit),
   );
   const windowPrefKey = `${effectiveShowToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}`;
@@ -284,8 +253,13 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     : '';
   const contentVersion = `${entries.length}:${activeTodos.length}:${isStreamingSession ? 1 : 0}:${liveCompareStatusKey}:${session?.activeLeafId ?? ''}:${windowPrefKey}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
-  const deferredHeights = useTurnLayout(getScrollContainer, store.findInChatOpen || activeJumpTarget || editingEntryId ? undefined : allEntries,
-    sessionScopeKey, `${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length);
+  const matchBlock = activeFindMatch && visibleBlocks[activeFindMatch.blockIndex];
+  const deferredHeights = useTurnLayout(getScrollContainer, activeJumpTarget || editingEntryId ? undefined : allEntries,
+    sessionScopeKey, `${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length, {
+      matchTurn: matchBlock ? turns.findIndex(turn => turn.items.includes(matchBlock)) : -1,
+      keepTail: isStreamingSession,
+      finding: store.findInChatOpen,
+    });
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost: getScrollContainer,
     sessionScopeKey,
@@ -563,54 +537,35 @@ export const OsmatRemoteTimeline = memo(function OsmatRemoteTimeline({
     </div>
   );
 
-  const ssrFindFallback = ssrFindSummary ? (
-    <div className="chat-find-bar-slot">
-      <div className="chat-find-bar" role="search" aria-label={t.findInChat}>
-        <span className="pill tabular timeline-find-count" aria-hidden="true">
-          {ssrFindSummary.total > 0 ? `1 / ${ssrFindSummary.total}` : '0 / 0'}
-        </span>
-        <button type="button" disabled={ssrFindSummary.total === 0} aria-label={locale === 'en' ? 'Previous match' : '上一个匹配'} />
-        <button type="button" disabled={ssrFindSummary.total === 0} aria-label={locale === 'en' ? 'Next match' : '下一个匹配'} />
-      </div>
-      {localHiddenToolNotice ? renderHiddenToolNotice(localHiddenToolNotice) : null}
-    </div>
-  ) : localHiddenToolNotice ? (
-    <div className="timeline-find-bar-slot">
-      {renderHiddenToolNotice(localHiddenToolNotice)}
-    </div>
-  ) : null;
-
   return (
     <>
       {store.findInChatOpen ? (
-        <Suspense fallback={ssrFindFallback}>
-          <LazyTimelineFindController
-            visibleBlocks={visibleBlocks}
-            optionsKey={windowPrefKey}
-            showReasoning={showReasoning}
-            storeFindQuery={store.findInChatQuery}
-            sessionId={sessionId}
-            locale={locale}
-            findLabel={t.findInChat}
-            clearLabel={locale === 'en' ? 'Clear search' : '清空搜索'}
-            closeLabel={locale === 'en' ? 'Done' : '完成'}
-            timelineRef={timelineRef}
-            hiddenEarlierCount={hiddenEarlierCount}
-            getScrollContainer={getScrollContainer}
-            jumpToMessage={viewportStage.jumpToMessage}
-            keepAnchorPosition={viewportStage.keepAnchorPosition}
-            notifyStreamingFrame={viewportStage.notifyStreamingFrame}
-            onExpandHistoryForMatch={expandHistoryForMatch}
-            onFindStateChange={setFindState}
-            hasMoreOlder={Boolean(store.activeSessionPagination?.hasMoreOlder)}
-            unloadedOlderCount={unloadedOlderCount}
-            loadingOlderHistory={loadingOlder}
-            olderHistoryError={olderHistoryError}
-            onLoadFullHistory={loadFullHistory ? handleLoadFullHistory : undefined}
-            onClose={closeFindInChat}
-            hiddenTargetNotice={localHiddenToolNotice}
-          />
-        </Suspense>
+        <TimelineFindController
+          visibleBlocks={visibleBlocks}
+          optionsKey={windowPrefKey}
+          showReasoning={showReasoning}
+          storeFindQuery={store.findInChatQuery}
+          sessionId={sessionId}
+          locale={locale}
+          findLabel={t.findInChat}
+          clearLabel={locale === 'en' ? 'Clear search' : '清空搜索'}
+          closeLabel={locale === 'en' ? 'Done' : '完成'}
+          timelineRef={timelineRef}
+          hiddenEarlierCount={hiddenEarlierCount}
+          getScrollContainer={getScrollContainer}
+          jumpToMessage={viewportStage.jumpToMessage}
+          keepAnchorPosition={viewportStage.keepAnchorPosition}
+          notifyStreamingFrame={viewportStage.notifyStreamingFrame}
+          onExpandHistoryForMatch={expandHistoryForMatch}
+          onFindStateChange={setFindState}
+          hasMoreOlder={Boolean(store.activeSessionPagination?.hasMoreOlder)}
+          unloadedOlderCount={unloadedOlderCount}
+          loadingOlderHistory={loadingOlder}
+          olderHistoryError={olderHistoryError}
+          onLoadFullHistory={loadFullHistory ? handleLoadFullHistory : undefined}
+          onClose={closeFindInChat}
+          hiddenTargetNotice={localHiddenToolNotice}
+        />
       ) : localHiddenToolNotice ? (
         <div className="timeline-find-bar-slot">
           {renderHiddenToolNotice(localHiddenToolNotice)}
