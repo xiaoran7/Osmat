@@ -5,10 +5,10 @@
  * Author: Tanner
  */
 import { parseDiscoveredModelsPayload } from '@osmat/plugins/model-discovery-pipeline';
-import { isHarnessMode, isModelStrengthProfile, isPermissionPolicy, isReasoningEffort, truncateSessionTreeEntries } from '@osmat/protocol';
+import { isHarnessMode, isModelStrengthProfile, isPermissionPolicy, isReasoningEffort, normalizeGenerationParams, truncateSessionTreeEntries } from '@osmat/protocol';
 import type {
   DeclarativeMemoryState, EmbeddedAgentDescriptor, ExecutionPlane, FileCheckpointRecord,
-  GatewayModelAdapter, HarnessMode, ModelDescriptor, ModelStrengthProfile, NativeShizukuLiveStatus,
+  GatewayModelAdapter, HarnessMode, ModelDescriptor, ModelGenerationParams, ModelStrengthProfile, NativeShizukuLiveStatus,
   NativeTermuxLiveStatus, PermissionPolicy, PersistentChatSession, ProductHostCapabilities, ResolvedHarnessMode,
   SessionEntryKind, SessionTreeEntry, SkillDocument, TerminalEngineKind, TerminalExecResult,
   TodoChecklistItem, TodoChecklistStatus, WireImageAttachment, WorkspaceDirectoryEntry,
@@ -100,6 +100,7 @@ export interface AndroidSessionOverlay {
   modelId?: string;
   harnessMode?: HarnessMode;
   permissionPolicy?: PermissionPolicy | null;
+  generationParams?: ModelGenerationParams | null;
   executionPlane?: ExecutionPlane;
   strengthProfile?: ModelStrengthProfile;
   workspacePath?: string;
@@ -543,6 +544,9 @@ export function mapAndroidRecordToSession(
   const rawHarness = isHarnessMode(raw.harnessMode) ? raw.harnessMode : undefined;
   const rawPerm = isPermissionPolicy(raw.permissionPolicy) ? raw.permissionPolicy : undefined;
   const permissionPolicy = raw.permissionPolicy === null ? undefined : (rawPerm ?? (isPermissionPolicy(meta.permissionPolicy) ? meta.permissionPolicy : undefined));
+  const generationParams = raw.generationParams === null
+    ? undefined
+    : (normalizeGenerationParams(raw.generationParams) ?? normalizeGenerationParams(meta.generationParams));
   const rawPlane = typeof raw.executionPlane === 'string' && VALID_EXEC_PLANES.has(raw.executionPlane as ExecutionPlane)
     ? (raw.executionPlane as ExecutionPlane) : undefined;
   const rawProfile = isModelStrengthProfile(raw.strengthProfile) ? raw.strengthProfile : undefined;
@@ -588,6 +592,7 @@ export function mapAndroidRecordToSession(
     harnessMode: rawHarness ?? meta.harnessMode ?? 'auto',
     ...(permissionPolicy ? { permissionPolicy } : {}),
     effort: isReasoningEffort(raw.effort) ? raw.effort : '',
+    ...(generationParams ? { generationParams } : {}),
     executionPlane: rawPlane ?? meta.executionPlane ?? 'phone-direct-api',
     createdAt: toIsoTimestamp(raw.createdAt, createdMs),
     updatedAt: toIsoTimestamp(raw.updatedAt, updatedMs),
@@ -612,6 +617,7 @@ export function syncAndroidSessionOverlay(session: PersistentChatSession): void 
     ...(session.modelId ? { modelId: session.modelId } : {}),
     harnessMode: session.harnessMode,
     permissionPolicy: session.permissionPolicy ?? null,
+    generationParams: normalizeGenerationParams(session.generationParams) ?? null,
     executionPlane: session.executionPlane,
     ...(session.strengthProfile ? { strengthProfile: session.strengthProfile } : {}),
     ...(session.workspacePath !== undefined ? { workspacePath: session.workspacePath } : {}),
