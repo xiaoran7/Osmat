@@ -184,4 +184,88 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
       expect(extractStaticShellMutatingTargets(cmd), `targets: ${cmd}`).toEqual([]);
     }
   });
+
+  it('matches abbreviated GNU gawk long and -W options and fails closed on file-writing, unknown, or ambiguous flags', () => {
+    const blockedAbbrevCases = [
+      // Abbreviated GNU long options
+      'gawk --so=\'BEGIN{print "canary" > "package.json"}\'',
+      'gawk --so \'BEGIN{print "canary" > "package.json"}\'',
+      'gawk --fil=script.awk src/ok.ts',
+      'gawk --fil script.awk src/ok.ts',
+      'gawk --ex=script.awk src/ok.ts',
+      'gawk --ex script.awk src/ok.ts',
+      'gawk --in=inplace \'{ print }\' package.json',
+      'gawk --in inplace \'{ print }\' package.json',
+      'gawk --in=custom.awk \'{ print }\' src/ok.ts',
+      'gawk --lo=filefuncs \'{ print }\' src/ok.ts',
+      'gawk --lo filefuncs \'{ print }\' src/ok.ts',
+      // Abbreviated -W options
+      'gawk -W so=\'BEGIN{print "canary" > "package.json"}\'',
+      'gawk -W fil=script.awk src/ok.ts',
+      'gawk -W ex=script.awk src/ok.ts',
+      'gawk -W in=inplace \'{ print }\' package.json',
+      'gawk -W lo=filefuncs \'{ print }\' src/ok.ts',
+      'gawk -W unknown \'{ print }\' src/ok.ts',
+      'gawk -W s \'{ print }\' src/ok.ts',
+      // File-writing gawk long options (full and abbreviated)
+      'gawk --dump-variables \'{ print }\' src/ok.ts',
+      'gawk --du=package.json \'{ print }\' src/ok.ts',
+      'gawk --pretty-print=package.json \'{ print }\' src/ok.ts',
+      'gawk --pre=package.json \'{ print }\' src/ok.ts',
+      'gawk --profile=package.json \'{ print }\' src/ok.ts',
+      'gawk --pro=package.json \'{ print }\' src/ok.ts',
+      'gawk --gen-pot \'{ print }\' src/ok.ts',
+      'gawk -W du=package.json \'{ print }\' src/ok.ts',
+      // Unknown and ambiguous -- options
+      'gawk --unknown-flag \'{ print $1 }\' src/ok.ts',
+      'gawk --fi=script.awk src/ok.ts',
+      'gawk --pr=package.json \'{ print }\' src/ok.ts',
+      'gawk --s \'{ print $1 }\' src/ok.ts',
+    ];
+
+    for (const cmd of blockedAbbrevCases) {
+      const ro = detectDestructiveGitCommand(cmd, 'readonly');
+      expect(ro.blocked, `readonly: ${cmd}`).toBe(true);
+      expect(ro.code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+
+      const scoped = detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope);
+      expect(scoped.blocked, `scoped_shared: ${cmd}`).toBe(true);
+      expect(scoped.code, `scoped_shared: ${cmd}`).toBe('OUT_OF_SCOPE');
+    }
+
+    // Abbreviated --so= with destructive git inside system() must block in isolated_worktree too
+    const worktreeGit = detectDestructiveGitCommand(
+      'gawk --so=\'BEGIN{system("git push --force")}\'',
+      'isolated_worktree',
+    );
+    expect(worktreeGit.blocked).toBe(true);
+    expect(worktreeGit.code).toBe('DESTRUCTIVE_GIT_BLOCKED');
+
+    // In-scope abbreviated --in=inplace and --so= writes stay allowed in scoped_shared
+    for (const cmd of [
+      'gawk --in=inplace \'{ print }\' src/ok.ts',
+      'gawk --so=\'BEGIN{print "ok" > "src/out.ts"}\'',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').code, `readonly: ${cmd}`).toBe('READONLY_MODE');
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `in-scope: ${cmd}`).toBe(false);
+    }
+
+    // Legitimate read-only GNU gawk long flags (including exact 'lint' vs 'lint-old') remain allowed
+    for (const cmd of [
+      'gawk --field-separator : \'{ print $1 }\' src/ok.ts',
+      'gawk --fie=: \'{ print $1 }\' src/ok.ts',
+      'gawk --assign limit=10 \'$1 > limit { print $1 }\' src/ok.ts',
+      'gawk --posix --sandbox \'{ print $1 }\' src/ok.ts',
+      'gawk --lint --traditional \'{ print $1 }\' src/ok.ts',
+      'gawk --lint=fatal \'{ print $1 }\' src/ok.ts',
+      'gawk --lint-old \'{ print $1 }\' src/ok.ts',
+      'gawk --so=\'{ print $1 }\' src/ok.ts',
+      'gawk -W compat \'{ print $1 }\' src/ok.ts',
+      'gawk --version',
+      'gawk --help',
+    ]) {
+      expect(detectDestructiveGitCommand(cmd, 'readonly').blocked, `readonly: ${cmd}`).toBe(false);
+      expect(detectDestructiveGitCommand(cmd, 'scoped_shared', srcScope).blocked, `scoped_shared: ${cmd}`).toBe(false);
+    }
+  });
 });
