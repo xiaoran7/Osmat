@@ -72,11 +72,11 @@ function skipDelimitedRegex(src: string, startIdx: number, delim: string): numbe
       i += 2;
       continue;
     }
+    if (ch === delim) return i + 1;
     if (ch === '[') {
       i = skipBracketExpression(src, i);
       continue;
     }
-    if (ch === delim) return i + 1;
     i += 1;
   }
   return i;
