@@ -672,6 +672,7 @@ export const TimelineFindBar = memo(function TimelineFindBar({
   }
 
   useEffect(() => {
+    if (canAutoFocusInput()) focusWithoutScroll(inputRef.current);
     restoredOnCloseRef.current = false;
     return () => {
       if (restoredOnCloseRef.current) return;
@@ -710,7 +711,6 @@ export const TimelineFindBar = memo(function TimelineFindBar({
       <input
         ref={inputRef}
         type="search"
-        autoFocus={canAutoFocusInput()}
         placeholder={locale === 'en' ? 'Find in conversation…' : '在当前对话中搜索关键词…'}
         aria-label={findLabel}
         value={query}

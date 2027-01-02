@@ -6,6 +6,7 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from 'react';
 import type { PersistentChatSession, SessionTreeEntry, TodoChecklistItem } from '@osmat/protocol';
 import type { ConnectionRuntimeMode } from '../types/product';
+import { rekeyMessageAnchor } from '../utils/experienceContinuity';
 import { fetchProductSession, persistLocalSessionTurn, sortSessionsList } from './productApiClient';
 import { mergeSessionEntriesPreservingLive } from './productSessionTree';
 import { findCanonicalPersistedUserEntry } from './productRunSnapshotCompletion';
@@ -78,6 +79,15 @@ export function reconcileServerHubPostRunSession(params: {
   };
 }
 
+export function reconcileReplyAnchor(liveEntries: readonly SessionTreeEntry[], session: PersistentChatSession): void {
+  const reply = liveEntries.at(-1);
+  const persisted = session.entries.at(-1);
+  if (reply?.kind !== 'assistant' || persisted?.kind !== 'assistant' || reply.id === persisted.id) return;
+  if (session.activeLeafId && session.activeLeafId !== persisted.id) return;
+  if (reply.content?.trim() !== persisted.content?.trim()) return;
+  rekeyMessageAnchor(`local:${session.sessionId}`, reply.id, persisted.id);
+}
+
 export async function settlePostRunSession(params: {
   captureRunPage?: CaptureRunPage;
   connectionMode: ConnectionRuntimeMode;
@@ -114,6 +124,7 @@ export async function settlePostRunSession(params: {
           canonical, liveEntries, sawRunError, userEntry, adoptedUserEntryId, preRunEntryIds,
         });
         if (nextSess.entries.length > 0) {
+          reconcileReplyAnchor(liveEntries, nextSess);
           setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sessionId ? nextSess : s))));
           if (!params.captureRunPage && !nextSess.entries[0]?.parentId) {
             markSessionHistoryComplete?.(sessionId, nextSess.entries.length);
@@ -129,6 +140,7 @@ export async function settlePostRunSession(params: {
     if (myEpoch === runEpochRef.current) {
       if (!deletedSessionIdsRef.current.has(sessionId) && canonical && canonical.entries.length > 0) {
         syncAndroidSessionOverlay(canonical);
+        reconcileReplyAnchor(liveEntries, canonical);
         setSessions((prev) => sortSessionsList(prev.map((s) => (s.sessionId === sessionId ? canonical : s))));
         markSessionHistoryComplete?.(sessionId, canonical.entries.length);
       }

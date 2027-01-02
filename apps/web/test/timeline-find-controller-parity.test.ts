@@ -84,6 +84,10 @@ vi.mock('react', async () => {
       const idx = h.cursor++;
       h.pendingEffects.push({ index: idx, create, deps });
     },
+    useLayoutEffect(create: () => void | (() => void), deps?: unknown[]) {
+      if (!activeHarness) return actual.useLayoutEffect(create, deps);
+      activeHarness.pendingEffects.push({ index: activeHarness.cursor++, create, deps });
+    },
   };
 });
 

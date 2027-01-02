@@ -660,6 +660,13 @@ export function readMessageAnchor(scopeKey: string): MessageAnchor | undefined {
   return typeof val === 'object' ? val.anchor : undefined;
 }
 
+export function rekeyMessageAnchor(scopeKey: string, fromId: string, toId: string): void {
+  if (fromId === toId) return;
+  const anchor = readMessageAnchor(scopeKey);
+  if (anchor?.id !== fromId) return;
+  saveScrollPosition(scopeKey, readScrollPosition(scopeKey), readHistoryStart(scopeKey), { ...anchor, id: toId });
+}
+
 export function migrateScrollPosition(
   fromScopeKey: string,
   toScopeKey: string,

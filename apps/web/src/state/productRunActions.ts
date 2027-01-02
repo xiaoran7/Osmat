@@ -22,7 +22,7 @@ import {
   createQueuedFollowUpItem, getSessionActiveBranchEntries, knownSessionEntryCount,
   resolveAttachmentScopeKey, resolveSubmittedUserParentId, settleSessionQueue,
 } from './productSessionTree';
-import { settlePostRunSession } from './productRunReconciliation';
+import { reconcileReplyAnchor, settlePostRunSession } from './productRunReconciliation';
 import { fetchRunSnapshot } from './productSessionPagination';
 import {
   branchProductSession, createProductSession, fetchProductJson, getActiveConnectionInfo,
@@ -627,6 +627,7 @@ export function useProductRunActions(deps: ProductRunActionsDeps) {
           if (myEpoch === runEpochRef.current) {
             if (!deletedSessionIdsRef.current.has(cleanId) && canonical && canonical.entries.length > 0) {
               if (connectionMode === 'android-standalone') syncAndroidSessionOverlay(canonical);
+              reconcileReplyAnchor(processor.getState().liveEntries, canonical);
               setSessions((prev) => sortSessionsList(
                 prev.some((s) => s.sessionId === cleanId) ? prev.map((s) => (s.sessionId === cleanId ? canonical : s)) : [canonical, ...prev],
               ));

@@ -1,10 +1,8 @@
 /**
- * Deferred Find-in-Chat controller (`TimelineFindController.tsx`).
- * Lazy-loaded by `OsmatRemoteTimeline.tsx` only when Find-in-Chat opens so
- * `TimelineFindBar` and `timelineFindIndex` stay out of the initial entry chunk.
+ * Find-in-Chat controller (`TimelineFindController.tsx`).
  * Author: Tanner
  */
-import { memo, useCallback, useEffect, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, type RefObject } from 'react';
 import {
   scanTimelineBlockMatches,
   type TimelineFindMatch,
@@ -129,7 +127,7 @@ export const TimelineFindController = memo(function TimelineFindController({
     onClose,
   });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onFindStateChange({
       findQuery,
       matchingBlockIds: findIndex.matchingBlockIds,

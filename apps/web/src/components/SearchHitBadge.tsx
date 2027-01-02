@@ -1,7 +1,5 @@
 /**
  * Compact search-jump indicator badge (`SearchHitBadge.tsx`).
- * Extracted from `TimelineFindBar.tsx` so `OsmatRemoteTimeline` can defer
- * Find-in-Chat indexing and overlay UI until opened.
  * Author: Tanner
  */
 import { IconClose } from './Icons';

@@ -132,6 +132,7 @@ function* viewportCards(host: HTMLElement, top: number, bottom: number) {
     else end = middle;
   }
   for (let index = start - 1; index >= 0; index--) {
+    if (rows[index]!.matches('[data-turn-gap]')) continue;
     const stable = rowCards(rows[index]!).findLast(card =>
       card.dataset.messageId && !isVolatileAnchorId(card.dataset.messageId) && card.offsetHeight);
     if (stable) {

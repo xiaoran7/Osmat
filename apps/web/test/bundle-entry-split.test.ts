@@ -19,7 +19,7 @@ import {
 
 const WEB_SRC_DIR = path.resolve(__dirname, '../src');
 
-function collectGatewayStaticImports(): { srcFiles: string[]; externalSpecs: string[] } {
+function collectStaticImports(entry: string): { srcFiles: string[]; externalSpecs: string[] } {
   const visited = new Set<string>();
   const externalSpecs = new Set<string>();
   const resolveImport = (fromFile: string, spec: string): string | null => {
@@ -48,7 +48,7 @@ function collectGatewayStaticImports(): { srcFiles: string[]; externalSpecs: str
       if (target) walk(target);
     }
   };
-  walk(path.join(WEB_SRC_DIR, 'main.tsx'));
+  walk(path.join(WEB_SRC_DIR, entry));
   return {
     srcFiles: [...visited].filter((f) => f.startsWith(WEB_SRC_DIR)).map((f) => path.relative(WEB_SRC_DIR, f).replace(/\\/g, '/')),
     externalSpecs: [...externalSpecs],
@@ -81,7 +81,7 @@ describe('gateway entry split and protocol image token constant', () => {
   });
 
   it('keeps gateway entry static graph free of workbench stores, non-gateway CSS, and plugin runtimes', () => {
-    const { srcFiles, externalSpecs } = collectGatewayStaticImports();
+    const { srcFiles, externalSpecs } = collectStaticImports('main.tsx');
     const cssFiles = srcFiles.filter((f) => f.endsWith('.css')).sort();
     expect(cssFiles).toEqual(['styles/cds-tokens.css', 'styles/platform-gateway.css']);
     const allowedGatewayStateHelpers = new Set(['state/bootstrapSwrCache.ts', 'state/productSessionTree.ts']);
@@ -100,9 +100,11 @@ describe('gateway entry split and protocol image token constant', () => {
     expect(appSrc).not.toMatch(/^\s*import\s+(?!type\b).*useDovetPluginStore/m);
     expect(appSrc).not.toMatch(/^\s*import\s+(?!type\b).*useMagpiePluginStore/m);
 
-    const timelineSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'components/OsmatRemoteTimeline.tsx'), 'utf8');
-    expect(timelineSrc).not.toMatch(/^\s*import\s+(?!type\b).*TimelineFindBar/m);
-    expect(timelineSrc).not.toMatch(/^\s*import\s+(?!type\b).*timelineFindIndex/m);
+    const { srcFiles } = collectStaticImports('App.tsx');
+    expect(srcFiles).not.toContain('components/OsmatRemoteTimeline.tsx');
+    expect(srcFiles).not.toContain('components/TimelineFindController.tsx');
+    expect(srcFiles).not.toContain('components/TimelineFindBar.tsx');
+    expect(srcFiles).not.toContain('utils/timelineFindIndex.ts');
   });
 
   it('invokes registered tenant reset hooks via zero-store platformCacheReset registry', () => {

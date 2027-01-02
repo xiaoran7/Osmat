@@ -58,3 +58,7 @@ export function hasChatFindMatch(text: string, query: string): boolean {
   re.lastIndex = 0;
   return re.test(text);
 }
+
+export function mayMatchMarkdown(markdown: string, query: string): boolean {
+  return markdown.includes('\\') || query.includes('\n') || query.includes('\r') || hasChatFindMatch(markdown, query);
+}

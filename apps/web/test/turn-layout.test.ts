@@ -50,20 +50,22 @@ function timeline() {
   };
   const getHost = () => host as unknown as HTMLElement;
   const view = { source: messages as typeof messages | undefined, layout: 'default', scope: 'local:test' };
+  const options = { keepTail: false, finding: false, matchTurn: -1 };
   const enter = () => hooks.mount(() => {
-    gaps = useTurnLayout(getHost, view.source, view.scope, view.layout, rows.length);
+    gaps = useTurnLayout(getHost, view.source, view.scope, view.layout, rows.length, options);
     return gaps;
   });
   expect(enter().get()).toBeUndefined();
   resize!();
-  return { host, list, style, view, enter, resize: () => resize() };
+  return { host, list, style, view, options, enter, resize: () => resize() };
 }
 
-it('retains exact space, the reading window, dynamic rows and the tail; reveals jumps without evicting visited turns', async () => {
+it('retains exact space and dynamic rows, and reveals jumps without evicting visited turns', async () => {
   const { host, enter, view } = timeline();
   const session = enter();
   expect(session.get()?.[0]).toBe(256.5);
-  for (const index of [2, 29, 30, 31, 32, 59]) expect(session.get()?.[index]).toBe(0);
+  for (const index of [2, 29, 30, 31, 32]) expect(session.get()?.[index]).toBe(0);
+  expect(session.get()?.[59]).toBe(256.5);
   host.scrollTop = 0;
   host.dispatchEvent(new Event('scroll'));
   await Promise.resolve();
@@ -75,6 +77,44 @@ it('retains exact space, the reading window, dynamic rows and the tail; reveals 
   expect(session.rerender()).toBeUndefined();
   view.source = source;
   expect(session.rerender()).toBeUndefined();
+});
+
+it('keeps a live tail mounted and restores an idle tail when scrolled to the end', async () => {
+  const { host, enter, options } = timeline();
+  options.keepTail = true;
+  expect(enter().get()?.[59]).toBe(0);
+  options.keepTail = false;
+  const session = enter();
+  expect(session.get()?.[59]).toBe(256.5);
+  host.scrollTop = 16180;
+  host.dispatchEvent(new Event('scroll'));
+  await Promise.resolve();
+  expect(session.get()?.[59]).toBe(0);
+  expect(session.get()?.[30]).toBe(0);
+});
+
+it('opening find keeps gaps and stepping mounts only the requested turns before scrolling', async () => {
+  const { enter, options, host } = timeline();
+  const session = enter();
+  const initial = session.get();
+  options.finding = true;
+  expect(session.rerender()).toBe(initial);
+  for (const index of [0, 59, 0]) {
+    options.matchTurn = index;
+    session.rerender();
+    await Promise.resolve();
+    expect(session.get()?.[index]).toBe(0);
+    expect(session.get()?.[1]).toBe(256.5);
+    expect(session.get()?.[58]).toBe(256.5);
+  }
+  options.finding = false;
+  options.matchTurn = -1;
+  session.rerender();
+  host.scrollTop = 0;
+  host.dispatchEvent(new Event('scroll'));
+  await Promise.resolve();
+  for (const index of [0, 1, 30, 59]) expect(session.get()?.[index]).toBe(0);
+  expect(session.get()?.[58]).toBe(256.5);
 });
 
 it('discards gaps on resize or if the saved message cannot be found', async () => {

@@ -14,11 +14,11 @@ interface MeasuredTurns {
 
 const measuredTurns = new WeakMap<readonly unknown[], MeasuredTurns>();
 const MIN_TURNS = 25;
-const BUFFER_SCREENS = 2;
+const REVEAL_DISTANCE = 0.5;
 
 function deferredTurnHeights(saved: MeasuredTurns, top: number) {
-  const start = top - saved.viewport * BUFFER_SCREENS;
-  const end = top + saved.viewport * (1 + BUFFER_SCREENS);
+  const start = top - saved.viewport * REVEAL_DISTANCE;
+  const end = top + saved.viewport * (1 + REVEAL_DISTANCE);
   return saved.rows.map(row => row.top + row.height < start || row.top > end ? row.height : 0);
 }
 
@@ -27,15 +27,20 @@ function takeNearbyGaps(gaps: HTMLElement[], { top, bottom, height }: DOMRect) {
   let end = gaps.length;
   while (start < end) {
     const mid = (start + end) >>> 1;
-    if (gaps[mid]!.getBoundingClientRect().bottom < top - height / 2) start = mid + 1;
+    if (gaps[mid]!.getBoundingClientRect().bottom < top - height * REVEAL_DISTANCE) start = mid + 1;
     else end = mid;
   }
-  if (start === gaps.length || gaps[start]!.getBoundingClientRect().top > bottom + height / 2) return;
-  const buffer = height * BUFFER_SCREENS;
-  while (start && gaps[start - 1]!.getBoundingClientRect().bottom >= top - buffer) start--;
+  if (start === gaps.length || gaps[start]!.getBoundingClientRect().top > bottom + height * REVEAL_DISTANCE) return;
+  while (start && gaps[start - 1]!.getBoundingClientRect().bottom >= top - height) start--;
   end = start;
-  while (end < gaps.length && gaps[end]!.getBoundingClientRect().top <= bottom + buffer) end++;
-  return gaps.splice(start, end - start).map(row => Number(row.dataset.turnGap));
+  while (end < gaps.length && gaps[end]!.getBoundingClientRect().top <= bottom + height) end++;
+  return gaps.slice(start, end).map(row => Number(row.dataset.turnGap));
+}
+
+function revealTurns(plan: { source: readonly unknown[]; saved: MeasuredTurns; heights: number[] }, indices: number[]) {
+  const heights = plan.heights.slice();
+  for (const index of indices) heights[index] = 0;
+  if (heights.some(Boolean)) return { ...plan, heights };
 }
 
 export function useTurnLayout(
@@ -44,25 +49,31 @@ export function useTurnLayout(
   scope: string,
   layoutKey: string,
   count: number,
+  { matchTurn = -1, keepTail = false, finding = false } = {},
 ) {
   const layout = `${scope}:${layoutKey}`;
   const [plan, setPlan] = useState(() => {
-    const saved = source && count >= MIN_TURNS && measuredTurns.get(source);
+    if (!source || count < MIN_TURNS) return;
+    const saved = measuredTurns.get(source);
     if (!saved || saved.layout !== layout || saved.rows.length !== count || saved.zoom !== getActiveCssZoom()) return;
     const top = readScrollPosition(scope);
     if (top === null) return;
     const heights = deferredTurnHeights(saved, top);
+    if (keepTail) heights[count - 1] = 0;
     if (heights.some(Boolean)) return { source, saved, heights };
   });
-  const saved = plan?.saved;
   const reset = plan && (plan.source !== source || plan.saved.layout !== layout || plan.heights.length !== count);
   if (reset) setPlan(undefined);
+  else if (plan?.heights[matchTurn]) setPlan(revealTurns(plan, [matchTurn]));
+  const measure = !plan && !finding;
   useLayoutEffect(() => {
     if (!source || count < MIN_TURNS || typeof ResizeObserver === 'undefined') return;
     const host = getScrollHost();
     const list = host?.querySelector<HTMLElement>('.remote-timeline, .ah-timeline-list');
     if (!host || !list) return;
-    if (!saved) return measureTurnLayout(host, list, source, layout);
+    if (measure) return measureTurnLayout(host, list, source, layout);
+    if (!plan) return;
+    const saved = plan.saved;
     const sizeChanged = () => list.getBoundingClientRect().width !== saved.width || getActiveCssZoom() !== saved.zoom;
     const anchor = readMessageAnchor(scope);
     if (sizeChanged() || (anchor && !findMessageCard(host, anchor.id))) {
@@ -70,16 +81,11 @@ export function useTurnLayout(
       return;
     }
     const gaps = Array.from(list.querySelectorAll<HTMLElement>(':scope > [data-turn-gap]'));
-    const reveal = () => {
+    const reveal = (event?: Event) => {
+      if (event && event.target !== host) return;
       const visible = takeNearbyGaps(gaps, host.getBoundingClientRect());
       if (!visible) return;
-      const done = gaps.length === 0;
-      flushSync(() => setPlan(current => {
-        if (done || !current) return;
-        const heights = current.heights.slice();
-        for (const index of visible) heights[index] = 0;
-        return { ...current, heights };
-      }));
+      flushSync(() => setPlan(revealTurns(plan, visible)));
     };
     const observer = new ResizeObserver(() => {
       if (sizeChanged()) setPlan(undefined);
@@ -87,12 +93,12 @@ export function useTurnLayout(
     });
     observer.observe(list);
     observer.observe(host);
-    host.addEventListener('scroll', reveal, { passive: true });
+    host.addEventListener('scroll', reveal, { passive: true, capture: true });
     return () => {
       observer.disconnect();
-      host.removeEventListener('scroll', reveal);
+      host.removeEventListener('scroll', reveal, true);
     };
-  }, [getScrollHost, source, scope, layout, count, saved]);
+  }, [getScrollHost, source, scope, layout, count, plan, measure]);
   return reset ? undefined : plan?.heights;
 }
 
@@ -107,8 +113,8 @@ function measureTurnLayout(host: HTMLElement, list: HTMLElement, source: readonl
     zoom = nextZoom;
     const origin = host.getBoundingClientRect().top - host.scrollTop * zoom;
     const nodes = list.querySelectorAll<HTMLElement>(':scope > [data-turn-index]');
-    const rows = Array.from(nodes, (row, index) => {
-      if (index === nodes.length - 1 || row.querySelector(
+    const rows = Array.from(nodes, row => {
+      if (row.querySelector(
         'img:not(.ah-brand-svg), iframe, textarea, [aria-expanded="true"], details[open], [data-code-preview-toggle]',
       )) return { top: 0, height: 0 };
       const bounds = row.getBoundingClientRect();

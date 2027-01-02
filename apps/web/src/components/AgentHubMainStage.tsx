@@ -102,7 +102,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const showSuggestedReplies = Boolean(chatPrefs?.suggestedReplies);
 
   const hasQueued = (agentHub.queue?.items.length ?? 0) > 0;
-  const [windowLimit, setWindowLimit] = useState<number>(INITIAL_WINDOW_TURNS);
   const [expandClicks, setExpandClicks] = useState<number>(0);
   const [submission, setSubmission] = useState(0);
   const stageRootRef = useRef<HTMLDivElement | null>(null);
@@ -146,8 +145,10 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
       }),
     [activeItems, session.agent, mergeAdjacentTools, showReasoning, effectiveShowToolActivity, isRemoteRunning],
   );
+  const restoredStart = readHistoryStart(sessionScopeKey) ?? allTurns.length;
+  const [windowLimit, setWindowLimit] = useState(Math.max(INITIAL_WINDOW_TURNS, allTurns.length - restoredStart));
   const hiddenEarlierCount = Math.min(
-    readHistoryStart(sessionScopeKey) ?? allTurns.length,
+    restoredStart,
     Math.max(0, allTurns.length - windowLimit),
   );
   const turns = useMemo(
@@ -173,8 +174,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   const lastItemLen = (activeItems.at(-1)?.text.length ?? 0) + (activeItems.at(-1)?.output?.length ?? 0);
   const contentVersion = `${activeItems.length}:${activePendingApprovals.length}:${activePendingQuestions.length}:${isRemoteRunning ? 1 : 0}:${effectiveShowToolActivity ? 1 : 0}:${showReasoning ? 1 : 0}:${mergeAdjacentTools ? 1 : 0}:${showTimestamps ? 1 : 0}:${textSize ?? ''}`;
 
-  const deferredHeights = useTurnLayout(getScrollHost, findInChatOpen || isRemoteRunning ? undefined : activeItems,
-    sessionScopeKey, `${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length);
   const viewportStage = useOsmatChatViewportStage({
     getScrollHost,
     getExternalDetailContainer,
@@ -205,6 +204,14 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
     sessionScopeKey, hiddenEarlierCount, stageInnerRef, getScrollHost, viewportStage,
     setWindowLimit, onFindInChatOpenChange, onFindInChatQueryChange,
   });
+  const lastActiveItem = activeItems.at(-1);
+  const waitingForReply = lastActiveItem?.optimisticStatus === 'sent';
+  const deferredHeights = useTurnLayout(getScrollHost, isRemoteRunning ? undefined : activeItems,
+    sessionScopeKey, `${contentVersion}:${hiddenEarlierCount}:${isMobile}:${locale}:${chatPrefs?.wrapCode}:${chatPrefs?.zoomPct}:${showSuggestedReplies}`, turns.length, {
+      matchTurn: find.activeFindMatch ? find.activeFindMatch.blockIndex - hiddenEarlierCount : -1,
+      keepTail: waiting || waitingForReply || agentHub.hasPendingOptimisticPrompt,
+      finding: findInChatOpen,
+    });
 
   const notifyStreamingFrame = viewportStage.notifyStreamingFrame;
   useEffect(() => {
@@ -469,8 +476,6 @@ export const AgentHubMainStage = memo(function AgentHubMainStage({
   );
   const isRenderingEmpty = !turns.length && (loadingHistory || isSessionLaunching ||
     (isRemoteRunning && !agentHub.historyFailed && !activeItems.length && !agentHub.activePlanSteps.length));
-  const lastActiveItem = activeItems.at(-1);
-  const waitingForReply = lastActiveItem?.optimisticStatus === 'sent';
   const isLastItemOptimisticSent = Boolean(
     lastActiveItem?.optimisticStatus === 'sent' &&
     (!lastActiveItem.turnId || session.executionState === 'connecting'),
