@@ -3,6 +3,7 @@ package dev.tanner.osmat.keepalive
 import dev.tanner.osmat.security.PcSessionContextSupport
 import dev.tanner.osmat.security.PcSessionContextSupport.AgentHubAccountScope
 import dev.tanner.osmat.security.SecureConfigStore
+import dev.tanner.osmat.security.SessionAppendResult
 import dev.tanner.osmat.security.SessionStoreSupport
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -177,5 +178,28 @@ internal object OnDeviceToolPersistenceSupport {
             )
         }
         return missingCalls.size
+    }
+
+    fun readLiveAllowedTools(
+        configStore: SecureConfigStore,
+        sessionId: String,
+        expectedEpoch: Long,
+    ): Set<String> =
+        if (configStore.getSessionEpoch(sessionId) == expectedEpoch) {
+            configStore.getSession(sessionId)?.allowedTools.orEmpty().toSet()
+        } else {
+            emptySet()
+        }
+
+    fun persistAllowedToolGrant(
+        configStore: SecureConfigStore,
+        sessionId: String,
+        toolName: String,
+        expectedEpoch: Long,
+        createSessionWithGrant: () -> SessionAppendResult,
+    ) {
+        if (!configStore.persistSessionAllowedTools(sessionId, listOf(toolName), expectedEpoch)) {
+            createSessionWithGrant()
+        }
     }
 }
