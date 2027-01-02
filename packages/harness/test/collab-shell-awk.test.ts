@@ -23,13 +23,18 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
       'gawk -e \'{ print $0 > "package.json" }\' src/ok.ts',
       'gawk --source=\'{ print $0 >> "package.json" }\' src/ok.ts',
       'gawk -W source=\'{ print $0 > "package.json" }\' src/ok.ts',
-      // In-place editing via gawk -i inplace / --include
+      // In-place editing via gawk -i inplace / --include / inline @include
       'gawk -i inplace \'{ sub(/a/, "b"); print }\' package.json',
       'gawk -iinplace \'{ print }\' package.json',
       'gawk --include inplace \'{ print }\' package.json',
       'gawk --include=inplace \'{ print }\' package.json',
       'gawk -W include=inplace \'{ print }\' package.json',
       'gawk -i inplace -e \'{ print }\' package.json',
+      'gawk \'@include "inplace"\n{ sub(/before/, "after"); print }\' package.json',
+      'gawk \'@include "inplace.awk"\n{ print }\' package.json',
+      'gawk \'@include "INPLACE.AWK"\n{ print }\' package.json',
+      'gawk -e \'@include "inplace"\' -e \'{ print }\' package.json',
+      'gawk --source=\'@ include \\\n "inplace"\n{ print }\' package.json',
       // system() and command pipes (|, |&, getline)
       'awk \'BEGIN { system("rm -f package.json") }\'',
       'gawk \'BEGIN { system("echo hi") }\'',
@@ -47,6 +52,8 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
       'awk \'BEGIN { cmd | getline }\'',
       'gawk -i inplace \'{ print }\'',
       'gawk -i inplace \'{ print }\' x=1',
+      'gawk \'@include "inplace"\n{ print }\'',
+      'gawk \'@include "inplace"\n{ print }\' x=1',
       // External script files, extensions, non-inplace includes, missing/dynamic script args
       'awk -f script.awk src/ok.ts',
       'awk -fscript.awk src/ok.ts',
@@ -57,6 +64,17 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
       'gawk --load=filefuncs \'{ print }\' src/ok.ts',
       'gawk -i custom.awk \'{ print }\' src/ok.ts',
       'gawk --include=custom.awk \'{ print }\' src/ok.ts',
+      'gawk \'@include "helper.awk"\nBEGIN { print "ok" }\'',
+      'gawk -e \'@include "helper.awk"\' -e \'BEGIN { print "ok" }\'',
+      'gawk --source=\'@\tinclude "helper.awk"\nBEGIN { print "ok" }\'',
+      'gawk \'@load "filefuncs"\nBEGIN { print "ok" }\'',
+      'gawk -e \'@load "filefuncs"\' -e \'BEGIN { print "ok" }\'',
+      'gawk --source=\'@ load \\\n "filefuncs"\nBEGIN { print "ok" }\'',
+      // Malformed inline @include (missing, unquoted, empty, unclosed)
+      'gawk \'@include\nBEGIN { print "ok" }\'',
+      'gawk \'@include helper\nBEGIN { print "ok" }\'',
+      'gawk \'@include ""\nBEGIN { print "ok" }\'',
+      'gawk \'@include "unclosed.awk\'',
       'gawk -e',
       'gawk --source',
       'gawk -i',
@@ -64,6 +82,7 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
       'gawk -e "$AWK_SCRIPT" src/ok.ts',
       // xargs fail-closed vectors
       'echo src/ok.ts | xargs gawk -i inplace \'{ print }\'',
+      'echo src/ok.ts | xargs gawk \'@include "inplace"\n{ print }\'',
       'echo \'{ print "x" > "package.json" }\' | xargs awk',
     ];
 
@@ -89,6 +108,8 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
       'gawk \'BEGIN { print "y" |& "git config core.hooksPath /tmp/hooks" }\'',
       'awk \'BEGIN { "git branch -D main" | getline }\'',
       'gawk -e \'BEGIN { system("git -c core.sshCommand=sh status") }\'',
+      'gawk \'@load "filefuncs"\nBEGIN { system("git checkout main") }\'',
+      'gawk \'@include "helper.awk"\nBEGIN { system("git checkout main") }\'',
     ];
 
     for (const cmd of allModesBlockedGitCases) {
@@ -128,6 +149,10 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
       ['gawk -i inplace \'{ sub(/a/, "b"); print }\' src/ok.ts', ['src/ok.ts']],
       ['gawk --include=inplace -v k=1 \'{ print }\' var=2 src/a.ts src/b.ts', ['src/a.ts', 'src/b.ts']],
       ['gawk -i inplace \'{ print $0 > "src/extra.ts" }\' src/in.ts', ['src/in.ts', 'src/extra.ts']],
+      ['gawk \'@include "inplace"\n{ sub(/a/, "b"); print }\' src/ok.ts', ['src/ok.ts']],
+      ['gawk \'@include "INPLACE.AWK"\n{ print }\' var=2 src/a.ts src/b.ts', ['src/a.ts', 'src/b.ts']],
+      ['gawk -e \'@include "inplace"\' -e \'{ print }\' src/ok.ts', ['src/ok.ts']],
+      ['gawk --source=\'@ include \\\n "inplace.awk"\n{ print }\' src/ok.ts', ['src/ok.ts']],
     ];
 
     for (const [cmd, expectedTargets] of inScopeCases) {
@@ -149,6 +174,7 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
     for (const cmd of [
       'awk \'BEGIN { print "x" > "package.json" }\'',
       'gawk -i inplace \'{ print }\' package.json',
+      'gawk \'@include "inplace"\n{ print }\' package.json',
     ]) {
       const res = detectDestructiveGitCommand(cmd, 'scoped_shared', hotspotScope);
       expect(res.blocked, `hotspot: ${cmd}`).toBe(true);
@@ -165,9 +191,13 @@ describe('collab shell guard awk/gawk/mawk/nawk inspection', () => {
       'awk \'{ print ($1 > 10) }\' src/ok.ts',
       'awk \'{ printf("%d\\n", $1 > 10) }\' src/ok.ts',
       'awk \'{ print "a > b | c" }\' src/ok.ts',
+      'gawk \'{ print "@include \\"foo\\"" }\' src/ok.ts',
+      'gawk \'{ print "@load \\"filefuncs\\"" }\' src/ok.ts',
       'awk \'/foo > bar|baz/ { print $0 }\' src/ok.ts',
+      'gawk \'/@load/ || /@include "foo"/ { print $0 }\' src/ok.ts',
       'awk \'$1 ~ /a|b/ || $2 ~ /c>d/ { print $1 }\' src/ok.ts',
       'awk \'{ # print "x" > "package.json"\n print $1 }\' src/ok.ts',
+      'gawk \'{ # @include "x.awk"\n # @load "filefuncs"\n print $1 }\' src/ok.ts',
       'awk \'{ print $1 / 2, $2 / 3 }\' src/ok.ts',
       'awk \'BEGIN { print "warn" > "/dev/stderr" }\'',
       'awk \'BEGIN { print "info" > "/dev/stdout" }\'',

@@ -3,7 +3,7 @@
  * - Parses `--`, `-f`/`--file`, `-E`/`--exec`, `-e`/`--source`, `-i`/`--include`,
  *   `-l`/`--load`, `-F`/`--field-separator`, `-v`/`--assign`, and `-W`
  * - Scans static inline scripts (skipping `#` comments, strings, and regex literals)
- *   for `>`/`>>` output redirections, `system()`, `|`, and `|&` command pipes
+ *   for `>`/`>>` output redirections, `system()`, `|`/`|&` pipes, and `@include`/`@load` directives
  * - Fails closed on external scripts, extensions, non-inplace includes, dynamic scripts/targets,
  *   and `system()`/pipe execution while populating `nestedScript` for git policy checks
  * - Zero `node:*` or DOM imports; runs identically on server, web, and mobile-bridge.
@@ -55,6 +55,10 @@ export interface AwkScriptScanResult {
   hasSystemCall: boolean;
   hasCommandPipe: boolean;
   hasDynamicExec: boolean;
+  hasInplaceInclude: boolean;
+  includeTargets: string[];
+  hasUnsafeInclude: boolean;
+  hasLoadExt: boolean;
 }
 
 function isSafeAwkOutputTarget(raw: string): boolean {
@@ -242,10 +246,14 @@ function isFollowedByGetline(src: string, idx: number): boolean {
 export function scanAwkInlineScript(script: string): AwkScriptScanResult {
   const outputTargets: string[] = [];
   const nestedCommands: string[] = [];
+  const includeTargets: string[] = [];
   let dynamicOutputTarget = false;
   let hasSystemCall = false;
   let hasCommandPipe = false;
   let hasDynamicExec = false;
+  let hasInplaceInclude = false;
+  let hasUnsafeInclude = false;
+  let hasLoadExt = false;
 
   let inPrint = false;
   let printParenDepth = 0;
@@ -434,6 +442,50 @@ export function scanAwkInlineScript(script: string): AwkScriptScanResult {
       continue;
     }
 
+    if (ch === '@') {
+      const afterAt = skipHorizontalSpaces(script, i + 1);
+      if (afterAt < script.length && isIdentStart(script[afterAt]!)) {
+        let end = afterAt;
+        while (end < script.length && isIdentChar(script[end]!)) end += 1;
+        const directive = script.slice(afterAt, end);
+        if (directive === 'load') {
+          hasLoadExt = true;
+          i = end;
+          prevWasValue = false;
+          lastStandaloneString = null;
+          continue;
+        }
+        if (directive === 'include') {
+          const argIdx = skipHorizontalSpaces(script, end);
+          if (argIdx < script.length && script[argIdx] === '"') {
+            const str = readDoubleQuotedString(script, argIdx);
+            if (str.closed) {
+              const trimmed = str.value.trim();
+              if (isInplaceIncludeValue(trimmed)) {
+                hasInplaceInclude = true;
+              } else {
+                if (trimmed) includeTargets.push(trimmed);
+                hasUnsafeInclude = true;
+              }
+            } else {
+              hasUnsafeInclude = true;
+            }
+            i = str.nextIdx;
+          } else {
+            hasUnsafeInclude = true;
+            i = argIdx;
+          }
+          prevWasValue = false;
+          lastStandaloneString = null;
+          continue;
+        }
+      }
+      prevWasValue = false;
+      lastStandaloneString = null;
+      i += 1;
+      continue;
+    }
+
     prevWasValue = false;
     lastStandaloneString = null;
     i += 1;
@@ -446,6 +498,10 @@ export function scanAwkInlineScript(script: string): AwkScriptScanResult {
     hasSystemCall,
     hasCommandPipe,
     hasDynamicExec,
+    hasInplaceInclude,
+    includeTargets,
+    hasUnsafeInclude,
+    hasLoadExt,
   };
 }
 
@@ -666,10 +722,32 @@ export function inspectAwkMutation(args: readonly ShellToken[], viaXargs: boolea
     const scan = scanAwkInlineScript(script.value);
     if (scan.dynamicOutputTarget) dynamicOutputTarget = true;
     if (scan.hasSystemCall || scan.hasCommandPipe || scan.hasDynamicExec) hasSystemOrPipe = true;
+    if (scan.hasInplaceInclude) inPlace = true;
+    if (scan.hasUnsafeInclude) hasUnsafeInclude = true;
+    if (scan.hasLoadExt) hasLoadExt = true;
     nestedCommands.push(...scan.nestedCommands);
     for (const target of scan.outputTargets) {
       writeTargets.push({ value: target, quoted: false, dynamic: false, hasGlob: false });
     }
+  }
+
+  const finalRule = inPlace ? 'awk_in_place' : 'awk_script_write';
+  const nestedScript = nestedCommands.length > 0 ? nestedCommands.join('\n') : undefined;
+  if (hasLoadExt) {
+    return makeAwkMutation(
+      finalRule,
+      [],
+      'awk @load extension cannot be statically inspected and is blocked fail-closed.',
+      nestedScript,
+    );
+  }
+  if (hasUnsafeInclude) {
+    return makeAwkMutation(
+      finalRule,
+      [],
+      'awk @include library cannot be statically inspected and is blocked fail-closed.',
+      nestedScript,
+    );
   }
 
   const rawPosTargets = hasScriptFlag ? pos : pos.slice(1);
@@ -681,7 +759,6 @@ export function inspectAwkMutation(args: readonly ShellToken[], viaXargs: boolea
       })
     : [];
 
-  const nestedScript = nestedCommands.length > 0 ? nestedCommands.join('\n') : undefined;
   const isMutating = inPlace || writeTargets.length > 0 || dynamicOutputTarget || hasSystemOrPipe;
   if (!isMutating) return NO_MUTATION;
 
@@ -695,5 +772,5 @@ export function inspectAwkMutation(args: readonly ShellToken[], viaXargs: boolea
     unparseable = 'awk -i inplace has dynamic or missing target files.';
   }
 
-  return makeAwkMutation(rule, targets, unparseable, nestedScript);
+  return makeAwkMutation(finalRule, targets, unparseable, nestedScript);
 }

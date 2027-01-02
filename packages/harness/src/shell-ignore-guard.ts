@@ -275,6 +275,10 @@ function extractAwkTargets(args: readonly ShellToken[], cwd: CwdState, out: Shel
   for (const script of inlineScripts) {
     if (script.dynamic) continue;
     const scan = scanAwkInlineScript(script.value);
+    if (scan.hasInplaceInclude) inPlace = true;
+    for (const target of scan.includeTargets) {
+      pushToken(out, { value: target, quoted: false, dynamic: false, hasGlob: false }, cwd, 'read', 'awk');
+    }
     for (const target of scan.outputTargets) {
       pushToken(out, { value: target, quoted: false, dynamic: false, hasGlob: false }, cwd, 'write', 'awk');
     }
