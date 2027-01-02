@@ -4,6 +4,7 @@
 
 ## [Unreleased]
 
+- 修复 Android 直连客户端（`PhoneWireUrlAndRedaction`）对 `/v2+` 版本化 base URL 重复拼接 `/v1` 以及未剥离粘贴 `/models` 后缀导致请求 404 的问题：在 `CLEAN_BASE_ENDPOINT_SUFFIX_REGEX` 补齐 `models`，在 `resolveTargetUrl` 识别非 `/v1` 版本化路径（`/v2+`）后直接拼接 `/chat/completions`、`/responses` 或 `/messages`（与 `MagpieModelProbeSupport` 和 TypeScript `resolveWireEndpointUrl` 对齐），同时保持标准无版本地址、`/v1`、`/openai`、`/openai/v1`、主机名含版本号地址及 Gemini `/v1beta` 行为不变，并补充单元测试与回环回归测试。
 - 修复 `osmat-win-driver` 缺失 `--version` / `-V` 子命令导致 Release 归档校验找不到内嵌版本号的问题。
 - 切回已展开的原生和 AgentHub 长会话时，屏外历史按实测高度占位，滚动靠近后再挂载正文。读过的轮次不因滚出视口而卸载。全文查找、搜索跳转或布局失效时恢复完整内容。原生尾页校验无变化时复用已展开的消息，避免整列重复渲染。
 - 长会话滚动时先定位屏内轮次，流式输出按实际高度变化跟随。原生切回时仍刷新尾页，保留同一分支且连续衔接的已加载历史，修复回读时回复结束跳底和顶栏状态消失时正文上移。
