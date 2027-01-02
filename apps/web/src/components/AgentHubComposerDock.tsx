@@ -247,7 +247,8 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
   });
   const liveRetryGuard = {
     desktopOccupied, releasing, controlPending, cmdBusy, canSendGoalNow, canSteer,
-    runningSend, canRetryQueueHeadNow, canEnqueuePrompt, headRetryBlockedReason, onDispatchPayload,
+    runningSend, canRetryQueueHeadNow, canEnqueuePrompt, queuedItems: queued,
+    headRetryBlockedReason, fifoRetryBlockedReason, onDispatchPayload,
   };
   const retryGuardRef = useRef(liveRetryGuard);
   retryGuardRef.current = liveRetryGuard;
@@ -255,8 +256,9 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     ...liveRetryGuard,
     prompt: bufferedText,
     isHead: selectedIndex === 0,
+    hasRemainingQueuedItems: queued.length > 1,
   });
-  const retryBlockedByFifo = bufferedPayload?.state === 'failed' && !bufferedRetryGuard.canDirectNow && queued.length > 1;
+  const retryBlockedByFifo = bufferedPayload?.state === 'failed' && bufferedRetryGuard.blockedByFifo;
   const retryWriteBlocked = bufferedPayload?.state === 'failed' && bufferedRetryGuard.blocked;
   const editingQueuedRef = useRef(false);
   const retryingQueuedRef = useRef(false);
@@ -606,6 +608,7 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
     }
     const payload: AgentHubComposerSubmitPayload = buildQueuedRetryPayload(target.command);
     const isHead = selectedIndex === 0;
+    const hadOtherQueuedItemsBeforeRemove = retryGuardRef.current.queuedItems.some((item) => item.id !== target.id);
     const capturedScopeKey = sessionScopeKey;
     const capturedTarget = { runnerId: session.runnerId, hubSessionId: session.hubSessionId };
     const capturedDraftScope = draftScope;
@@ -618,10 +621,20 @@ export const AgentHubComposerDock = memo(function AgentHubComposerDock({
         return;
       }
       const live = retryGuardRef.current;
-      const liveGuard = evaluateQueuedRetryGuard({ ...live, prompt: payload.prompt, isHead });
+      const hasRemainingQueuedItems =
+        hadOtherQueuedItemsBeforeRemove || live.queuedItems.some((item) => item.id !== target.id);
+      const liveGuard = evaluateQueuedRetryGuard({
+        ...live,
+        prompt: payload.prompt,
+        isHead,
+        hasRemainingQueuedItems,
+      });
       if (liveGuard.blocked) {
         appendQueuedToDraft(target.command.text, target.command.attachments, capturedScopeKey, capturedTarget, capturedDraftScope);
-        if (live.headRetryBlockedReason) pushToast?.(live.headRetryBlockedReason);
+        const blockedReason = liveGuard.blockedByFifo
+          ? (live.fifoRetryBlockedReason || live.headRetryBlockedReason)
+          : live.headRetryBlockedReason;
+        if (blockedReason) pushToast?.(blockedReason);
         return;
       }
       let outcome: RemoteDispatchOutcome = false;

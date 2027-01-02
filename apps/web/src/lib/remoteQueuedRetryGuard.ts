@@ -42,12 +42,14 @@ export interface QueuedRetryGuardInput {
   runningSend?: RunningSendMode;
   canRetryQueueHeadNow: boolean;
   canEnqueuePrompt: boolean;
+  hasRemainingQueuedItems?: boolean;
 }
 
 export interface QueuedRetryGuardResult {
   goal: boolean;
   allowSteerNow: boolean;
   canDirectNow: boolean;
+  blockedByFifo: boolean;
   blocked: boolean;
 }
 
@@ -60,13 +62,15 @@ export function evaluateQueuedRetryGuard(input: QueuedRetryGuardInput): QueuedRe
     queueIntent: runningSendIntent(input.runningSend) === 'queue',
   });
   const canDirectNow = goal || (input.isHead && input.canRetryQueueHeadNow) || allowSteerNow;
+  const blockedByFifo = !canDirectNow && Boolean(input.hasRemainingQueuedItems);
   const blocked =
     input.desktopOccupied ||
     input.releasing ||
     input.controlPending ||
     input.cmdBusy ||
+    blockedByFifo ||
     (!canDirectNow && !input.canEnqueuePrompt);
-  return { goal, allowSteerNow, canDirectNow, blocked };
+  return { goal, allowSteerNow, canDirectNow, blockedByFifo, blocked };
 }
 
 export interface QueuedRetryBlockedReasonInput {

@@ -231,6 +231,7 @@ describe('evaluateQueuedRetryGuard pure helper', () => {
       goal: false,
       allowSteerNow: false,
       canDirectNow: true,
+      blockedByFifo: false,
       blocked: false,
     });
   });
@@ -240,6 +241,7 @@ describe('evaluateQueuedRetryGuard pure helper', () => {
       goal: false,
       allowSteerNow: true,
       canDirectNow: true,
+      blockedByFifo: false,
       blocked: false,
     });
     expect(evaluateQueuedRetryGuard({
@@ -252,6 +254,7 @@ describe('evaluateQueuedRetryGuard pure helper', () => {
       goal: true,
       allowSteerNow: false,
       canDirectNow: true,
+      blockedByFifo: false,
       blocked: false,
     });
   });
